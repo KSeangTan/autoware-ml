@@ -65,9 +65,15 @@ The output location is not configurable on its own.
 A model exports one or more deployable modules. Models without a dedicated
 export split produce a single module named `end_to_end`.
 
-Every exported module must have a matching entry under `deploy.onnx.modules`,
-and artifact files are named after the module. A module missing from the
-config fails the deploy immediately.
+Artifact files are named after the module. Every exported module has an entry
+under `deploy.onnx.modules`: `{}` exports it with the shared `deploy.onnx`
+settings, and any key in the entry overrides them. A module without an entry
+fails the deploy before the deploy run is created, so a module added to a model
+cannot silently export without its `metainfo` or `modify_graph`, and a
+misspelled entry shows up as the missing one. Entries of modules the model does
+not export are left alone, so a model whose modules depend on its config, as
+BEVFusion's on `camera_network`, lists the entries of every variant in one base
+config.
 
 ## Multi-head exports
 
@@ -125,8 +131,9 @@ collide with the automatically stamped properties fail at export time.
 
 ### ONNX Settings
 
-Shared settings live at `deploy.onnx`. Per-module settings under
-`deploy.onnx.modules.<module>` override them:
+Shared settings live at `deploy.onnx`. Each exported module lists an entry
+under `deploy.onnx.modules.<module>`, `{}` to keep the shared settings or the
+keys that override them:
 
 ```yaml
 deploy:
@@ -135,23 +142,29 @@ deploy:
     dynamo: true
     opset_version: 21
     precision: fp32
-    dynamic_shapes:
-      input_tensor: { 2: height, 3: width }
     modules:
       end_to_end:
         precision: fp16
 ```
 
 **Tensor names**: the export spec names the graph inputs and outputs, either
-the names a stage graph declares (see
+the names the deployment's graphs declare (see
 [Model-Owned Export Wrappers](#model-owned-export-wrappers)) or the names a
 hand-written spec lists; the export log prints them. A spec names every one of
 its inputs and at least one output, or it is refused when built. `deploy.onnx`
 carries no `input_names` or `output_names`; an entry fails the deploy before its
-MLflow run is created or the model loads. The keys of `dynamic_shapes`,
-`dynamic_axes` and `deploy.tensorrt.input_shapes` are these names. A model that
-lets a config choose its names exposes them as a model parameter, as PTv3's
+MLflow run is created or the model loads. The keys of each module's
+`deploy.tensorrt.modules.<module>.input_shapes` are these names. A model that lets a config
+choose its names exposes them as a model parameter, as PTv3's
 `export_output_names`.
+
+**Dynamic axes**: which axes vary between runs is a property of the model, so
+the export spec declares them once (`ExportSpec.dynamic_axes`, keyed by its
+input and output names) and both exporters derive their arguments from that
+declaration. `deploy.onnx` carries no `dynamic_axes` or `dynamic_shapes`; an
+entry fails the deploy like a configured name does. The spec refuses an axis of
+a tensor it does not name. The deployment settings that do vary, the TensorRT
+shape ranges, stay in `deploy.tensorrt.modules.<module>.input_shapes`.
 
 **precision**: `fp32` exports the model unchanged. `fp16` halves the weights and
 internal tensors but keeps graph inputs and outputs fp32, so consumers keep their
@@ -161,24 +174,10 @@ An fp16 export only works if the inference engine honors its dtypes instead of
 reassigning them. In Autoware, that means `trt_precision: strongly-typed` on the
 node.
 
-**dynamic_shapes**: Keys are exported input names, values map dimension indices
-to symbolic names. For the default export path these names come from
-`forward()`. Models with explicit export wrappers define their own exported
-input names through `build_export_spec()`.
-You can also provide symbolic bounds when export needs them:
-
-```yaml
-deploy:
-  onnx:
-    dynamic_shapes:
-      points:
-        0: { name: num_points, min: 2 }
-```
-
-Set `dynamo: false` for models that rely on legacy ONNX symbolic functions
-instead of `torch.export`. In that mode, `dynamic_axes` is passed to the legacy
-exporter directly, and `dynamic_shapes` can still be used as a shorthand to
-derive equivalent symbolic axes.
+**dynamo**: `true` exports through `torch.export`, which gets one `Dim` per
+axis name the spec declares over the inputs. Set `dynamo: false` for models
+that export through the TorchScript exporter and its ONNX symbolic functions;
+it takes the spec's `dynamic_axes` directly.
 
 ### TensorRT Settings
 
@@ -187,15 +186,22 @@ deploy:
   tensorrt:
     enabled: true
     workspace_size: 8589934592  # 8 GiB
-    input_shapes:
-      input:
-        min_shape: [1, 3, 224, 224]
-        opt_shape: [1, 3, 256, 256]   # Optimized for this
-        max_shape: [1, 3, 512, 512]
+    modules:
+      end_to_end:                     # one entry per exported module, keyed like deploy.onnx.modules
+        input_shapes:
+          input:
+            min_shape: [1, 3, 224, 224]
+            opt_shape: [1, 3, 256, 256]   # Optimized for this
+            max_shape: [1, 3, 512, 512]
 ```
 
 !!! tip
     TensorRT optimizes most aggressively for `opt_shape`. Set this to your typical inference resolution.
+
+Every dynamic input of a module needs its min / opt / max shapes; a static input
+needs none. An entry that names no input of the module, a dynamic input without
+an entry, or a table left at the old `deploy.tensorrt.input_shapes` stops the
+build with an error naming the key.
 
 Engines are always built strongly typed: the builder uses exactly the precisions
 the ONNX carries and never picks its own. Choose the engine's numerics with
@@ -203,12 +209,58 @@ the ONNX carries and never picks its own. Choose the engine's numerics with
 
 ## Model-Owned Export Wrappers
 
-The preferred deployment path is to keep export logic inside the model. Models
-with deployment-specific requirements should override `build_export_spec()` and
-return an explicit export module plus example tensor inputs.
+Export logic stays inside the model. A model declares its deployment with two
+methods:
 
-This keeps export-time behavior close to the model implementation and avoids
-ad hoc post-processing for most cases.
+- `deployment_graphs()` returns one `DeploymentGraph` per exported computation
+  graph (one ONNX file and one TensorRT engine each): its name, its export-ready
+  module, the tensor names it takes and returns, and its dynamic axes.
+- `deployment_forward(multi_task_batch_inputs, executors, device)` is the
+  PyTorch code between the graphs. It takes the preprocessed batch `forward()`
+  takes, runs each graph as `executors[name].run(input_name=tensor)`, creates its
+  own tensors on `device` and returns the model outputs by name.
+
+```python
+def deployment_graphs(self):
+    return (
+        DeploymentGraph("encoder", module=self.encoder, input_names=("features",),
+                        output_names=("encoded",),
+                        onnx_dynamic_axes={"features": {0: "num_points"}, "encoded": {0: "num_points"}}),
+        DeploymentGraph("head", module=self.head, input_names=("bev",), output_names=("heatmap", "reg")),
+    )
+
+def deployment_forward(self, multi_task_batch_inputs, executors, device):
+    encoded = executors["encoder"].run(features=self.featurize(multi_task_batch_inputs))["encoded"]
+    return executors["head"].run(bev=self.scatter(encoded).to(device))
+```
+
+`build_export_specs()` runs `deployment_forward()` once in eval mode and returns
+one export spec per graph, traced on a copy of the tensors the function passed
+it. The rules the run enforces:
+
+- Every declared graph runs exactly once: one graph is one engine with one
+  optimization profile, traced on the inputs of that run. A sub-network the model
+  applies several times in one inference (once per camera, say) is one graph run
+  once on the batched inputs, as BEVFusion's image backbone takes every camera
+  at once.
+- A graph's module returns its outputs as a tensor, a tuple in `output_names`
+  order, or a mapping with the keys in that order.
+- A `DeploymentGraph` module is export-ready as declared (the live submodule or
+  the copy its `prepare_for_export()` makes); the framework switches it to eval
+  mode for the export and changes nothing else, and declares the graphs again
+  after replacing a module.
+
+`forward()` and `deployment_forward()` compose the same modules twice, and
+nothing but a test keeps the two equal: every model that declares graphs runs
+`assert_deployment_reproduces_forward()` (in
+`autoware_ml/deployment/tests/deployment_assertions.py`) on one batch in its
+tests, comparing every model output.
+
+A model whose deployment is one graph without code around it can still override
+`build_export_spec()` and return an export module plus example tensor inputs;
+this single-graph path is kept until TransFusion, FRNet, CalibrationStatus and
+camera-lidar BEVFusion declare `deployment_graphs()` (see the TODO in
+`ModuleBaseModel`).
 
 ## Optional Graph Modification
 
@@ -237,6 +289,6 @@ Override deployment settings from CLI:
 autoware-ml deploy \
     --config-name <task>/<model>/<config> \
     --weights mlruns/<experiment_group_name>/<experiment_name>/<run_id>/artifacts/checkpoints/best.ckpt \
-    deploy.tensorrt.input_shapes.input.opt_shape=[1,3,256,256] \
+    deploy.tensorrt.modules.end_to_end.input_shapes.input.opt_shape=[1,3,256,256] \
     deploy.tensorrt.workspace_size=8589934592
 ```

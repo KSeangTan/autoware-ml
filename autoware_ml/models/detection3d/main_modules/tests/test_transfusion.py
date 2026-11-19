@@ -355,6 +355,10 @@ class _TransFusionDetection3DModelTestCase(unittest.TestCase):
         self.assertEqual(spec.module.batch_size, self.batch_size)
         self.assertEqual(spec.input_names, ["voxels", "num_points", "coors"])
         self.assertEqual(spec.output_names, ["cls_score0", "bbox_pred0", "dir_cls_pred0"])
+        self.assertEqual(
+            spec.dynamic_axes,
+            {name: {0: "num_voxels"} for name in ["voxels", "num_points", "coors"]},
+        )
         voxels, num_points, coors = spec.args
         torch.testing.assert_close(voxels, voxels_data.voxels)
         torch.testing.assert_close(num_points, voxels_data.num_points)
@@ -443,13 +447,14 @@ class TestTransFusionDetection3DModel(_TransFusionDetection3DModelTestCase):
 
         eval_output = self.model.build_eval_output(self.batch_inputs, multi_task_outputs)
 
-        self.assertEqual(len(eval_output["gt_boxes"]), self.batch_size)
-        self.assertEqual(len(eval_output["gt_labels"]), self.batch_size)
+        self.assertIsNotNone(eval_output.detection3d)
+        frames = eval_output.detection3d.frames
+        self.assertEqual(len(frames), self.batch_size)
         gt_batch = self.batch_inputs.multi_task_gt_batch.detection3d_gt_batch
         assert gt_batch is not None
         for sample_index in range(self.batch_size):
             torch.testing.assert_close(
-                eval_output["gt_boxes"][sample_index], gt_batch.gt_bboxes_3d[sample_index, :1]
+                frames[sample_index].gt_boxes, gt_batch.gt_bboxes_3d[sample_index, :1]
             )
 
     def test_forward_requires_voxels_data(self) -> None:

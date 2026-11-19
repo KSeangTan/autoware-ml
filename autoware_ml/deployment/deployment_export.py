@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from collections.abc import Sequence
+"""Export of a trained model for deployment and its outputs."""
+
+from collections.abc import Mapping, Sequence
 import logging
 from pathlib import Path
 from types import MappingProxyType
@@ -20,10 +22,9 @@ from types import MappingProxyType
 from pydantic import BaseModel, ConfigDict
 from omegaconf import DictConfig, OmegaConf
 
-from autoware_ml.datamodule.data_module import DataModule
 from autoware_ml.models.module_base_model import ModuleBaseModel
 from autoware_ml.utils.deploy import (
-    resolve_export_specs,
+    ExportSpec,
     merge_module_onnx_cfg,
     should_export_stage,
     supports_export_stage,
@@ -60,8 +61,8 @@ class DeploymentExport:
         self,
         deploy_cfg: DictConfig,
         output_dir: Path,
-        datamodule: DataModule,
         model: ModuleBaseModel,
+        export_specs: Mapping[str, ExportSpec],
         config_name: str,
         release: str | None,
         tracker: str | None = None,
@@ -72,8 +73,9 @@ class DeploymentExport:
         Args:
             deploy_cfg: ``deploy`` section of the Hydra configuration.
             output_dir: Directory that receives the exported ONNX and TensorRT files.
-            datamodule: Data module providing the example batch used for tracing.
             model: Trained model whose export modules are traced.
+            export_specs: The model's export specifications, resolved and checked by the caller
+                (see :func:`autoware_ml.utils.deploy.resolve_export_specs`).
             config_name: User-facing config name stamped into every ONNX module.
             release: ``vMAJOR.MINOR.PATCH`` stamped into every ONNX module, or ``None``
                 for an unversioned export.
@@ -82,8 +84,8 @@ class DeploymentExport:
         """
         self.deploy_cfg = deploy_cfg
         self.output_dir = output_dir
-        self.datamodule = datamodule
         self.model = model
+        self.export_specs: MappingProxyType[str, ExportSpec] = MappingProxyType(dict(export_specs))
         self.config_name = config_name
         self.release = release
         self.tracker = tracker
@@ -91,18 +93,11 @@ class DeploymentExport:
         self.device = self.model.device
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-    def prepare_export_specs(self) -> MappingProxyType[str, dict]:
-        """Prepare export specifications for the model."""
-        export_specs = resolve_export_specs(
-            datamodule=self.datamodule, model=self.model, device=self.device
-        )
-        return MappingProxyType(export_specs)
-
     def export(self) -> DeploymentExportOutputs:
         """Export the trained model for deployment."""
         logger.info("Starting model export...")
 
-        export_specs = self.prepare_export_specs()
+        export_specs = self.export_specs
         export_git_sha = get_git_sha()
 
         onnx_exported_paths: Sequence[Path] = []
@@ -170,7 +165,9 @@ class DeploymentExport:
                             f"ONNX file not found: {module_onnx_path}. "
                             "TensorRT export requires a valid ONNX model."
                         )
-                    build_tensorrt_engine(module_onnx_path, self.deploy_cfg, module_engine_path)
+                    build_tensorrt_engine(
+                        module_onnx_path, self.deploy_cfg, module_engine_path, module_name
+                    )
                     tensorrt_exported_paths.append(module_engine_path)
 
         # Implement the export logic here

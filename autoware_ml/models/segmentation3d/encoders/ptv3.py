@@ -29,6 +29,7 @@ from typing import Any
 import spconv.pytorch as spconv
 import torch
 import torch.nn as nn
+from jaxtyping import Float
 from torch.onnx.operators import shape_as_tensor
 
 from autoware_ml.ops.indexing.operators import argsort
@@ -665,7 +666,7 @@ class SerializedAttention(PointModule):
             pad, unpad, cu_seqlens = self._get_padding_and_inverse(point)
             order = point.serialized_order[self.order_index][pad]
             inverse = unpad[point.serialized_inverse[self.order_index]]
-        qkv = self.qkv(point.feat)[order]
+        qkv = self.qkv(point.feat[order])
         head_dim = channel_count // head_count
 
         # With RoPE the projection has to be split before attention so queries
@@ -700,7 +701,8 @@ class SerializedAttention(PointModule):
             attention = self.attn_drop(attention).to(qkv.dtype)
             feat = (attention @ v).transpose(1, 2).reshape(-1, channel_count)
         else:
-            assert cu_seqlens is not None
+            if cu_seqlens is None:
+                raise ValueError("Flash attention needs the cumulative sequence lengths")
             if self.flash_attn is None:
                 self.flash_attn = load_flash_attn_module()
             packed = (
@@ -708,8 +710,13 @@ class SerializedAttention(PointModule):
                 if roped is None
                 else torch.stack(roped, dim=1)
             )
+            # flash attention takes fp16 or bf16; keep the autocast dtype, and use bf16 outside
+            # autocast: without a gradient scaler fp16 returns the q/k gradients as zeros.
+            flash_dtype = (
+                packed.dtype if packed.dtype in (torch.float16, torch.bfloat16) else torch.bfloat16
+            )
             feat = self.flash_attn.flash_attn_varlen_qkvpacked_func(
-                packed.half(),
+                packed.to(flash_dtype),
                 cu_seqlens,
                 max_seqlen=patch_size,
                 dropout_p=self.attn_drop_p if self.training else 0.0,
@@ -863,6 +870,20 @@ class Block(PointModule):
             self.mlp = None
         self.drop_path = PointSequential(DropPath(drop_path) if drop_path > 0 else nn.Identity())
 
+    @torch.no_grad()
+    def fold_cpe_bias(self) -> None:
+        """Fold the bias of the positional-encoding convolution into the linear layer after it.
+
+        ``Linear(W, b)(conv(x) + c)`` equals ``Linear(W, b + W c)(conv(x))``, so the convolution
+        runs without a bias. Meant for an export copy, the parameters change in place.
+        """
+        if self.cpe is None:
+            return
+        conv, linear, _ = self.cpe.children()
+        bias = linear.bias.double() + linear.weight.double() @ conv.bias.double()
+        linear.bias.copy_(bias.to(linear.bias.dtype))
+        conv.bias = None
+
     def forward(self, point: Point) -> Point:
         """Apply convolutional positional encoding, attention, and MLP.
 
@@ -899,6 +920,34 @@ class Block(PointModule):
         return point
 
 
+class FullPrecisionLinear(nn.Linear):
+    """``nn.Linear`` that always computes in fp32 under CUDA autocast.
+
+    Used for the projections that feed a BatchNorm. Batch normalisation makes the
+    network invariant to the scale of the layer in front of it, so nothing keeps
+    that layer's output small. Under bf16 the output mean drifts far from zero
+    relative to its spread, the 8-bit mantissa quantizes the per-point variation
+    away and the gradients explode. Run in fp32 to avoid this. Outside autocast
+    this is a plain linear layer.
+    """
+
+    def forward(
+        self, input: Float[torch.Tensor, "num_points in_channels"]
+    ) -> Float[torch.Tensor, "num_points out_channels"]:
+        """Apply the projection, in fp32 when CUDA autocast is enabled.
+
+        Args:
+            input: Input features, in whatever precision autocast produced.
+
+        Returns:
+            fp32 projection of ``input`` under autocast, otherwise the plain projection.
+        """
+        if input.is_cuda and torch.is_autocast_enabled("cuda"):
+            with torch.autocast("cuda", enabled=False):
+                return super().forward(input.float())
+        return super().forward(input)
+
+
 class SerializedPooling(PointModule):
     """Pool serialized point groups into a coarser hierarchy level.
 
@@ -929,7 +978,7 @@ class SerializedPooling(PointModule):
         self.shuffle_orders = shuffle_orders
         self.export_mode = False
         self.export_stage_index = export_stage_index
-        self.proj = nn.Linear(in_channels, out_channels)
+        self.proj = FullPrecisionLinear(in_channels, out_channels)
         self.norm = PointSequential(nn.BatchNorm1d(out_channels, eps=1e-3, momentum=0.01))
         self.act = PointSequential(nn.GELU())
 
@@ -990,7 +1039,7 @@ class SerializedPooling(PointModule):
                 pooled_order = pooled_order[permutation]
                 pooled_inverse = pooled_inverse[permutation]
 
-        scatter_feat = segment_csr(self.proj(point.feat)[indices], idx_ptr, "max")
+        scatter_feat = segment_csr(self.proj(point.feat[indices]), idx_ptr, "max")
         if self.export_mode:
             scatter_coord = grid_coord.to(dtype=point.coord.dtype)
         else:
@@ -1044,12 +1093,12 @@ class SerializedUnpooling(PointModule):
         """
         super().__init__()
         self.proj = PointSequential(
-            nn.Linear(in_channels, out_channels),
+            FullPrecisionLinear(in_channels, out_channels),
             nn.BatchNorm1d(out_channels, eps=1e-3, momentum=0.01),
             nn.GELU(),
         )
         self.proj_skip = PointSequential(
-            nn.Linear(skip_channels, out_channels),
+            FullPrecisionLinear(skip_channels, out_channels),
             nn.BatchNorm1d(out_channels, eps=1e-3, momentum=0.01),
             nn.GELU(),
         )
@@ -1146,7 +1195,7 @@ def prepare_point_module_for_export(module: nn.Module) -> None:
     """Switch a PTv3 point-module hierarchy into export mode in place.
 
     Args:
-        module: Module hierarchy whose attention, pooling, and sparse-conv
+        module: Module hierarchy whose attention, pooling, sparse-conv, and block
             children are reconfigured for ONNX export.
     """
     replace_submconv3d_for_export(module)
@@ -1161,6 +1210,8 @@ def prepare_point_module_for_export(module: nn.Module) -> None:
             pooling_stage_index += 1
         if hasattr(child, "shuffle_orders"):
             child.shuffle_orders = False
+        if isinstance(child, Block):
+            child.fold_cpe_bias()
 
 
 def deepcopy_without_flash(module: nn.Module) -> nn.Module:

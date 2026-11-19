@@ -1,19 +1,45 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for 3D detection AP metrics."""
 
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
 from autoware_ml.metrics.base import EvalStage, MetricRange
 from autoware_ml.metrics.detection3d.heading_ap import HeadingAP
+from autoware_ml.metrics.detection3d.matching import cost_center, match_by_cost
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.nds import Nds
+from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
+from autoware_ml.metrics.detection3d.structures import RecallTarget
 from autoware_ml.metrics.detection3d.tp_errors import TpErrors
 from autoware_ml.metrics.eval_mixin import MetricEvalMixin
+from autoware_ml.metrics.report import MetricKey
+from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
+from autoware_ml.metrics.eval_output import EvalOutput
+from autoware_ml.metrics.tests.eval_output_fixtures import (
+    detection_eval_output,
+    detection_frame,
+    prediction,
+)
 
 
 def _suite(recall_targets=None, thresholds=(0.5, 1.0, 2.0, 4.0), **kwargs):
@@ -38,15 +64,13 @@ def _prediction(
     centers: list[tuple[float, float]],
     scores: list[float],
     labels: list[int],
-) -> dict[str, torch.Tensor]:
+) -> Detection3DSamplePredictions:
     boxes = torch.zeros((len(centers), 7), dtype=torch.float32)
     if centers:
         boxes[:, :2] = torch.tensor(centers, dtype=torch.float32)
-    return {
-        "bboxes_3d": boxes,
-        "scores_3d": torch.tensor(scores, dtype=torch.float32),
-        "labels_3d": torch.tensor(labels, dtype=torch.long),
-    }
+    return prediction(
+        boxes, torch.tensor(scores, dtype=torch.float32), torch.tensor(labels, dtype=torch.long)
+    )
 
 
 def _boxes(centers: list[tuple[float, float]]) -> torch.Tensor:
@@ -60,12 +84,12 @@ def _detailed_prediction(
     boxes: list[tuple[float, float, float, float, float, float, float, float, float]],
     scores: list[float],
     labels: list[int],
-) -> dict[str, torch.Tensor]:
-    return {
-        "bboxes_3d": torch.tensor(boxes, dtype=torch.float32),
-        "scores_3d": torch.tensor(scores, dtype=torch.float32),
-        "labels_3d": torch.tensor(labels, dtype=torch.long),
-    }
+) -> Detection3DSamplePredictions:
+    return prediction(
+        torch.tensor(boxes, dtype=torch.float32),
+        torch.tensor(scores, dtype=torch.float32),
+        torch.tensor(labels, dtype=torch.long),
+    )
 
 
 def _detailed_boxes(
@@ -74,21 +98,34 @@ def _detailed_boxes(
     return torch.tensor(boxes, dtype=torch.float32)
 
 
+def _eval_output(
+    predictions: list[Detection3DSamplePredictions],
+    gt_boxes: list[torch.Tensor],
+    gt_labels: list[torch.Tensor],
+    gt_num_points: list[torch.Tensor] | None = None,
+) -> EvalOutput:
+    frames = [
+        detection_frame(
+            predictions=frame_predictions,
+            gt_boxes=boxes,
+            gt_labels=labels,
+            gt_num_points=None if gt_num_points is None else gt_num_points[index],
+        )
+        for index, (frame_predictions, boxes, labels) in enumerate(
+            zip(predictions, gt_boxes, gt_labels, strict=True)
+        )
+    ]
+    return detection_eval_output(frames)
+
+
 def _update(
     metric: Detection3DMetricSuite,
-    predictions: list[dict[str, torch.Tensor]],
+    predictions: list[Detection3DSamplePredictions],
     gt_boxes: list[torch.Tensor],
     gt_labels: list[torch.Tensor],
     gt_num_points: list[torch.Tensor] | None = None,
 ) -> None:
-    eval_out: dict[str, Any] = {
-        "predictions": predictions,
-        "gt_boxes": gt_boxes,
-        "gt_labels": gt_labels,
-    }
-    if gt_num_points is not None:
-        eval_out["gt_num_points"] = gt_num_points
-    metric.update(eval_out)
+    metric.update(_eval_output(predictions, gt_boxes, gt_labels, gt_num_points))
 
 
 class _DummyDetection3DModel(MetricEvalMixin):
@@ -102,12 +139,8 @@ class _DummyDetection3DModel(MetricEvalMixin):
     def device(self) -> torch.device:
         return torch.device("cpu")
 
-    def build_eval_output(self, batch: dict[str, Any], outputs: Any) -> dict[str, Any]:
-        return {
-            "predictions": outputs,
-            "gt_boxes": batch["gt_boxes"],
-            "gt_labels": batch["gt_labels"],
-        }
+    def build_eval_output(self, batch: dict[str, Any], outputs: Any) -> EvalOutput:
+        return _eval_output(outputs, batch["gt_boxes"], batch["gt_labels"])
 
     def log_dict(self, values: dict[str, float], **kwargs: object) -> None:
         del kwargs
@@ -125,7 +158,9 @@ def test_center_distance_map_is_one_for_perfect_predictions() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
 
 
 def test_center_distance_ap_penalizes_tight_threshold_misses() -> None:
@@ -137,7 +172,10 @@ def test_center_distance_ap_penalizes_tight_threshold_misses() -> None:
         gt_boxes=[_boxes([(0.0, 0.0)])],
         gt_labels=[torch.tensor([0], dtype=torch.long)],
     )
-    assert torch.isclose(torch.tensor(metric_tight.result(EvalStage.VAL)["mAP"]), torch.tensor(0.0))
+    assert torch.isclose(
+        torch.tensor(metric_tight.result(EvalStage.VAL).metric_value(MetricKey(name="mAP"))),
+        torch.tensor(0.0),
+    )
 
     metric_loose = _suite(thresholds=(1.0,))
     _update(
@@ -146,7 +184,10 @@ def test_center_distance_ap_penalizes_tight_threshold_misses() -> None:
         gt_boxes=[_boxes([(0.0, 0.0)])],
         gt_labels=[torch.tensor([0], dtype=torch.long)],
     )
-    assert torch.isclose(torch.tensor(metric_loose.result(EvalStage.VAL)["mAP"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metric_loose.result(EvalStage.VAL).metric_value(MetricKey(name="mAP"))),
+        torch.tensor(1.0),
+    )
 
 
 def test_center_distance_ap_ignores_classes_without_ground_truth() -> None:
@@ -160,7 +201,9 @@ def test_center_distance_ap_ignores_classes_without_ground_truth() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
 
 
 def test_center_distance_map_reports_class_and_range_breakdowns() -> None:
@@ -176,11 +219,26 @@ def test_center_distance_map_reports_class_and_range_breakdowns() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert torch.isclose(torch.tensor(metrics["mAP_car"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["mAP_pedestrian"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["mAP_car_0m_50m"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["mAP_pedestrian_50m_90m"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["mAP_car_90m_121m"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP_car"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP_pedestrian"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP_car", range_suffix="0m_50m"))),
+        torch.tensor(1.0),
+    )
+    assert torch.isclose(
+        torch.tensor(
+            metrics.metric_value(MetricKey(name="mAP_pedestrian", range_suffix="50m_90m"))
+        ),
+        torch.tensor(1.0),
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP_car", range_suffix="90m_121m"))),
+        torch.tensor(1.0),
+    )
 
 
 def test_eval_class_range_filters_ground_truth_only_for_total_metric() -> None:
@@ -201,8 +259,8 @@ def test_eval_class_range_filters_ground_truth_only_for_total_metric() -> None:
     # phantom prediction remains, so AP is 0, and the monitored key is always
     # present, never dropped.
     report = metric.result(EvalStage.VAL)
-    assert report["mAP"] == 0.0
-    assert report["mAP_car"] == 0.0
+    assert report.metric_value(MetricKey(name="mAP")) == 0.0
+    assert report.metric_value(MetricKey(name="mAP_car")) == 0.0
 
 
 def test_eval_class_range_requires_class_names() -> None:
@@ -222,7 +280,9 @@ def test_min_num_points_filters_gt_num_points() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
 
 
 def test_accumulates_predictions_across_multiple_update_calls() -> None:
@@ -242,7 +302,9 @@ def test_accumulates_predictions_across_multiple_update_calls() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
 
 
 def test_center_distance_ap_reports_imperfect_precision_recall_curve() -> None:
@@ -258,7 +320,7 @@ def test_center_distance_ap_reports_imperfect_precision_recall_curve() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert 0.0 < metrics["mAP"] < 1.0
+    assert 0.0 < metrics.metric_value(MetricKey(name="mAP")) < 1.0
 
 
 def test_non_integer_detection3d_range_suffixes_do_not_collide() -> None:
@@ -278,8 +340,8 @@ def test_non_integer_detection3d_range_suffixes_do_not_collide() -> None:
 
     metrics = metric.result(EvalStage.VAL)
 
-    assert "mAP_0m_50m" in metrics
-    assert "mAP_0m_50p5m" in metrics
+    assert MetricKey(name="mAP", range_suffix="0m_50m") in metrics.metric_names()
+    assert MetricKey(name="mAP", range_suffix="0m_50p5m") in metrics.metric_names()
 
 
 def test_metric_eval_mixin_logs_test_map() -> None:
@@ -314,14 +376,14 @@ def test_metric_eval_mixin_logs_val_map() -> None:
     assert model.logged_metrics[-1]["val/det3d/mAP"] == pytest.approx(1.0)
 
 
-def test_metric_eval_mixin_rejects_missing_required_keys() -> None:
+def test_metric_eval_mixin_rejects_a_missing_eval_output_part() -> None:
     class _BadModel(_DummyDetection3DModel):
-        def build_eval_output(self, batch: dict[str, Any], outputs: Any) -> dict[str, Any]:
-            return {"gt_boxes": batch["gt_boxes"]}  # missing predictions / gt_labels
+        def build_eval_output(self, batch: dict[str, Any], outputs: Any) -> EvalOutput:
+            return EvalOutput()  # no detection3d frames for a detection suite
 
     model = _BadModel(metrics=[_suite(thresholds=(0.5,))])
     model.on_validation_epoch_start()
-    with pytest.raises(ValueError, match="predictions"):
+    with pytest.raises(ValueError, match="detection3d frames"):
         model.on_validation_batch_end(
             {"model_outputs": [_prediction([(0.0, 0.0)], [0.9], [0])]},
             {"gt_boxes": [_boxes([(0.0, 0.0)])], "gt_labels": [torch.tensor([0])]},
@@ -345,20 +407,50 @@ def test_detailed_center_distance_metrics_report_ap_aph_and_nds() -> None:
 
     metrics = metric.result(EvalStage.TEST)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["mAPH"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["AP_car_0p5m"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["APH_car_0p5m"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["num_match_car_0p5m"]), torch.tensor(10.0))
-    assert torch.isclose(torch.tensor(metrics["max_f1_car_0p5m"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["optimal_conf_car_0p5m"]), torch.tensor(0.91))
-    assert torch.isclose(torch.tensor(metrics["mATE_default"]), torch.tensor(0.0))
-    assert torch.isclose(torch.tensor(metrics["mAOE_default"]), torch.tensor(0.0))
-    assert torch.isclose(torch.tensor(metrics["mASE_default"]), torch.tensor(0.0))
-    assert torch.isclose(torch.tensor(metrics["mAVE_default"]), torch.tensor(0.0))
-    assert torch.isclose(torch.tensor(metrics["mAAE_default"]), torch.tensor(1.0))
-    assert torch.isclose(torch.tensor(metrics["map_based_nds"]), torch.tensor(0.9))
-    assert torch.isclose(torch.tensor(metrics["mAP_car_0m_50m"]), torch.tensor(1.0))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAPH"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="AP_car_0p5m"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="APH_car_0p5m"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="num_match_car_0p5m"))), torch.tensor(10.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="max_f1_car_0p5m"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="optimal_conf_car_0p5m"))),
+        torch.tensor(0.91),
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mATE_default"))), torch.tensor(0.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAOE_default"))), torch.tensor(0.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mASE_default"))), torch.tensor(0.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAVE_default"))), torch.tensor(0.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAAE_default"))), torch.tensor(1.0)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="map_based_nds"))), torch.tensor(0.9)
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP_car", range_suffix="0m_50m"))),
+        torch.tensor(1.0),
+    )
 
 
 def test_detailed_center_distance_metrics_penalize_heading_for_maph() -> None:
@@ -376,9 +468,18 @@ def test_detailed_center_distance_metrics_penalize_heading_for_maph() -> None:
 
     metrics = metric.result(EvalStage.TEST)
 
-    assert torch.isclose(torch.tensor(metrics["mAP"]), torch.tensor(1.0))
-    assert 0.0 < metrics["mAPH"] < metrics["mAP"]
-    assert torch.isclose(torch.tensor(metrics["mAOE_default"]), torch.tensor(torch.pi / 2))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAP"))), torch.tensor(1.0)
+    )
+    assert (
+        0.0
+        < metrics.metric_value(MetricKey(name="mAPH"))
+        < metrics.metric_value(MetricKey(name="mAP"))
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="mAOE_default"))),
+        torch.tensor(torch.pi / 2),
+    )
 
 
 def test_detailed_center_distance_metrics_report_optimal_error_subset() -> None:
@@ -386,7 +487,7 @@ def test_detailed_center_distance_metrics_report_optimal_error_subset() -> None:
         thresholds=(0.5,),
         class_names=("car",),
         ranges=(),
-        recall_targets={"default": 0.10},
+        recall_targets=(RecallTarget(name="default", recall=0.10),),
     )
     _update(
         metric,
@@ -414,23 +515,23 @@ def test_detailed_center_distance_metrics_report_optimal_error_subset() -> None:
 
     metrics = metric.result(EvalStage.TEST)
 
-    assert torch.isclose(torch.tensor(metrics["num_match_car_0p5m"]), torch.tensor(2.0))
     assert torch.isclose(
-        torch.tensor(metrics["tp_error_num_match_car_optimal_0p5m"]), torch.tensor(2.0)
+        torch.tensor(metrics.metric_value(MetricKey(name="num_match_car_0p5m"))), torch.tensor(2.0)
     )
-    assert torch.isclose(torch.tensor(metrics["optimal_conf_car_0p5m"]), torch.tensor(0.7))
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="tp_error_num_match_car_optimal_0p5m"))),
+        torch.tensor(2.0),
+    )
+    assert torch.isclose(
+        torch.tensor(metrics.metric_value(MetricKey(name="optimal_conf_car_0p5m"))),
+        torch.tensor(0.7),
+    )
 
 
 def test_match_by_cost_equals_reference_global_greedy() -> None:
     # The vectorized per-frame matcher must reproduce the straightforward
     # single-pass global greedy exactly: frame-local claims make per-frame
     # score order equivalent to global score order.
-    import numpy as np
-    import torch
-
-    from autoware_ml.metrics.detection3d.matching import cost_center, match_by_cost
-    from autoware_ml.metrics.detection3d.structures import Detection3DSample
-
     rng = np.random.default_rng(11)
 
     def _random_sample() -> Detection3DSample:

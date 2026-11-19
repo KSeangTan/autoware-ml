@@ -1,12 +1,26 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """The 3D detection metric suite: a task state-engine.
 
 ``Detection3DMetricSuite`` owns the per-frame prediction and ground-truth tensors
 as list states (so torchmetrics handles cross-GPU sync) and applies the GT
 filters at ``update`` time. It knows nothing about which metrics run: it builds
 a ``Detection3DState`` (overall and per range/filter) and hands it to the injected
-metrics. Region and collision filters need per-frame metadata (ego pose, scene token) in the
-eval output, so their keep-masks are precomputed per frame at update and nothing needs the map
-at compute time, DDP gathers only tensors.
+metrics. Region and collision filters need the per-frame metadata (ego pose, lanelet map) the
+eval frames carry, so their keep-masks are precomputed per frame at update and nothing needs
+the map at compute time, DDP gathers only tensors.
 """
 
 from __future__ import annotations
@@ -17,6 +31,7 @@ from typing import Any
 import numpy as np
 import torch
 
+from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.base import (
     IDENTITY,
     Metric,
@@ -30,10 +45,12 @@ from autoware_ml.metrics.detection3d.matching import (
     Detection3DState,
     clip_to_range,
     gt_keep_mask,
-    resolve_match_cost,
 )
 from autoware_ml.metrics.detection3d.naming import metric_token
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
+from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
+from autoware_ml.types.metrics import MatchCost
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +77,6 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
     """
 
     prefix = "det3d"
-    _required_keys = ("predictions", "gt_boxes", "gt_labels")
 
     def __init__(
         self,
@@ -76,7 +92,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         min_num_points: int = 0,
         low_point_policy: str = "drop",
         observed_only: bool = False,
-        match_cost: str = "center",
+        match_cost: MatchCost | str = MatchCost.CENTER,
         class_groups: dict[str, list[str]] | None = None,
         collision: Any = None,
         **kwargs: Any,
@@ -98,7 +114,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 positive, and a box nobody matches is no miss.
             observed_only: Count only the GT boxes the model observed in its stream so far, as
                 a temporal model reports in ``gt_observed``.
-            match_cost: Matching cost name, ``center`` or ``corner``.
+            match_cost: Cost the matching pairs boxes by, or its name (``center`` or
+                ``corner``) as a config spells it.
             class_groups: Group name to member class names. When set, labels are folded onto
                 the group taxonomy at state build, so matching happens between grouped classes.
             collision: Optional collision TTC provider. When set, the per-box
@@ -123,8 +140,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             )
         self.ignores_low_points = low_point_policy == "ignore"
         self.observed_only = bool(observed_only)
-        self.match_cost = str(match_cost)
-        resolve_match_cost(self.match_cost)  # a config typo must fail at build, not after the epoch
+        # A config typo must fail at build, not after the epoch.
+        self.match_cost = MatchCost(match_cost)
         self.collision = collision
         # When class_groups is set, GT/pred labels are folded onto the behaviour
         # taxonomy at state build (after the per-class GT filters), so matching
@@ -181,11 +198,11 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             if self.ignores_low_points:
                 self.add_state("ignore_region_masks", default=[], dist_reduce_fx=None)
 
-    def compute(self) -> dict[str, float]:
+    def compute(self) -> MetricReport:
         """Log TTC frame coverage once per epoch, then run the metric groups.
 
         Returns:
-            Metric keys mapped to values.
+            The suite's report.
         """
         self._log_ttc_coverage()
         return super().compute()
@@ -231,51 +248,45 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                         metric_range.name,
                     )
 
-    def required_keys(self) -> tuple[str, ...]:
-        """Fold in the collision provider's frame-context keys.
+    def requirements(self) -> MetricRequirements:
+        """The detection frames, plus the frame metadata and point counts the config reads.
 
         The collision TTC needs the ego pose and lanelet map path exactly like the
-        region filters do. Declaring them here makes a missing key fail loud at
-        the first batch instead of silently reporting zero coverage.
+        region filters do, and the ground truth point filter needs the point count of
+        every box. Declaring them makes a missing part fail loud at the first batch
+        instead of silently reporting zero coverage.
 
         Returns:
-            The required eval-output key names.
+            The requirements at this suite instance's stage.
         """
-        keys = super().required_keys()
-        if self.collision is not None:
-            keys = tuple(dict.fromkeys(keys + ("ego2global", "lanelet_map_path")))
-        if self.min_num_points > 0:
-            keys = tuple(dict.fromkeys(keys + ("gt_num_points",)))
-        if self.observed_only:
-            keys = tuple(dict.fromkeys(keys + ("gt_observed",)))
-        return keys
+        return MetricRequirements(
+            detection3d=True,
+            frame_meta=self.collision is not None or self._filters_need_frame_meta(),
+            gt_num_points=self.min_num_points > 0,
+            gt_observed=self.observed_only,
+        )
 
-    def update(self, eval_out: dict[str, Any]) -> None:
+    def update(self, eval_output: EvalOutput) -> None:
         """Accumulate one batch, applying every GT filter per frame.
 
         Args:
-            eval_out: Flat eval-output dict built by the model for one batch.
+            eval_output: The typed eval output the model built for one batch.
         """
-        predictions = eval_out["predictions"]
-        gt_boxes = eval_out["gt_boxes"]
-        gt_labels = eval_out["gt_labels"]
-        gt_num_points = eval_out.get("gt_num_points")
-        padding_mask = eval_out.get("padding_mask")
-        if len(predictions) != len(gt_boxes) or len(predictions) != len(gt_labels):
+        output = eval_output.detection3d
+        if output is None:
             raise ValueError(
-                "Detection metric expects equal numbers of predictions, gt_boxes, and gt_labels."
+                "The detection suite needs the detection3d frames, the eval output carries none."
             )
-        if self.min_num_points > 0 and gt_num_points is None:
+        if self.min_num_points > 0 and not output.check_all_gt_num_points:
             raise ValueError(
                 f"min_num_points={self.min_num_points} is configured but the eval output "
                 "carries no gt_num_points, the GT filter cannot be applied."
             )
 
-        for i, (prediction, boxes, labels) in enumerate(
-            zip(predictions, gt_boxes, gt_labels, strict=True)
-        ):
-            frame_boxes = boxes.detach().to(dtype=torch.float32)
-            frame_labels = labels.detach().to(dtype=torch.long)
+        for i, frame in enumerate(output.frames):
+            prediction = frame.predictions
+            frame_boxes = frame.gt_boxes.detach().to(dtype=torch.float32)
+            frame_labels = frame.gt_labels.detach().to(dtype=torch.long)
             if self.class_names and bool(
                 ((frame_labels < 0) | (frame_labels >= len(self.class_names))).any()
             ):
@@ -284,8 +295,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                     "classes, the evaluation pipeline has to drop the boxes of ignored classes."
                 )
             num_points = (
-                gt_num_points[i].detach().to(dtype=torch.long, device=frame_boxes.device)
-                if gt_num_points is not None
+                frame.gt_num_points.detach().to(dtype=torch.long, device=frame_boxes.device)
+                if frame.gt_num_points is not None
                 else None
             )
             # The boxes the suite evaluates at all, then split by the point count: the boxes
@@ -294,7 +305,11 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 frame_boxes, frame_labels, None, self.class_names or (), self.max_distances, 0
             )
             if self.observed_only:
-                evaluated &= eval_out["gt_observed"][i].to(device=evaluated.device)
+                if frame.gt_observed is None:
+                    raise ValueError(
+                        "observed_only needs gt_observed on every frame, the model reports none."
+                    )
+                evaluated &= frame.gt_observed.to(device=evaluated.device)
             low_points = (
                 num_points < self.min_num_points
                 if self.min_num_points > 0
@@ -304,52 +319,52 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             ignore = evaluated & low_points
 
             self._note_frame()
-            pred_boxes = prediction["bboxes_3d"].detach().to(dtype=torch.float32)
+            pred_boxes = prediction.bboxes_3d.detach().to(dtype=torch.float32)
+            pred_labels = prediction.labels_3d.detach().to(dtype=torch.long)
             self.pred_boxes.append(pred_boxes)
-            self.pred_scores.append(prediction["scores_3d"].detach().to(dtype=torch.float32))
-            self.pred_labels.append(prediction["labels_3d"].detach().to(dtype=torch.long))
+            self.pred_scores.append(prediction.scores_3d.detach().to(dtype=torch.float32))
+            self.pred_labels.append(pred_labels)
             self.gt_boxes.append(frame_boxes[keep])
             self.gt_labels.append(frame_labels[keep])
             if self.ignores_low_points:
                 self.ignore_boxes.append(frame_boxes[ignore])
                 self.ignore_labels.append(frame_labels[ignore])
-            is_padding = bool(padding_mask[i]) if padding_mask is not None else False
-            self.padding.append(torch.tensor([is_padding], device=frame_boxes.device))
+            self.padding.append(torch.tensor([frame.is_padding], device=frame_boxes.device))
 
             if self.collision is not None:
-                covered = self._ttc_frame_covered(eval_out, i)
+                frame_meta = self._collision_frame_meta(frame.frame_meta)
+                covered = self.collision.available(frame_meta.lanelet_map_path)
                 self.ttc_covered.append(torch.tensor([covered], device=frame_boxes.device))
-                if not is_padding:
+                if not frame.is_padding:
                     self.ttc_frames_seen += 1
                     self.ttc_frames_covered += int(covered)
                 self.gt_ttc.append(
-                    self._frame_ttc(frame_boxes[keep], frame_labels[keep], eval_out, i, covered)
+                    self._frame_ttc(frame_boxes[keep], frame_labels[keep], frame_meta, covered)
                 )
                 self.pred_ttc.append(
                     self._frame_ttc(
                         pred_boxes,
-                        prediction["labels_3d"].detach().to(dtype=torch.long),
-                        eval_out,
-                        i,
+                        pred_labels,
+                        frame_meta,
                         covered,
-                        scores=prediction["scores_3d"].detach(),
+                        scores=prediction.scores_3d.detach(),
                     )
                 )
 
             if self._component_filters and self._stage_filter_keys():
-                available = self._frame_region_availability(eval_out, i)
+                available = self._frame_region_availability(frame.frame_meta)
                 self.region_available.append(
                     torch.tensor(available, dtype=torch.bool, device=frame_boxes.device)
                 )
                 self.gt_region_masks.append(
-                    self._region_columns(frame_boxes[keep], eval_out, i, available)
+                    self._region_columns(frame_boxes[keep], frame.frame_meta, available)
                 )
                 self.pred_region_masks.append(
-                    self._region_columns(pred_boxes, eval_out, i, available)
+                    self._region_columns(pred_boxes, frame.frame_meta, available)
                 )
                 if self.ignores_low_points:
                     self.ignore_region_masks.append(
-                        self._region_columns(frame_boxes[ignore], eval_out, i, available)
+                        self._region_columns(frame_boxes[ignore], frame.frame_meta, available)
                     )
 
     def bind_stage(self, stage: Any) -> None:
@@ -367,20 +382,31 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         ):
             self.collision = None
 
-    def _ttc_frame_covered(self, eval_out: dict[str, Any], frame_index: int) -> bool:
-        """Whether this frame carries a lanelet map for TTC.
+    @staticmethod
+    def _collision_frame_meta(frame_meta: FrameMetaSample | None) -> FrameMetaSample:
+        """The frame metadata the collision provider reads, guaranteed by the requirements.
 
-        The ego pose and map path themselves are guaranteed by
-        :meth:`required_keys` at the first batch.
+        Args:
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
+
+        Returns:
+            The metadata.
+
+        Raises:
+            ValueError: If the frame carries no metadata.
         """
-        return self.collision.available(eval_out["lanelet_map_path"][frame_index])
+        if frame_meta is None:
+            raise ValueError(
+                "The collision provider reads the ego pose and lanelet map path of every "
+                "frame, the model's build_eval_output must attach the frame metadata."
+            )
+        return frame_meta
 
     def _frame_ttc(
         self,
         boxes: torch.Tensor,
         labels: torch.Tensor,
-        eval_out: dict[str, Any],
-        frame_index: int,
+        frame_meta: FrameMetaSample,
         covered: bool,
         scores: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -397,8 +423,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         ttc = self.collision.per_box_ttc(
             boxes.detach().cpu().numpy().astype(np.float64),
             labels.detach().cpu().numpy().astype(np.int64),
-            eval_out["ego2global"][frame_index],
-            eval_out["lanelet_map_path"][frame_index],
+            frame_meta.ego2global,
+            frame_meta.lanelet_map_path,
             scores=None if scores is None else scores.cpu().numpy().astype(np.float64),
             score_floor=self._ttc_score_floor(),
         )
@@ -416,7 +442,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             if component.needs_ttc
         )
 
-    def _frame_region_availability(self, eval_out: dict[str, Any], frame_index: int) -> list[bool]:
+    def _frame_region_availability(self, frame_meta: FrameMetaSample | None) -> list[bool]:
         """Per region filter: active at this stage *and* its map present this frame.
 
         Tallies the per-filter coverage counters (a scene missing its lanelet map
@@ -426,8 +452,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         active = self._stage_filter_keys()
         available = []
         for index, metric_filter in enumerate(self._component_filters):
-            is_available = metric_filter.cache_key in active and metric_filter.available(
-                {key: eval_out[key][frame_index] for key in metric_filter.required_eval_keys}
+            is_available = metric_filter.cache_key in active and self._filter_available(
+                metric_filter, frame_meta
             )
             if metric_filter.cache_key in active:
                 self._note_frame_coverage(index, is_available)
@@ -437,8 +463,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
     def _region_columns(
         self,
         boxes: torch.Tensor,
-        eval_out: dict[str, Any],
-        frame_index: int,
+        frame_meta: FrameMetaSample | None,
         available: list[bool],
     ) -> torch.Tensor:
         """Per-box keep-mask for each region filter, as an ``(N, F)`` bool tensor.
@@ -446,7 +471,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         Only filters that are active at this stage *and* whose map is available for
         this frame are evaluated. The other columns stay ``False`` and are never
         read (their groups are skipped at compute, or the scene has no map), so a
-        validation clone never touches test-only context keys and a map-less scene
+        validation clone never touches test-only frame metadata and a map-less scene
         contributes nothing to the slice. The full box rows are passed (not just
         centers) so region filters can test footprint overlap.
         """
@@ -454,10 +479,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         columns = []
         for index, metric_filter in enumerate(self._component_filters):
             if available[index]:
-                context = {
-                    key: eval_out[key][frame_index] for key in metric_filter.required_eval_keys
-                }
-                columns.append(metric_filter.keep(elements, context))
+                columns.append(metric_filter.keep_boxes(elements, frame_meta))
             else:
                 columns.append(np.zeros(elements.shape[0], dtype=bool))
         stacked = (

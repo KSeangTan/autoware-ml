@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for behaviour-taxonomy class grouping (resolve + fold, confusion + point suites)."""
 
 from __future__ import annotations
@@ -12,6 +26,11 @@ from autoware_ml.metrics.segmentation3d.error_clusters import ErrorClusters
 from autoware_ml.metrics.segmentation3d.iou import IoU
 from autoware_ml.metrics.segmentation3d.point_cloud import Segmentation3DPointCloudMetricSuite
 from autoware_ml.metrics.segmentation3d.suite import Segmentation3DConfusionMatrixMetricSuite
+from autoware_ml.metrics.report import MetricKey
+from autoware_ml.metrics.tests.eval_output_fixtures import (
+    segmentation_eval_output,
+    segmentation_frame,
+)
 
 NAMES = ("car", "truck", "road", "sidewalk")
 GROUPS = {"grouped_vehicle": ["car", "truck"], "grouped_flat": ["road", "sidewalk"]}
@@ -74,15 +93,15 @@ def _confusion_suite(class_groups) -> Segmentation3DConfusionMatrixMetricSuite:
 def _update_confusion(suite) -> None:
     # car/truck confused with each other, road/sidewalk confused with each other.
     suite.update(
-        {
-            "seg3d_frames": [
-                {
-                    "pred": torch.tensor([0, 1, 2, 3]),
-                    "target": torch.tensor([1, 0, 3, 2]),
-                    "coord": torch.zeros((4, 3)),
-                }
+        segmentation_eval_output(
+            [
+                segmentation_frame(
+                    pred=torch.tensor([0, 1, 2, 3]),
+                    target=torch.tensor([1, 0, 3, 2]),
+                    coord=torch.zeros((4, 3)),
+                )
             ]
-        }
+        )
     )
 
 
@@ -90,18 +109,24 @@ def test_confusion_grouped_folds_intra_group_confusion_to_tp() -> None:
     suite = _confusion_suite(GROUPS)
     _update_confusion(suite)
     report = suite.result(EvalStage.TEST)
-    assert report["iou_grouped_vehicle"] == pytest.approx(1.0)  # car/truck confusion is a hit
-    assert report["iou_grouped_flat"] == pytest.approx(1.0)
-    assert report["mIoU"] == pytest.approx(1.0)
-    assert "iou_car" not in report  # trained classes are gone in the grouped suite
+    assert report.metric_value(MetricKey(name="iou_grouped_vehicle")) == pytest.approx(
+        1.0
+    )  # car/truck confusion is a hit
+    assert report.metric_value(MetricKey(name="iou_grouped_flat")) == pytest.approx(1.0)
+    assert report.metric_value(MetricKey(name="mIoU")) == pytest.approx(1.0)
+    assert (
+        MetricKey(name="iou_car") not in report.metric_names()
+    )  # trained classes are gone in the grouped suite
 
 
 def test_confusion_per_class_still_penalizes_confusion() -> None:
     suite = _confusion_suite(None)
     _update_confusion(suite)
     report = suite.result(EvalStage.TEST)
-    assert report["iou_car"] == pytest.approx(0.0)  # every car predicted as truck
-    assert "iou_grouped_vehicle" not in report
+    assert report.metric_value(MetricKey(name="iou_car")) == pytest.approx(
+        0.0
+    )  # every car predicted as truck
+    assert MetricKey(name="iou_grouped_vehicle") not in report.metric_names()
 
 
 def test_point_suite_serves_both_taxonomies_from_one_cache() -> None:
@@ -116,24 +141,28 @@ def test_point_suite_serves_both_taxonomies_from_one_cache() -> None:
         class_groups=GROUPS,
     )
     suite.update(
-        {
-            "seg3d_frames": [
-                {
-                    "coord": torch.tensor([[0.0, 0, 0], [10.0, 0, 0], [20.0, 0, 0], [30.0, 0, 0]]),
-                    "target": torch.tensor([0, 1, 2, 3]),  # car, truck, road, sidewalk
-                    "pred": torch.tensor([1, 0, 3, 2]),  # all intra-group confusion
-                    "scores": torch.full((4, 4), 0.25),
-                }
+        segmentation_eval_output(
+            [
+                segmentation_frame(
+                    coord=torch.tensor([[0.0, 0, 0], [10.0, 0, 0], [20.0, 0, 0], [30.0, 0, 0]]),
+                    target=torch.tensor([0, 1, 2, 3]),  # car, truck, road, sidewalk
+                    pred=torch.tensor([1, 0, 3, 2]),  # all intra-group confusion
+                    scores=torch.full((4, 4), 0.25),
+                )
             ]
-        }
+        )
     )
     report = suite.result(EvalStage.TEST)
     # Trained view: every point is wrong (intra-group confusion counts).
-    assert report["error_rate"] == pytest.approx(1.0)
+    assert report.metric_value(MetricKey(name="error_rate")) == pytest.approx(1.0)
     # Grouped view: the fold makes every point correct.
-    assert report["grouped/error_rate"] == pytest.approx(0.0)
-    assert report["grouped/error_rate_grouped_vehicle"] == pytest.approx(0.0)
-    assert report["grouped/error_rate_grouped_flat"] == pytest.approx(0.0)
+    assert report.metric_value(MetricKey(name="error_rate", view="grouped")) == pytest.approx(0.0)
+    assert report.metric_value(
+        MetricKey(name="error_rate_grouped_vehicle", view="grouped")
+    ) == pytest.approx(0.0)
+    assert report.metric_value(
+        MetricKey(name="error_rate_grouped_flat", view="grouped")
+    ) == pytest.approx(0.0)
 
 
 def test_point_suite_requires_grouped_components_with_class_groups() -> None:
@@ -160,16 +189,16 @@ def test_point_suite_grouped_confidence_is_the_predicted_groups_mass() -> None:
     # Folded: vehicle 0.4, flat 0.6, the reported group is vehicle, so the
     # grouped confidence must be 0.4, never the 0.6 max.
     suite.update(
-        {
-            "seg3d_frames": [
-                {
-                    "coord": torch.zeros((1, 3)),
-                    "pred": torch.tensor([0]),
-                    "target": torch.tensor([2]),
-                    "scores": torch.tensor([[0.4, 0.0, 0.35, 0.25]]),
-                }
+        segmentation_eval_output(
+            [
+                segmentation_frame(
+                    coord=torch.zeros((1, 3)),
+                    pred=torch.tensor([0]),
+                    target=torch.tensor([2]),
+                    scores=torch.tensor([[0.4, 0.0, 0.35, 0.25]]),
+                )
             ]
-        }
+        )
     )
     trained = suite.state_for(None)
     # The grouped frame view is only reduced to scalars by compute(), so the per-point grouped

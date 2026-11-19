@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Counts and recall of the ground truth a suite ignores for its point count."""
 
 from __future__ import annotations
@@ -8,6 +22,7 @@ from autoware_ml.metrics.base import EvalStage, Metric, number_token
 from autoware_ml.metrics.detection3d.matching import Detection3DState
 from autoware_ml.metrics.detection3d.naming import label_metric_name
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
+from autoware_ml.metrics.report import MetricReport
 
 
 class IgnoredBoxes(Metric[Detection3DState]):
@@ -55,7 +70,7 @@ class IgnoredBoxes(Metric[Detection3DState]):
         if any(not 0.0 <= score <= 1.0 for score in self.score_thresholds):
             raise ValueError("score_thresholds must lie in [0, 1].")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> dict[str, float]:
+    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
         """Count the ignored boxes and the predictions that matched them.
 
         Args:
@@ -63,10 +78,11 @@ class IgnoredBoxes(Metric[Detection3DState]):
             stage: Evaluation stage requesting the metrics.
 
         Returns:
-            Mapping of metric names to scalar values, empty when the suite ignores no box.
+            The counts and recalls, empty when the suite ignores no box.
         """
+        report = MetricReport()
         if not state.ignores_low_points:
-            return {}
+            return report
 
         labels = state.labels(full=True)
         totals = {}
@@ -80,20 +96,22 @@ class IgnoredBoxes(Metric[Detection3DState]):
             np.concatenate(list(matched_scores.values())) if labels else np.zeros(0, np.float64)
         )
         total = sum(totals.values())
-        report = {
-            "num_ignored_gts": float(total),
-            "num_ignored_preds": float(all_scores.shape[0]),
-            "ignored_recall": _recall(all_scores, 0.0, total),
-        }
+        report.record("num_ignored_gts", float(total))
+        report.record("num_ignored_preds", float(all_scores.shape[0]))
+        report.record("ignored_recall", _recall(all_scores, 0.0, total))
         for score in self.score_thresholds:
-            report[f"ignored_recall_conf{number_token(score)}"] = _recall(all_scores, score, total)
+            report.record(
+                f"ignored_recall_conf{number_token(score)}", _recall(all_scores, score, total)
+            )
         if stage is EvalStage.VAL:
             return report
 
         for label in labels:
             name = label_metric_name(label, state.class_names)
-            report[f"num_ignored_gts_{name}"] = float(totals[label])
-            report[f"ignored_recall_{name}"] = _recall(matched_scores[label], 0.0, totals[label])
+            report.record(f"num_ignored_gts_{name}", float(totals[label]))
+            report.record(
+                f"ignored_recall_{name}", _recall(matched_scores[label], 0.0, totals[label])
+            )
         return report
 
 

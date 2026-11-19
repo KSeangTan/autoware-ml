@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Record table schema and the dataset record of one of its rows."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Sequence, Mapping
+from typing import Any
+from collections.abc import Sequence, Mapping
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict

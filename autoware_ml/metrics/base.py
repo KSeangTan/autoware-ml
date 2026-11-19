@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Core metric framework shared across tasks.
 
 Metrics are built on ``torchmetrics``. The design separates two concerns:
@@ -12,6 +26,8 @@ Metrics are built on ``torchmetrics``. The design separates two concerns:
 
 This module holds only the task-agnostic pieces: the lifecycle ``EvalStage``,
 the radial ``MetricRange`` used for distance buckets, and the two base classes.
+Every metric value travels in a :class:`~autoware_ml.metrics.report.MetricReport`,
+whose typed keys place it in a filter slice, a range window and a suite prefix.
 """
 
 from __future__ import annotations
@@ -22,9 +38,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Generic, TypeVar
 
+from jaxtyping import Bool, Float
 import numpy as np
 import torch.distributed
 import torchmetrics
+
+from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
+from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +121,15 @@ class MetricFilter(ABC):
     (detection boxes, segmentation points) a metric sees, exactly as the range
     bins do. ``name`` prefixes the metric's keys (empty for the identity filter).
     ``cache_key`` groups components that share a filter so the suite builds the
-    filtered sub-state once. ``required_eval_keys`` names the per-frame data the
-    filter needs (e.g. the ego pose), folded into the suite's fail-loud check.
+    filtered sub-state once. ``needs_frame_meta`` tells whether the filter reads
+    the frame metadata
+    (:class:`~autoware_ml.dataclasses.batch.frame_meta.FrameMetaSample`), e.g. the
+    ego pose. A filter that does makes its suite require the frame metadata,
+    checked loud at the first batch.
     """
 
     name: str = ""
-    required_eval_keys: tuple[str, ...] = ()
+    needs_frame_meta: bool = False
 
     @property
     def cache_key(self) -> str:
@@ -113,22 +137,39 @@ class MetricFilter(ABC):
         return self.name
 
     @abstractmethod
-    def keep(self, xyz: Any, context: dict[str, Any]) -> Any:
-        """Boolean mask over elements to retain.
+    def keep_points(
+        self, points: Float[np.ndarray, "num_points 3"], frame_meta: FrameMetaSample | None
+    ) -> Bool[np.ndarray, " num_points"]:
+        """Boolean mask over the points to retain.
 
         Args:
-            xyz: Bare base_link points ``(N, 3)`` or full detection box rows
-                ``(N, 7+)``. Concrete filters dispatch on the column count so a
-                box's whole footprint (not just its center) can be tested.
-            context: Per-frame values named in ``required_eval_keys`` (e.g.
-                ``ego2global``, ``scene_token``), supplied by the suite from the
-                model's eval-output.
+            points: Point positions in base_link.
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
 
         Returns:
-            Boolean mask over the input elements, true for those to keep.
+            Boolean mask over the points, true for those to keep.
         """
 
-    def available(self, context: dict[str, Any]) -> bool:
+    @abstractmethod
+    def keep_boxes(
+        self,
+        boxes: Float[np.ndarray, "num_boxes num_box_params"],
+        frame_meta: FrameMetaSample | None,
+    ) -> Bool[np.ndarray, " num_boxes"]:
+        """Boolean mask over the detection boxes to retain.
+
+        The full box rows are given, so a filter can test the whole footprint of a
+        box and not only its center.
+
+        Args:
+            boxes: Box rows ``[cx, cy, cz, dx, dy, dz, yaw, ...]`` in base_link.
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
+
+        Returns:
+            Boolean mask over the boxes, true for those to keep.
+        """
+
+    def available(self, frame_meta: FrameMetaSample | None) -> bool:
         """Whether this filter can evaluate the given frame.
 
         A filter that needs external data absent for some frames (e.g. a lanelet
@@ -136,15 +177,34 @@ class MetricFilter(ABC):
         frame from this filter's bucket (the unfiltered metrics still see it)
         and counts the exclusion. The default filter always applies. This is an
         explicit availability check by design: a resource that *should* exist but
-        is corrupt must still fail loud inside ``keep``, never be caught here.
+        is corrupt must still fail loud inside the keep methods, never be caught here.
 
         Args:
-            context: Per-frame values named in ``required_eval_keys``.
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
 
         Returns:
             Whether the frame enters this filter's bucket.
         """
         return True
+
+    def require_frame_meta(self, frame_meta: FrameMetaSample | None) -> FrameMetaSample:
+        """The frame metadata, for a filter that cannot work without it.
+
+        Args:
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
+
+        Returns:
+            The frame metadata.
+
+        Raises:
+            ValueError: If the frame carries no metadata.
+        """
+        if frame_meta is None:
+            raise ValueError(
+                f"Filter {self.name!r} reads the frame metadata, the model's "
+                "build_eval_output must attach it."
+            )
+        return frame_meta
 
 
 class IdentityFilter(MetricFilter):
@@ -152,17 +212,35 @@ class IdentityFilter(MetricFilter):
 
     name = ""
 
-    def keep(self, xyz: Any, context: dict[str, Any]) -> Any:
-        """All-true mask over the given elements.
+    def keep_points(
+        self, points: Float[np.ndarray, "num_points 3"], frame_meta: FrameMetaSample | None
+    ) -> Bool[np.ndarray, " num_points"]:
+        """All-true mask over the given points.
 
         Args:
-            xyz: Point or box rows ``(N, ...)``.
-            context: Per-frame values, unused here.
+            points: Point positions in base_link.
+            frame_meta: Metadata of the frame, unused here.
 
         Returns:
-            Boolean mask of ``N`` true values.
+            Boolean mask of true values, one per point.
         """
-        return np.ones((len(xyz),), dtype=bool)
+        return np.ones((len(points),), dtype=bool)
+
+    def keep_boxes(
+        self,
+        boxes: Float[np.ndarray, "num_boxes num_box_params"],
+        frame_meta: FrameMetaSample | None,
+    ) -> Bool[np.ndarray, " num_boxes"]:
+        """All-true mask over the given boxes.
+
+        Args:
+            boxes: Box rows in base_link.
+            frame_meta: Metadata of the frame, unused here.
+
+        Returns:
+            Boolean mask of true values, one per box.
+        """
+        return np.ones((len(boxes),), dtype=bool)
 
 
 IDENTITY = IdentityFilter()
@@ -177,9 +255,7 @@ class Metric(ABC, Generic[StateT]):
     A metric is a stateless strategy: it reads the synced ``state`` the suite
     builds and returns its slice of the report. ``stages`` declares when it runs
     and is configurable, so the same metric can be light at validation and full
-    at test purely from config. ``required_eval_keys`` names any extra keys the
-    metric needs in the model's eval-output, folded into the suite's own
-    required-key check so a misconfigured metric fails loud at the first batch.
+    at test purely from config.
     ``filter`` is an optional region/selection axis (default ``None`` means
     whole-scene) by which the suite groups components and prefixes their keys.
     ``needs_ttc`` declares that the metric reads the per-box collision TTC, so
@@ -196,7 +272,6 @@ class Metric(ABC, Generic[StateT]):
     the suite reports it once per filter slice instead of once per range.
     """
 
-    required_eval_keys: tuple[str, ...] = ()
     needs_ttc: bool = False
     ttc_score_floor: float = 0.0
     needs_boxes: bool = False
@@ -220,15 +295,18 @@ class Metric(ABC, Generic[StateT]):
         self.filter: MetricFilter = filter if filter is not None else IDENTITY
 
     @abstractmethod
-    def evaluate(self, state: StateT, stage: EvalStage) -> dict[str, float]:
-        """Compute this metric's keys from the suite's synced ``state``.
+    def evaluate(self, state: StateT, stage: EvalStage) -> MetricReport:
+        """Compute this metric's values from the suite's synced ``state``.
+
+        The metric records its values under bare names. The suite places them in
+        the filter slice and range window it evaluated the state for.
 
         Args:
             state: State for one (filter, range) bucket.
             stage: Evaluation stage being reported.
 
         Returns:
-            Metric keys mapped to values.
+            This metric's report.
         """
 
 
@@ -241,11 +319,10 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
     and once per range, then asks each stage-applicable metric to ``evaluate``.
 
     Subclasses implement the task-specific parts only: ``add_state`` (in their
-    ``__init__``), ``update``, and ``state_for``.
+    ``__init__``), ``update``, ``state_for`` and ``requirements``.
     """
 
     prefix: str = ""
-    _required_keys: tuple[str, ...] = ()
 
     full_state_update: bool = False
 
@@ -380,25 +457,31 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             if self._stage in component.stages and component.filter.name
         }
 
-    def required_keys(self) -> tuple[str, ...]:
-        """Eval-output keys needed at this suite instance's stage.
-
-        Returns:
-            The required eval-output key names.
-        """
-        extra = tuple(
-            key
-            for component in self.active_components()
-            for key in (*component.required_eval_keys, *component.filter.required_eval_keys)
+    def _filters_need_frame_meta(self) -> bool:
+        """Whether a filter active at this stage reads the frame metadata."""
+        return any(
+            component.filter.needs_frame_meta
+            for component in self._filterable_components()
+            if self._stage in component.stages
         )
-        return tuple(dict.fromkeys(tuple(type(self)._required_keys) + extra))
 
     @abstractmethod
-    def update(self, eval_out: dict[str, Any]) -> None:
+    def requirements(self) -> MetricRequirements:
+        """What this suite needs from the eval output at its stage.
+
+        The mixin checks it against the first batch, so a model whose output lacks
+        a part a configured metric reads fails loud with both named.
+
+        Returns:
+            The requirements.
+        """
+
+    @abstractmethod
+    def update(self, eval_output: EvalOutput) -> None:
         """Accumulate one batch into the suite's state.
 
         Args:
-            eval_out: Flat eval-output dict built by the model for one batch.
+            eval_output: The typed eval output the model built for one batch.
         """
 
     @abstractmethod
@@ -413,43 +496,35 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             State restricted to the requested (filter, range) bucket.
         """
 
-    def compute(self) -> dict[str, float]:
+    def compute(self) -> MetricReport:
         """Build state and run metrics across the filter and range axes.
 
         Components are grouped by filter so each filtered sub-state (and its
         memoized matching) is built once and shared by every component using it.
 
         Returns:
-            Metric keys mapped to values, across all components and buckets.
+            The report across all components, filter slices and range windows.
         """
         self._log_coverage()
         return self._compute_report(self.active_components(), self.state_for)
 
-    def _compute_report(self, components: list[Metric[StateT]], state_builder) -> dict[str, float]:
+    def _compute_report(self, components: list[Metric[StateT]], state_builder) -> MetricReport:
         """Run ``components`` across the filter and range axes of ``state_builder``.
 
         ``state_builder(range, filter)`` supplies the state. Parameterizing it
         lets a suite serve a second taxonomy view (e.g. behaviour groups) from
         the same accumulation.
         """
-        report: dict[str, float] = {}
+        report = MetricReport()
         groups: dict[str, tuple[MetricFilter, list[Metric[StateT]]]] = {}
         for component in components:
             metric_filter = component.filter
             groups.setdefault(metric_filter.cache_key, (metric_filter, []))[1].append(component)
         for metric_filter, group_components in groups.values():
-            for key, value in self._run_group(
-                metric_filter, group_components, state_builder
-            ).items():
-                # Groups are keyed by cache_key but keys carry the filter's
-                # display name: two same-name filters with different parameters
-                # must not silently overwrite each other across groups.
-                if key in report:
-                    raise ValueError(
-                        f"Two filter groups emit the same key {key!r}. Give one "
-                        "filter a distinct name."
-                    )
-                report[key] = value
+            # Groups are keyed by cache_key but keys carry the filter's display
+            # name: two same-name filters with different parameters must not
+            # silently overwrite each other across groups, the merge rejects that.
+            report.merge(self._run_group(metric_filter, group_components, state_builder))
         return report
 
     def _note_frame(self) -> None:
@@ -486,37 +561,47 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         if available:
             self.region_frames_covered[index] += 1
 
-    def _frame_filter_context(
-        self, index: int, metric_filter: MetricFilter, frame: dict[str, Any]
-    ) -> dict[str, Any] | None:
-        """The filter's context read out of one ``seg3d_frames`` entry.
+    def _frame_available(
+        self, index: int, metric_filter: MetricFilter, frame_meta: FrameMetaSample | None
+    ) -> bool:
+        """Whether the filter covers one frame, tallying its coverage.
 
-        A filter's per-frame keys (ego pose, scene token) live inside the frame
-        entry rather than at the eval-output top level, so they are checked here,
-        per frame. Coverage is tallied for the filter at ``index`` either way, so
-        a slice reported over fewer scenes is never silent.
+        Coverage is tallied for the filter at ``index`` either way, so a slice
+        reported over fewer scenes is never silent.
 
         Args:
             index: Position of the filter in the registered component filters.
-            metric_filter: The filter asking for its context.
-            frame: One ``seg3d_frames`` entry.
+            metric_filter: The filter asked about the frame.
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
 
         Returns:
-            The context, or ``None`` for a scene the filter cannot cover.
+            Whether the frame enters the filter's slice.
+        """
+        available = self._filter_available(metric_filter, frame_meta)
+        self._note_frame_coverage(index, available)
+        return available
+
+    @staticmethod
+    def _filter_available(metric_filter: MetricFilter, frame_meta: FrameMetaSample | None) -> bool:
+        """Whether the filter covers one frame, checking its metadata first.
+
+        The check lives here and not only in the filters, so a filter that sets
+        ``needs_frame_meta`` and forgets ``require_frame_meta`` cannot count a
+        frame without metadata as covered.
+
+        Args:
+            metric_filter: The filter asked about the frame.
+            frame_meta: Metadata of the frame, ``None`` when the dataset attached none.
+
+        Returns:
+            Whether the frame enters the filter's slice.
 
         Raises:
-            ValueError: If the frame lacks a key the filter declared.
+            ValueError: If the filter reads the metadata and the frame carries none.
         """
-        missing = [key for key in metric_filter.required_eval_keys if key not in frame]
-        if missing:
-            raise ValueError(
-                f"Filter {metric_filter.name!r} needs {missing} inside each seg3d_frames "
-                "entry, the model's build_eval_output must add them."
-            )
-        context = {key: frame[key] for key in metric_filter.required_eval_keys}
-        available = metric_filter.available(context)
-        self._note_frame_coverage(index, available)
-        return context if available else None
+        if metric_filter.needs_frame_meta:
+            metric_filter.require_frame_meta(frame_meta)
+        return metric_filter.available(frame_meta)
 
     def _log_coverage(self) -> None:
         """Log per-filter frame coverage once per epoch.
@@ -555,10 +640,10 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
 
     def _run_group(
         self, metric_filter: MetricFilter, components: list[Metric[StateT]], state_builder
-    ) -> dict[str, float]:
+    ) -> MetricReport:
         windows: list[tuple[MetricRange | None, str]] = [(None, "")]
         windows += [(metric_range, range_suffix(metric_range)) for metric_range in self.ranges]
-        report: dict[str, float] = {}
+        report = MetricReport()
         for metric_range, suffix in windows:
             state = state_builder(metric_range, metric_filter)
             for component in components:
@@ -566,22 +651,15 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
                     continue
                 if metric_range is not None and component.range_invariant:
                     continue
-                for name, value in component.evaluate(state, self._stage).items():
-                    # Key names come from the component's OWN filter: filters are
-                    # grouped by cache_key (equal masks), but two same-mask
-                    # filters may carry different display names.
-                    key = self._compose_key(component.filter, name, suffix)
-                    if key in report:
-                        raise ValueError(
-                            f"Two metrics emit the same key {key!r}. Give one a distinct name."
-                        )
-                    report[key] = value
+                # Keys are placed under the component's OWN filter name: filters
+                # are grouped by cache_key (equal masks), but two same-mask
+                # filters may carry different display names.
+                report.merge(
+                    component.evaluate(state, self._stage),
+                    range_suffix=suffix,
+                    filter_name=component.filter.name,
+                )
         return report
-
-    @staticmethod
-    def _compose_key(metric_filter: MetricFilter, name: str, suffix: str) -> str:
-        base = f"{name}_{suffix}" if suffix else name
-        return f"{metric_filter.name}/{base}" if metric_filter.name else base
 
     def runs_at(self, stage: EvalStage) -> bool:
         """Whether any component reports at ``stage``.
@@ -598,7 +676,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         """
         return any(stage in component.stages for component in self.components)
 
-    def result(self, stage: EvalStage) -> dict[str, float]:
+    def result(self, stage: EvalStage) -> MetricReport:
         """Set the reporting stage and compute. torchmetrics syncs inside compute.
 
         Call once per epoch on a freshly ``reset`` suite. The mixin clones a suite
@@ -608,7 +686,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             stage: Evaluation stage to report for.
 
         Returns:
-            Metric keys mapped to values.
+            The suite's report, keys placed in their filter slice and range window.
         """
         self._stage = stage
         return self.compute()

@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """
 This code provides the base class for 3D bounding boxes in different coordinate systems.
 It defines the interface and common properties for 3D bounding boxes, which can be extended by
@@ -10,7 +24,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import copy
-from typing import Sequence
+from collections.abc import Sequence
 
 from jaxtyping import Float32, Int32, Int64, Bool
 import torch
@@ -363,31 +377,17 @@ class BaseBBoxes3D(ABC):
         raise NotImplementedError("Subclasses must implement the `corners` property.")
 
     @abstractmethod
-    def corners_to_surfaces_3d(self) -> Float32[Tensor, "num_bboxes 6 4 3"]:
-        """
-        Get the corners of the 3D bounding boxes in the form of surfaces.
-
-        Returns:
-            (num_bboxes, 6, 4, 3): The corners of the 3D bounding boxes as surfaces, where
-                6 is the number of surface, 4 is the number of corners for each surface,
-                and 3 is the (x, y, z) coordinates.
-        """
-        raise NotImplementedError(
-            "Subclasses must implement the `corners_to_surfaces_3d` property."
-        )
-
-    @abstractmethod
     def compute_points_in_bboxes(
         self, points: Float32[Tensor, "num_points 3"]
     ) -> Bool[Tensor, "num_bboxes num_points"]:
         """
-        Compute the number of points inside each 3D bounding box.
+        Mark the points inside every 3D bounding box, the surface included.
 
         Args:
             points (Float32[Tensor, "num_points 3"]): The point cloud data in shape (N, 3).
 
         Returns:
-            Float32[Tensor, "num_bboxes num_points"]: A tensor mask indicating which points are
+            Bool[Tensor, "num_bboxes num_points"]: A tensor mask indicating which points are
             inside each bounding box.
         """
         raise NotImplementedError(
@@ -658,6 +658,7 @@ class BaseBBoxes3D(ABC):
                 representation of the 3D bounding boxes.
             bbox_labels (npt.NDArray[np.int32], (num_bboxes,)): A NumPy array representation of the
                 labels of the 3D bounding boxes.
+            bbox_label_names (Sequence[str]): The label names of the 3D bounding boxes.
             bbox_num_lidar_points (npt.NDArray[np.int32], (num_bboxes,)): A NumPy array representation of the
                 number of lidar points in each 3D bounding box.
             bbox_instance_ids (npt.NDArray[np.int64], (num_bboxes,)): Object identity of every box.

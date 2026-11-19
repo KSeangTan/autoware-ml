@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Protocol of the interface of the dataset splitters."""
+
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import Sequence, Protocol
+from typing import Protocol
+from collections.abc import Sequence
 from types import MappingProxyType
 
 import polars as pl

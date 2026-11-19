@@ -1,11 +1,27 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for the PTv3 joint segmentation and Sparse4D detection model."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import onnx
 import pytest
 import torch
+from omegaconf import OmegaConf
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
@@ -22,6 +38,7 @@ from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import (
 from autoware_ml.models.detection3d.heads.sparse4d.sparse_query_head import (
     TEMPORAL_STATE_INPUT_NAMES,
 )
+from autoware_ml.utils.deploy import export_to_onnx
 from autoware_ml.models.detection3d.tests.sparse4d_fixtures import (
     build_sparse4d_head,
     make_anchor_file,
@@ -107,7 +124,8 @@ def test_model_eval_output_and_predictions(tmp_path: Path) -> None:
         eval_out = model.build_eval_output(batch, outputs)
         predictions = model.decode_outputs(batch, outputs)
 
-    assert eval_out["scene_token"] == ["db/scene/0"]
+    assert eval_out.detection3d.frames[0].frame_meta.scene_token == "db/scene/0"
+    assert eval_out.segmentation3d is not None
     assert predictions.detection3d_predictions[0].bboxes_3d.shape[1] == 9
     assert predictions.segmentation3d_predictions is not None
 
@@ -124,11 +142,11 @@ def test_temporal_model_eval_output_carries_the_tracks_of_one_stream(tmp_path: P
             outputs = model(batch)
             eval_outputs.append(model.build_eval_output(batch, outputs))
 
-    first, second = eval_outputs
-    assert first["gt_observed"][0].all()
-    assert first["stream_ids"][0] == second["stream_ids"][0]
-    assert second["predictions"][0]["instance_ids"] is not None
-    assert len(second["gt_instance_ids"][0]) == len(second["gt_boxes"][0])
+    first, second = (eval_output.detection3d.frames[0] for eval_output in eval_outputs)
+    assert first.gt_observed.all()
+    assert first.stream_id == second.stream_id
+    assert second.predictions.instance_ids is not None
+    assert len(second.gt_instance_ids) == len(second.gt_boxes)
 
 
 @requires_cuda_spconv
@@ -191,11 +209,6 @@ def test_det_head_exports_to_onnx_with_the_deploy_dynamic_axes(
     Check: the ONNX file passes the checker, declares the spec inputs and holds one aggregation
     node per layer with no sampling chain around it.
     """
-    import onnx
-    from omegaconf import OmegaConf
-
-    from autoware_ml.utils.deploy import export_to_onnx
-
     device = torch.device("cuda")
     model = PTv3Det3DSeg3DSparse4DModel(
         encoder=build_ptv3_encoder(),

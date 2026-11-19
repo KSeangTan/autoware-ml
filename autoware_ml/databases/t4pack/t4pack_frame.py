@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Record table schema and data model of a lidar frame location in its t4pack."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
+from collections.abc import Mapping
 
 import polars as pl
 from pydantic import BaseModel, ConfigDict

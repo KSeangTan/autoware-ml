@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Splitter of dataset records into splits by scenario."""
+
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Sequence, Mapping
+from collections.abc import Sequence, Mapping
 from types import MappingProxyType
 
 import polars as pl

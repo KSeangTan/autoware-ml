@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Test-only point-cache segmentation suite for spatial metrics.
 
 The confusion matrix is enough for IoU, accuracy and precision-recall, but not for the
@@ -25,8 +39,11 @@ from typing import Any
 import numpy as np
 import torch
 
+from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.base import IDENTITY, Metric, MetricFilter, MetricRange, MetricSuite
 from autoware_ml.metrics.class_groups import fold_labels, fold_labels_tensor, resolve_class_groups
+from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
 
 
 def _reduce_scores(scores: torch.Tensor, pred: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -94,7 +111,6 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
     """
 
     prefix = "seg3d_pt"
-    _required_keys = ("seg3d_frames",)
 
     _FRAME_FIELDS = (
         "coord",
@@ -212,22 +228,18 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
             stage in component.stages for component in self._grouped_components
         )
 
-    def required_keys(self) -> tuple[str, ...]:
-        """``seg3d_frames`` plus any component-declared eval-output keys.
-
-        Filter context keys (ego pose, scene token) live *inside* each frame
-        entry, not at the eval-output top level, so they are validated per frame
-        in ``update`` instead. Component-level keys stay in the batch-0 check.
+    def requirements(self) -> MetricRequirements:
+        """The segmentation frames with their scores, plus what the config reads.
 
         Returns:
-            The required eval-output key names.
+            The requirements at this suite instance's stage.
         """
-        extra = tuple(
-            key
-            for component in (*self.active_components(), *self._active_grouped_components())
-            for key in component.required_eval_keys
+        return MetricRequirements(
+            segmentation3d=True,
+            scores=True,
+            frame_meta=self._filters_need_frame_meta(),
+            gt_boxes=self._needs_boxes(),
         )
-        return tuple(dict.fromkeys(type(self)._required_keys + extra))
 
     @staticmethod
     def _require_single_process() -> None:
@@ -247,54 +259,52 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
                 "single-process by design, run the test stage on a single device."
             )
 
-    def compute(self) -> dict[str, float]:
+    def compute(self) -> MetricReport:
         """Per-class components on the trained view, grouped ones under ``grouped/``.
 
         Also guards the sync path: a rank that saw no batches never ran update.
 
         Returns:
-            Metric keys mapped to values.
+            The suite's report, the grouped view's keys under the ``grouped`` view.
         """
         self._require_single_process()
         report = super().compute()
         grouped_active = self._active_grouped_components()
         if grouped_active:
-            for key, value in self._compute_report(grouped_active, self._grouped_state_for).items():
-                grouped_key = f"grouped/{key}"
-                if grouped_key in report:
-                    raise ValueError(f"Grouped view emits a colliding key {grouped_key!r}.")
-                report[grouped_key] = value
+            report.merge(
+                self._compute_report(grouped_active, self._grouped_state_for), view="grouped"
+            )
         return report
 
-    def update(self, eval_out: dict[str, Any]) -> None:
+    def update(self, eval_output: EvalOutput) -> None:
         """Append one batch of per-frame point data to the cache.
 
         The softmax is reduced on its own device, so only the per-point scalars cross to
         the CPU.
 
         Args:
-            eval_out: Flat eval-output dict with the per-frame ``seg3d_frames``.
+            eval_output: The typed eval output the model built for one batch.
         """
         self._require_single_process()
+        output = eval_output.segmentation3d
+        if output is None:
+            raise ValueError(
+                "The point cloud suite needs the segmentation3d frames, the eval output "
+                "carries none."
+            )
         active = self._stage_filter_keys()
         needs_boxes = self._needs_boxes()
-        for frame in eval_out["seg3d_frames"]:
-            missing = [key for key in ("coord", "pred", "target", "scores") if key not in frame]
-            if missing:
+        for frame in output.frames:
+            if frame.scores is None:
                 raise ValueError(
-                    f"seg3d_frames entries need {missing}, the model's build_eval_output "
-                    "must supply them."
+                    "The point cloud suite reads the per-class scores of every point, the "
+                    "model's build_eval_output must attach them to the segmentation frames."
                 )
-            coord = frame["coord"].detach().to(dtype=torch.float32)
-            pred = frame["pred"].detach().reshape(-1).to(dtype=torch.long)
-            target = frame["target"].detach().reshape(-1).to(dtype=torch.long)
-            scores = frame["scores"].detach().to(dtype=torch.float32)
+            coord = frame.coord.detach().to(dtype=torch.float32)
+            pred = frame.pred.detach().reshape(-1).to(dtype=torch.long)
+            target = frame.target.detach().reshape(-1).to(dtype=torch.long)
+            scores = frame.scores.detach().to(dtype=torch.float32)
             num_points = coord.shape[0]
-            if not (pred.shape[0] == target.shape[0] == scores.shape[0] == num_points):
-                raise ValueError(
-                    f"per-point arrays disagree: coord {num_points}, pred {pred.shape[0]}, "
-                    f"target {target.shape[0]}, scores {scores.shape[0]}."
-                )
             if num_points and scores.shape[1] != self.num_classes:
                 raise ValueError(
                     f"scores carry {scores.shape[1]} columns for {self.num_classes} "
@@ -330,13 +340,13 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
                 grouped_confidence, grouped_entropy = _reduce_scores(folded_scores, folded_pred)
                 self.grouped_confidence.append(grouped_confidence.cpu())
                 self.grouped_entropy.append(grouped_entropy.to(torch.float32).cpu())
-            boxes = frame.get("gt_boxes")
-            labels = frame.get("gt_box_labels")
+            boxes = frame.gt_boxes
+            labels = frame.gt_box_labels
             if needs_boxes and (boxes is None or labels is None):
                 raise ValueError(
-                    "a configured component reads detection ground truth, seg3d_frames "
-                    "entries must carry gt_boxes and gt_box_labels (empty tensors for "
-                    "a frame without objects)."
+                    "a configured component reads detection ground truth, the segmentation "
+                    "frames must carry gt_boxes and gt_box_labels (empty tensors for a frame "
+                    "without objects)."
                 )
             self.gt_boxes.append(
                 torch.zeros((0, 7), dtype=torch.float32)
@@ -351,7 +361,7 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
             if self._component_filters and active:
                 # filters convert the coordinates to float64 themselves
                 point_masks, box_masks, available = self._filter_masks(
-                    frame, coord_cpu.numpy(), self.gt_boxes[-1].numpy(), active
+                    frame.frame_meta, coord_cpu.numpy(), self.gt_boxes[-1].numpy(), active
                 )
                 self.region_masks.append(point_masks)
                 self.box_region_masks.append(box_masks)
@@ -501,7 +511,7 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
 
     def _filter_masks(
         self,
-        frame: dict[str, Any],
+        frame_meta: FrameMetaSample | None,
         coord_np: np.ndarray,
         boxes_np: np.ndarray,
         active: Any,
@@ -513,7 +523,7 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         instead of leaking into it.
 
         Args:
-            frame: One ``seg3d_frames`` entry, the source of the filter context.
+            frame_meta: Metadata of the frame, read by the filters.
             coord_np: ``(N, 3+)`` point coordinates of the frame.
             boxes_np: ``(M, 7+)`` detection GT boxes of the frame.
             active: Cache keys of the filters this stage reads.
@@ -526,21 +536,17 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         box_columns = []
         available = []
         for index, metric_filter in enumerate(self._component_filters):
-            context = (
-                self._frame_filter_context(index, metric_filter, frame)
-                if metric_filter.cache_key in active
-                else None
+            is_available = metric_filter.cache_key in active and self._frame_available(
+                index, metric_filter, frame_meta
             )
-            available.append(context is not None)
-            if context is None:
+            available.append(is_available)
+            if not is_available:
                 columns.append(np.zeros(coord_np.shape[0], dtype=bool))
                 box_columns.append(np.zeros(boxes_np.shape[0], dtype=bool))
                 continue
-            # xyz only: a wide per-point array must never trip the filters' box-vs-point
-            # dispatch. Boxes go through the same filter as full rows, footprint-overlap
-            # membership.
-            columns.append(metric_filter.keep(coord_np[:, :3], context))
-            box_columns.append(metric_filter.keep(boxes_np, context))
+            # Points go in as xyz only, boxes as full rows for footprint-overlap membership.
+            columns.append(metric_filter.keep_points(coord_np[:, :3], frame_meta))
+            box_columns.append(metric_filter.keep_boxes(boxes_np, frame_meta))
         return (
             self._stack_masks(columns, coord_np.shape[0]),
             self._stack_masks(box_columns, boxes_np.shape[0]),

@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Detection confusion matrix (matched detections only).
 
 Class-agnostic greedy center-distance matching pairs each prediction to its
@@ -18,6 +32,8 @@ from autoware_ml.metrics.confusion_report import confusion_cells
 from autoware_ml.metrics.detection3d.criticality import greedy_match
 from autoware_ml.metrics.detection3d.matching import Detection3DState
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
+from autoware_ml.metrics.report import MetricReport
+from autoware_ml.types.metrics import MatchCost
 
 
 class ConfusionMatrix(Metric[Detection3DState]):
@@ -44,7 +60,7 @@ class ConfusionMatrix(Metric[Detection3DState]):
         if not 0.0 <= self.min_score <= 1.0:
             raise ValueError("min_score must be in [0, 1].")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> dict[str, float]:
+    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
         """Accumulate matched (true, predicted) label pairs into a confusion matrix.
 
         Args:
@@ -52,14 +68,14 @@ class ConfusionMatrix(Metric[Detection3DState]):
             stage: Evaluation stage being reported.
 
         Returns:
-            Metric keys mapped to values.
+            This metric's report.
         """
         if state.class_names is None:
             raise ValueError("ConfusionMatrix needs class_names to label its cells.")
-        if state.match_cost != "center":
+        if state.match_cost is not MatchCost.CENTER:
             raise ValueError(
                 "ConfusionMatrix matches class-agnostically by center distance, a suite "
-                f"configured with match_cost={state.match_cost!r} would report matched "
+                f"configured with match_cost={state.match_cost.value!r} would report matched "
                 "pairs inconsistent with its AP family."
             )
         num_classes = len(state.class_names)

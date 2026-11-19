@@ -30,6 +30,11 @@ from autoware_ml.metrics.detection3d.matching import PreparedLabel, cost_center
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
+from autoware_ml.metrics.tests.eval_output_fixtures import (
+    detection_eval_output,
+    detection_frame,
+    prediction,
+)
 
 _CLASS_NAMES = ("car", "pedestrian")
 
@@ -182,25 +187,30 @@ class TestSuitePolicy(unittest.TestCase):
         score) and one empty place.
         """
         suite.update(
-            {
-                "predictions": [
-                    {
-                        "bboxes_3d": _boxes([_box(10.0), _box(20.0), _box(30.0), _box(45.0)]),
-                        "scores_3d": torch.tensor([0.6, 0.8, 0.2, 0.7]),
-                        "labels_3d": torch.tensor([0, 0, 0, 0]),
-                    }
-                ],
-                "gt_boxes": [_boxes([_box(10.0), _box(15.0), _box(20.0), _box(30.0), _box(70.0)])],
-                "gt_labels": [torch.tensor([0, 0, 0, 0, 1])],
-                "gt_num_points": [torch.tensor([10, 10, 1, 0, 1])],
-            }
+            detection_eval_output(
+                [
+                    detection_frame(
+                        prediction(
+                            _boxes([_box(10.0), _box(20.0), _box(30.0), _box(45.0)]),
+                            torch.tensor([0.6, 0.8, 0.2, 0.7]),
+                            torch.tensor([0, 0, 0, 0]),
+                        ),
+                        _boxes([_box(10.0), _box(15.0), _box(20.0), _box(30.0), _box(70.0)]),
+                        torch.tensor([0, 0, 0, 0, 1]),
+                        gt_num_points=torch.tensor([10, 10, 1, 0, 1]),
+                    )
+                ]
+            )
         )
 
-    def _compute(self, low_point_policy: str, stage: EvalStage = EvalStage.TEST) -> dict:
+    def _compute(
+        self, low_point_policy: str, stage: EvalStage = EvalStage.TEST
+    ) -> dict[str, float]:
         suite = self._build_suite(low_point_policy)
         suite.bind_stage(stage)
         self._update(suite)
-        return suite.compute()
+        report = suite.compute()
+        return {str(key): report.metric_value(key) for key in report.metric_names()}
 
     def test_rejects_an_unknown_policy(self) -> None:
         with self.assertRaisesRegex(ValueError, "low_point_policy"):

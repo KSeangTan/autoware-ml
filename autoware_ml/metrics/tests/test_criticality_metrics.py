@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for the criticality metrics (B1 critical FP/FN, B2 weighted mAP) on the
 reachability model: hand-built states carry a per-box TTC (as the suite's
 collision provider would), plus the shared matching / weighted-AP helpers."""
@@ -18,6 +32,7 @@ from autoware_ml.metrics.detection3d.critical_fp_fn import CriticalFPFN
 from autoware_ml.metrics.detection3d.matching import Detection3DState
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.tests.conftest import collision_box
+from autoware_ml.metrics.report import MetricKey
 
 
 def _sample(preds, pred_scores, pred_labels, gts, gt_labels, pred_ttc=None, gt_ttc=None):
@@ -71,10 +86,10 @@ def test_critical_fp_fn_counts_phantoms_and_misses() -> None:
         class_names=("car",),
     )
     out = CriticalFPFN(confidences=(0.5,), match_threshold=2.0).evaluate(state, EvalStage.TEST)
-    assert out["critical_fp_conf0p5"] == pytest.approx(1 / 3)
-    assert out["critical_fn_conf0p5"] == pytest.approx(1 / 3)
-    assert out["critical_fp_car_conf0p5"] == pytest.approx(1 / 3)
-    assert out["critical_fn_car_conf0p5"] == pytest.approx(1 / 3)
+    assert out.metric_value(MetricKey(name="critical_fp_conf0p5")) == pytest.approx(1 / 3)
+    assert out.metric_value(MetricKey(name="critical_fn_conf0p5")) == pytest.approx(1 / 3)
+    assert out.metric_value(MetricKey(name="critical_fp_car_conf0p5")) == pytest.approx(1 / 3)
+    assert out.metric_value(MetricKey(name="critical_fn_car_conf0p5")) == pytest.approx(1 / 3)
 
 
 def test_critical_fp_fn_excludes_unreachable() -> None:
@@ -88,8 +103,8 @@ def test_critical_fp_fn_excludes_unreachable() -> None:
         class_names=("car",),
     )
     out = CriticalFPFN(confidences=(0.5,)).evaluate(state, EvalStage.TEST)
-    assert out["critical_fp_conf0p5"] == pytest.approx(0.0)
-    assert out["critical_fn_conf0p5"] == pytest.approx(0.0)
+    assert out.metric_value(MetricKey(name="critical_fp_conf0p5")) == pytest.approx(0.0)
+    assert out.metric_value(MetricKey(name="critical_fn_conf0p5")) == pytest.approx(0.0)
 
 
 def test_critical_fp_fn_excludes_uncovered_frames() -> None:
@@ -113,12 +128,12 @@ def test_critical_fp_fn_excludes_uncovered_frames() -> None:
     state = Detection3DState(samples=[covered_fp, uncovered], class_names=("car",))
     out = CriticalFPFN(confidences=(0.5,), match_threshold=2.0).evaluate(state, EvalStage.TEST)
     # Denominator is 1 (the covered frame), not 2.
-    assert out["critical_fp_conf0p5"] == pytest.approx(1.0)
+    assert out.metric_value(MetricKey(name="critical_fp_conf0p5")) == pytest.approx(1.0)
 
     weighted = CollisionWeightedMeanAP(thresholds=(2.0,), decay=0.5).evaluate(state, EvalStage.TEST)
     # The uncovered frame's phantom prediction contributes nothing: the covered
     # frame's perfect match still scores, so cw_mAP stays finite and positive.
-    assert weighted["cw_mAP"] > 0.0
+    assert weighted.metric_value(MetricKey(name="cw_mAP")) > 0.0
 
 
 def test_critical_fp_fn_no_coverage_is_nan() -> None:
@@ -127,7 +142,9 @@ def test_critical_fp_fn_no_coverage_is_nan() -> None:
     )
     state = Detection3DState(samples=[frame], class_names=("car",))
     out = CriticalFPFN(confidences=(0.5,)).evaluate(state, EvalStage.TEST)
-    assert isnan(out["critical_fp_conf0p5"])  # no basis, never a fake zero
+    assert isnan(
+        out.metric_value(MetricKey(name="critical_fp_conf0p5"))
+    )  # no basis, never a fake zero
 
 
 def test_critical_fp_fn_confidence_gate() -> None:
@@ -136,7 +153,7 @@ def test_critical_fp_fn_confidence_gate() -> None:
         class_names=("car",),
     )
     out = CriticalFPFN(confidences=(0.5,)).evaluate(state, EvalStage.TEST)
-    assert out["critical_fp_conf0p5"] == pytest.approx(0.0)
+    assert out.metric_value(MetricKey(name="critical_fp_conf0p5")) == pytest.approx(0.0)
 
 
 def test_collision_weighted_map_perfect_detection3d() -> None:
@@ -145,8 +162,8 @@ def test_collision_weighted_map_perfect_detection3d() -> None:
         class_names=("car",),
     )
     out = CollisionWeightedMeanAP(thresholds=(2.0,), decay=0.5).evaluate(state, EvalStage.TEST)
-    assert out["cw_mAP"] == pytest.approx(1.0)
-    assert out["cw_mAP_car"] == pytest.approx(1.0)
+    assert out.metric_value(MetricKey(name="cw_mAP")) == pytest.approx(1.0)
+    assert out.metric_value(MetricKey(name="cw_mAP_car")) == pytest.approx(1.0)
 
 
 def test_collision_weighted_map_unreachable_gt_has_no_weight() -> None:
@@ -166,7 +183,7 @@ def test_collision_weighted_map_unreachable_gt_has_no_weight() -> None:
         class_names=("car",),
     )
     out = CollisionWeightedMeanAP(thresholds=(2.0,), decay=0.5).evaluate(state, EvalStage.TEST)
-    assert isnan(out["cw_mAP_car"])
+    assert isnan(out.metric_value(MetricKey(name="cw_mAP_car")))
 
 
 @pytest.mark.parametrize(
@@ -210,11 +227,12 @@ def test_critical_fp_skips_predictions_on_ignored_boxes() -> None:
         samples=[_with_ignored(_phantom_frame(), [collision_box(30.0)])], class_names=("car",)
     )
     metric = CriticalFPFN(confidences=(0.5,), match_threshold=2.0)
-    assert metric.evaluate(dropped, EvalStage.TEST)["critical_fp_conf0p5"] == pytest.approx(1.0)
+    fp_key = MetricKey(name="critical_fp_conf0p5")
+    assert metric.evaluate(dropped, EvalStage.TEST).metric_value(fp_key) == pytest.approx(1.0)
     out = metric.evaluate(ignored, EvalStage.TEST)
-    assert out["critical_fp_conf0p5"] == pytest.approx(0.0)
+    assert out.metric_value(fp_key) == pytest.approx(0.0)
     # An ignored box nobody matches is never a miss
-    assert out["critical_fn_conf0p5"] == pytest.approx(0.0)
+    assert out.metric_value(MetricKey(name="critical_fn_conf0p5")) == pytest.approx(0.0)
 
 
 def test_collision_weighted_map_skips_predictions_on_ignored_boxes() -> None:
@@ -223,5 +241,6 @@ def test_collision_weighted_map_skips_predictions_on_ignored_boxes() -> None:
         samples=[_with_ignored(_phantom_frame(), [collision_box(30.0)])], class_names=("car",)
     )
     metric = CollisionWeightedMeanAP(thresholds=(2.0,), decay=0.5)
-    assert metric.evaluate(dropped, EvalStage.TEST)["cw_mAP"] < 1.0
-    assert metric.evaluate(ignored, EvalStage.TEST)["cw_mAP"] == pytest.approx(1.0)
+    key = MetricKey(name="cw_mAP")
+    assert metric.evaluate(dropped, EvalStage.TEST).metric_value(key) < 1.0
+    assert metric.evaluate(ignored, EvalStage.TEST).metric_value(key) == pytest.approx(1.0)

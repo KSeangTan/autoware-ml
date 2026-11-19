@@ -617,8 +617,8 @@ class TransFusionHead(nn.Module):
 
         Args:
             predictions: List of per-layer prediction outputs.
-            dense_heatmap: Dense BEV heatmap tensor.
-            flatten_dense_heatmap: Flattened dense BEV heatmap tensor.
+            dense_heatmaps: Dense BEV heatmap tensor.
+            flatten_dense_heatmaps: Flattened dense BEV heatmap tensor.
             top_classes: Class indices of the selected proposals.
             top_positions: Spatial positions of the selected proposals.
 
@@ -658,7 +658,7 @@ class TransFusionHead(nn.Module):
         """Predict TransFusion heatmap, queries, and box parameters.
 
         Args:
-            bev_feats: BEV feature tensor.
+            bev_features: BEV feature tensor.
 
         Returns:
             TransFusionHeadOutputs: Dataclass containing all outputs.
@@ -840,8 +840,9 @@ class TransFusionHead(nn.Module):
 
         Args:
             gt_bboxes_3d: Ground-truth 3D boxes for each batch element.
-            gt_labels: Ground-truth labels for each batch element.
-            feature_shape: Heatmap height and width.
+            gt_labels_3d: Ground-truth labels for each batch element.
+            gt_valid_bboxes: Number of valid ground-truth boxes for each batch element.
+            feature_map_size: Heatmap height and width.
             device: Device used for the generated target tensor.
 
         Returns:
@@ -1207,7 +1208,7 @@ class TransFusionHead(nn.Module):
         )
 
         loss_heatmap = self.loss_heatmap(
-            transfusion_head_outputs.dense_heatmap,
+            transfusion_head_outputs.dense_heatmap.float(),
             targets.dense_heatmaps,
             # (batch_size, num_classes) -> (batch_size, num_classes, 1, 1), broadcast over the grid.
             weights=targets.class_weights[:, :, None, None],
@@ -1263,10 +1264,13 @@ class TransFusionHead(nn.Module):
         # SigmoidFocalLoss works on flattened (N, num_classes) logits.
         # (batch_size, num_classes, num_proposals) -> (batch_size, num_proposals, num_classes)
         # -> (batch_size * num_proposals, num_classes)
+        # Under autocast the decoder logits are half precision; the loss takes float32, and so do
+        # the targets made from the logits below.
         layer_logits = (
             separate_head_outputs.heatmap[..., start:end]
             .permute(0, 2, 1)
             .reshape(-1, self.num_classes)
+            .float()
         )
         # (batch_size, num_proposals) -> (batch_size * num_proposals,)
         layer_labels = targets.labels[:, start:end].reshape(-1)

@@ -36,6 +36,7 @@ from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.dataclasses.models.segmentation3d.head_outputs import Segmentation3DHeadOutputs
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
+from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.detection3d.heads.sparse4d.lidar_aggregation import (
     SparseStage,
 )
@@ -330,7 +331,7 @@ class PTv3Det3DSeg3DSparse4DModel(PTv3BaseModel):
             batch_size=self.get_log_batch_size(multi_task_batch_inputs),
         )
 
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> dict[str, Any]:
+    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
         """Produce the detection and the current frame segmentation eval data.
 
         Frames without detection supervision contribute empty predictions. A temporal head adds
@@ -341,15 +342,16 @@ class PTv3Det3DSeg3DSparse4DModel(PTv3BaseModel):
             self.bbox_head.decode_outputs(outputs.detection3d()).detection3d_predictions,
             det3d_mask,
         )
-        eval_out = detection3d_eval_output(
-            ModelPredictions(detection3d_predictions=predictions), batch
-        )
         tracker = self.bbox_head.tracker
-        if tracker is not None:
-            eval_out["gt_observed"] = list(tracker.frame_observed)
-            eval_out["stream_ids"] = list(tracker.stream_ids)
-        eval_out.update(segmentation3d_eval_output(outputs.segmentation3d().logits, batch))
-        return eval_out
+        return EvalOutput(
+            detection3d=detection3d_eval_output(
+                ModelPredictions(detection3d_predictions=predictions),
+                batch,
+                gt_observed=None if tracker is None else tracker.frame_observed,
+                stream_ids=None if tracker is None else tracker.stream_ids,
+            ),
+            segmentation3d=segmentation3d_eval_output(outputs.segmentation3d().logits, batch),
+        )
 
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs

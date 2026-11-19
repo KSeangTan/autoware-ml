@@ -491,13 +491,14 @@ class TestBEVFusionDetection3DModelLidarOnly(_BEVFusionDetection3DModelTestCase)
 
         eval_output = self.model.build_eval_output(self.batch_inputs, multi_task_outputs)
 
-        self.assertEqual(len(eval_output["gt_boxes"]), self.batch_size)
-        self.assertEqual(len(eval_output["gt_labels"]), self.batch_size)
+        self.assertIsNotNone(eval_output.detection3d)
+        frames = eval_output.detection3d.frames
+        self.assertEqual(len(frames), self.batch_size)
         gt_batch = self.batch_inputs.multi_task_gt_batch.detection3d_gt_batch
         assert gt_batch is not None
         for sample_index in range(self.batch_size):
             torch.testing.assert_close(
-                eval_output["gt_boxes"][sample_index], gt_batch.gt_bboxes_3d[sample_index, :1]
+                frames[sample_index].gt_boxes, gt_batch.gt_bboxes_3d[sample_index, :1]
             )
 
     def test_forward_requires_voxels_data(self) -> None:
@@ -579,6 +580,10 @@ class TestBEVFusionDetection3DModelLidarOnly(_BEVFusionDetection3DModelTestCase)
         spec = export_specs["bevfusion_lidar"]
         self.assertIsInstance(spec.module, _BEVFusionLidarExportWrapper)
         self.assertEqual(spec.input_names, ["voxels", "coors", "num_points_per_voxel"])
+        self.assertEqual(
+            spec.dynamic_axes,
+            {name: {0: "voxels_num"} for name in ["voxels", "coors", "num_points_per_voxel"]},
+        )
         voxels, coors, num_points_per_voxel = spec.args
         self.assertEqual(voxels.shape[0], num_first_sample_voxels)
         self.assertEqual(coors.shape, (num_first_sample_voxels, 3))
@@ -845,6 +850,7 @@ class TestBEVFusionDetection3DModelCameraLidar(_BEVFusionDetection3DModelTestCas
         backbone_spec = export_specs["bevfusion_image_backbone"]
         self.assertIsInstance(backbone_spec.module, BEVFusionImageBackboneExportWrapper)
         self.assertEqual(backbone_spec.input_names, ["imgs"])
+        self.assertEqual(backbone_spec.dynamic_axes, {"imgs": {0: "num_imgs"}})
         (imgs,) = backbone_spec.args
         self.assertEqual(imgs.dtype, torch.uint8)
         self.assertEqual(imgs.shape, (self.num_cams, 3, self.image_size, self.image_size))

@@ -29,7 +29,6 @@ https://github.com/open-mmlab/mmdetection3d/blob/main/mmdet3d/datasets/transform
 
 from collections.abc import Sequence
 import math
-from dataclasses import dataclass
 
 from jaxtyping import Float32
 import numpy as np
@@ -39,7 +38,7 @@ from torch import Tensor
 
 from autoware_ml.dataclasses.batch.sample_batch import ModelGTSample
 from autoware_ml.dataclasses.geometry.transformation import LiDARTransformationSample
-from autoware_ml.transforms.base import BaseTransform
+from autoware_ml.transforms.base import BaseTransform, random_source
 from autoware_ml.types.spatial import BEVDirection
 from autoware_ml.types.geometry import TransformationName
 
@@ -68,34 +67,6 @@ class RotationScaleTranslationData(BaseModel):
     rotation_matrix: Float32[Tensor, "3 3"]
     scale_factor: float  # Scale factor applied
     translation_vector: Float32[Tensor, "1 3"]  # Translation vector applied
-
-
-@dataclass(frozen=True)
-class RotScaleTransParameters:
-    """Rotation, scale and translation drawn by ``GlobalRotScaleTrans``, as plain values.
-
-    Attributes:
-        yaw: Rotation around yaw in radians.
-        scale: Scale factor.
-        translation: Translation ``(x, y, z)`` in meters.
-    """
-
-    yaw: float
-    scale: float
-    translation: tuple[float, float, float]
-
-
-@dataclass(frozen=True)
-class BEVFlipParameters:
-    """Flips drawn by ``GlobalBEVRandomFlip``.
-
-    Attributes:
-        horizontal: Whether to flip horizontally (laterally).
-        vertical: Whether to flip vertically (longitudinally).
-    """
-
-    horizontal: bool
-    vertical: bool
 
 
 def yaw_rotation_matrix(angle: float) -> Float32[Tensor, "3 3"]:
@@ -158,6 +129,8 @@ class GlobalRotScaleTrans(BaseTransform):
         - ``lidar_transformation_sample``: the (composed) 4x4 augmentation.
     """
 
+    stream_consistent = True
+
     def __init__(
         self,
         yaw_rot_range: Sequence[float],
@@ -174,8 +147,6 @@ class GlobalRotScaleTrans(BaseTransform):
             probability: Probability of applying the transform, None to always apply it.
         """
         super().__init__(probability=probability)
-        # Augmentation kept for the frames of a stream, None to draw it for every sample
-        self.parameters: RotScaleTransParameters | None = None
         self.yaw_rot_range = yaw_rot_range
         self.scale_ratio_range = scale_ratio_range
         self.translation_std = (
@@ -184,76 +155,73 @@ class GlobalRotScaleTrans(BaseTransform):
             else None
         )
 
-    def sample_yaw(self) -> float:
+    def sample_yaw(self, random_state: np.random.RandomState | None = None) -> float:
         """
         Sample the yaw rotation applied to the sample.
+
+        Args:
+            random_state: Random state to draw from, None for the global one of NumPy.
 
         Returns:
             float: Rotation around yaw in radians.
         """
-        return float(np.random.uniform(self.yaw_rot_range[0], self.yaw_rot_range[1]))
+        return float(
+            random_source(random_state).uniform(self.yaw_rot_range[0], self.yaw_rot_range[1])
+        )
 
-    def sample_scale(self) -> float:
+    def sample_scale(self, random_state: np.random.RandomState | None = None) -> float:
         """
         Sample the scale factor applied to the sample.
+
+        Args:
+            random_state: Random state to draw from, None for the global one of NumPy.
 
         Returns:
             float: Scale factor.
         """
-        return float(np.random.uniform(self.scale_ratio_range[0], self.scale_ratio_range[1]))
+        return float(
+            random_source(random_state).uniform(
+                self.scale_ratio_range[0], self.scale_ratio_range[1]
+            )
+        )
 
-    def sample_translation(self) -> Float32[Tensor, "1 3"]:
+    def sample_translation(
+        self, random_state: np.random.RandomState | None = None
+    ) -> Float32[Tensor, "1 3"]:
         """
         Sample the translation applied to the sample.
+
+        Args:
+            random_state: Random state to draw from, None for the global one of NumPy.
 
         Returns:
             Float32[Tensor, "1 3"]: Translation vector, zero when no std is configured.
         """
         if self.translation_std is None:
             return torch.zeros((1, 3), dtype=torch.float32)
-        translation = np.random.normal(0.0, self.translation_std, size=(1, 3))
+        translation = random_source(random_state).normal(0.0, self.translation_std, size=(1, 3))
         return torch.tensor(translation, dtype=torch.float32)
 
-    def sample_parameters(self) -> RotScaleTransParameters:
-        """Draw the rotation, the scale and the translation of one sample or one stream.
+    def sample_rot_scale_trans(
+        self, random_state: np.random.RandomState | None = None
+    ) -> tuple[LiDARTransformationSample, RotationScaleTranslationData]:
+        """Sample the rotation, scale and translation applied to the sample.
 
         The yaw, the scale and the translation are drawn in this order, so a test seeding the
         random state replays the draw of :meth:`transform`.
 
-        Returns:
-            The drawn augmentation as plain values.
-        """
-        yaw, scale = self.sample_yaw(), self.sample_scale()
-        x, y, z = self.sample_translation().flatten().tolist()
-        return RotScaleTransParameters(yaw=yaw, scale=scale, translation=(x, y, z))
-
-    def draw_parameters(self) -> bool:
-        """Draw the rotation, the scale and the translation and keep it for the samples that follow.
-
-        Returns:
-            True, the transform keeps its parameters.
-        """
-        self.parameters = self.sample_parameters()
-        return True
-
-    def sample_rot_scale_trans(
-        self, parameters: RotScaleTransParameters | None = None
-    ) -> tuple[LiDARTransformationSample, RotationScaleTranslationData]:
-        """Build the rotation, scale and translation applied to the sample.
-
         Args:
-            parameters: The drawn augmentation, None to draw it here.
+            random_state: Random state to draw from, the one of a stream or None for the
+                global one of NumPy.
 
         Returns:
-            The augmentation as a lidar transformation, rotation first, then scaling, then
-            translation, together with its raw components.
+            The sampled augmentation as a lidar transformation, rotation first, then scaling,
+            then translation, together with its raw components.
         """
-        if parameters is None:
-            parameters = self.sample_parameters()
         rotation_scale_translation_data = RotationScaleTranslationData(
-            rotation_matrix=yaw_rotation_matrix(parameters.yaw),
-            scale_factor=parameters.scale,
-            translation_vector=torch.tensor([parameters.translation], dtype=torch.float32),
+            rotation_matrix=yaw_rotation_matrix(self.sample_yaw(random_state)),
+            scale_factor=self.sample_scale(random_state),
+            translation_vector=self.sample_translation(random_state),
         )
         lidar_transformation_sample = LiDARTransformationSample.create_lidar_transformation_sample(
             rotation_matrix=rotation_scale_translation_data.rotation_matrix,
@@ -270,26 +238,39 @@ class GlobalRotScaleTrans(BaseTransform):
     def transform(self, model_gt_sample: ModelGTSample) -> ModelGTSample:
         """Rotate, scale, and translate the available modalities and the bboxes.
 
-        The kept augmentation is applied when there is one, the one of the stream of the
-        sample. Otherwise it is drawn for the sample alone.
+        The augmentation is drawn for the sample alone.
         """
-        parameters = self.parameters if self.parameters is not None else self.sample_parameters()
-        return self.transform_with_parameters(model_gt_sample, parameters)
+        return self.apply_rot_scale_trans(model_gt_sample, None)
 
-    def transform_with_parameters(
-        self, model_gt_sample: ModelGTSample, parameters: RotScaleTransParameters
+    def transform_in_stream(
+        self, model_gt_sample: ModelGTSample, random_state: np.random.RandomState
     ) -> ModelGTSample:
-        """Rotate, scale, and translate the sample by the given augmentation.
+        """Rotate, scale, and translate the sample by the augmentation of its stream.
 
         Args:
             model_gt_sample: Sample whose available modalities and bboxes are moved.
-            parameters: Augmentation drawn by :meth:`sample_parameters`.
+            random_state: Random state seeded by the stream, the same for every frame of it.
+
+        Returns:
+            The moved sample with the augmentation recorded.
+        """
+        return self.apply_rot_scale_trans(model_gt_sample, random_state)
+
+    def apply_rot_scale_trans(
+        self, model_gt_sample: ModelGTSample, random_state: np.random.RandomState | None
+    ) -> ModelGTSample:
+        """Draw a rotation, scale and translation and move the sample by it.
+
+        Args:
+            model_gt_sample: Sample whose available modalities and bboxes are moved.
+            random_state: Random state to draw from, the one of a stream or None for the
+                global one of NumPy.
 
         Returns:
             The moved sample with the augmentation recorded.
         """
         lidar_transformation_sample, rotation_scale_translation_data = self.sample_rot_scale_trans(
-            parameters
+            random_state
         )
         # Points and boxes are rows, so they take the transposed rotation
         row_vector_rotation_matrix = rotation_scale_translation_data.rotation_matrix.T
@@ -327,14 +308,17 @@ class RandomRotateTargetAngle(GlobalRotScaleTrans):
         )
         self.yaw_angle_ratios = list(yaw_angle_ratios)
 
-    def sample_yaw(self) -> float:
+    def sample_yaw(self, random_state: np.random.RandomState | None = None) -> float:
         """
         Pick one of the target angles instead of drawing from a continuous range.
+
+        Args:
+            random_state: Random state to draw from, None for the global one of NumPy.
 
         Returns:
             float: Rotation around yaw in radians.
         """
-        return float(np.random.choice(self.yaw_angle_ratios)) * float(np.pi)
+        return float(random_source(random_state).choice(self.yaw_angle_ratios)) * float(np.pi)
 
 
 class GlobalBEVRandomFlip(BaseTransform):
@@ -350,6 +334,8 @@ class GlobalBEVRandomFlip(BaseTransform):
         - ``lidar_transformation_sample``: the (composed) 4x4 flip.
     """
 
+    stream_consistent = True
+
     def __init__(
         self, horizontal_flip_ratio: float = 0.5, vertical_flip_ratio: float = 0.5
     ) -> None:
@@ -360,36 +346,20 @@ class GlobalBEVRandomFlip(BaseTransform):
             vertical_flip_ratio: Ratio of flipping vertically.
         """
         super().__init__(probability=None)
-        # Flips kept for the frames of a stream, None to draw them for every sample
-        self.parameters: BEVFlipParameters | None = None
         self.horizontal_flip_ratio = horizontal_flip_ratio
         self.vertical_flip_ratio = vertical_flip_ratio
 
-    def sample_flip(self) -> tuple[bool, bool]:
+    def sample_flip(self, random_state: np.random.RandomState | None = None) -> tuple[bool, bool]:
         """
         Sample random horizontal and vertical flips.
+
+        Args:
+            random_state: Random state to draw from, None for the global one of NumPy.
         """
-        horizontal_flip = bool(np.random.rand() < self.horizontal_flip_ratio)
-        vertical_flip = bool(np.random.rand() < self.vertical_flip_ratio)
+        random = random_source(random_state)
+        horizontal_flip = bool(random.rand() < self.horizontal_flip_ratio)
+        vertical_flip = bool(random.rand() < self.vertical_flip_ratio)
         return horizontal_flip, vertical_flip
-
-    def sample_parameters(self) -> BEVFlipParameters:
-        """Draw the flips of one sample or one stream.
-
-        Returns:
-            The drawn flips.
-        """
-        horizontal_flip, vertical_flip = self.sample_flip()
-        return BEVFlipParameters(horizontal=horizontal_flip, vertical=vertical_flip)
-
-    def draw_parameters(self) -> bool:
-        """Draw the flips and keep it for the samples that follow.
-
-        Returns:
-            True, the transform keeps its parameters.
-        """
-        self.parameters = self.sample_parameters()
-        return True
 
     def apply_flip(
         self,
@@ -418,26 +388,39 @@ class GlobalBEVRandomFlip(BaseTransform):
     def transform(self, model_gt_sample: ModelGTSample) -> ModelGTSample:
         """Flip the available modalities and the bboxes along the sampled axes.
 
-        The kept flips are applied when there are some, the ones of the stream of the
-        sample. Otherwise they are drawn for the sample alone.
+        The flips are drawn for the sample alone.
         """
-        parameters = self.parameters if self.parameters is not None else self.sample_parameters()
-        return self.transform_with_parameters(model_gt_sample, parameters)
+        return self.apply_flips(model_gt_sample, None)
 
-    def transform_with_parameters(
-        self, model_gt_sample: ModelGTSample, parameters: BEVFlipParameters
+    def transform_in_stream(
+        self, model_gt_sample: ModelGTSample, random_state: np.random.RandomState
     ) -> ModelGTSample:
-        """Flip the sample along the given axes.
+        """Flip the sample along the axes drawn for its stream.
 
         Args:
             model_gt_sample: Sample whose available modalities and bboxes are flipped.
-            parameters: Flips drawn by :meth:`sample_parameters`.
+            random_state: Random state seeded by the stream, the same for every frame of it.
+
+        Returns:
+            The flipped sample with the flips recorded.
+        """
+        return self.apply_flips(model_gt_sample, random_state)
+
+    def apply_flips(
+        self, model_gt_sample: ModelGTSample, random_state: np.random.RandomState | None
+    ) -> ModelGTSample:
+        """Draw the flips and flip the sample along the drawn axes.
+
+        Args:
+            model_gt_sample: Sample whose available modalities and bboxes are flipped.
+            random_state: Random state to draw from, the one of a stream or None for the
+                global one of NumPy.
 
         Returns:
             The flipped sample with the flips recorded.
         """
         rotation_matrix = torch.eye(3, dtype=torch.float32)
-        horizontal_flip, vertical_flip = parameters.horizontal, parameters.vertical
+        horizontal_flip, vertical_flip = self.sample_flip(random_state)
         transformation_order = []
 
         if horizontal_flip:

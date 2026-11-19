@@ -345,7 +345,12 @@ class GroupStreamingSampler(DistributedSampler):
 
     As a ``DistributedSampler`` it is never wrapped by Lightning, whose wrapper would keep
     only every ``num_replicas``-th index of each rank and make its lanes skip frames.
+
+    Class Attributes:
+        MAX_STREAM_SEED: Largest seed a stream can carry, the largest a NumPy random state is seeded by.
     """
+
+    MAX_STREAM_SEED = 2**32 - 1
 
     def __init__(
         self,
@@ -354,8 +359,8 @@ class GroupStreamingSampler(DistributedSampler):
         *,
         shuffle: bool,
         seed: int,
+        consistent_augmentation: bool,
         max_group_length: int | None = None,
-        consistent_augmentation: bool = False,
     ) -> None:
         """Initialize the streaming sampler.
 
@@ -366,14 +371,22 @@ class GroupStreamingSampler(DistributedSampler):
                 the dataloader batch size.
             shuffle: Whether to shuffle the scene order every epoch.
             seed: Base seed for the per-epoch scene shuffle, the experiment seed.
-            max_group_length: Longest stream in frames, longer scenes are cut into consecutive
-                chunks. None streams whole scenes.
             consistent_augmentation: Whether every frame of a scene carries the seed of its
                 scene, so a dataset augments the frames of a scene alike.
+            max_group_length: Longest stream in frames, longer scenes are cut into consecutive
+                chunks. None streams whole scenes.
 
         Raises:
-            ValueError: If ``max_group_length`` is not positive.
+            ValueError: If ``max_group_length`` is not positive, or if
+                ``consistent_augmentation`` is set and ``seed`` is outside 0 to
+                ``MAX_STREAM_SEED``. The seed is part of every stream seed, which a pipeline
+                hands to ``np.random.seed``.
         """
+        if consistent_augmentation and not 0 <= seed <= self.MAX_STREAM_SEED:
+            raise ValueError(
+                f"GroupStreamingSampler with consistent_augmentation needs a seed from 0 to "
+                f"{self.MAX_STREAM_SEED}, the range a NumPy random state is seeded by, but got {seed}."
+            )
         if max_group_length is not None and max_group_length < 1:
             raise ValueError(f"max_group_length must be positive, got {max_group_length}.")
         num_replicas, rank = _world_size_and_rank()
@@ -388,7 +401,7 @@ class GroupStreamingSampler(DistributedSampler):
         if not self.scene_groups:
             raise ValueError("GroupStreamingSampler requires at least one scene group.")
         self.batch_size = batch_size
-        self.consistent_augmentation = consistent_augmentation
+        self.consistent_augmentation: bool = consistent_augmentation
         self.total_frames = sum(len(group) for group in self.scene_groups)
         self._validate_lanes()
 
@@ -431,8 +444,11 @@ class GroupStreamingSampler(DistributedSampler):
         stream_seed = (self.seed, epoch, scene_index)
         return [StreamSlot(index, stream_seed) for index in frames]
 
-    def _cut_lanes(self, scene_order: Sequence[int], epoch: int = 0) -> Sequence[Sequence[int]]:
-        """Cut the joined frames of the epoch into ``num_lanes`` lanes of (almost) equal length."""
+    def _cut_lanes(self, scene_order: Sequence[int], epoch: int) -> Sequence[Sequence[int]]:
+        """Cut the joined frames of the epoch into ``num_lanes`` lanes of (almost) equal length.
+
+        The epoch is part of the stream seed of every frame, so it is always given.
+        """
         frames = [
             index for scene_index in scene_order for index in self._scene_frames(scene_index, epoch)
         ]

@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Multi-object tracking metrics of a temporal 3D detector.
 
 The suite groups the frames of every stream in time order and matches the tracked boxes to the
@@ -17,6 +31,8 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 from autoware_ml.metrics.base import EvalStage, Metric, MetricFilter, MetricRange, MetricSuite
+from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
 
 
 @dataclass(frozen=True)
@@ -69,7 +85,7 @@ class TrackingState:
 class TrackingSummary(Metric[TrackingState]):
     """MOTA, ID switches and fragmentations, overall and per class."""
 
-    def evaluate(self, state: TrackingState, stage: EvalStage) -> dict[str, float]:
+    def evaluate(self, state: TrackingState, stage: EvalStage) -> MetricReport:
         """Run the CLEAR MOT matching over every stream.
 
         Args:
@@ -77,19 +93,19 @@ class TrackingSummary(Metric[TrackingState]):
             stage: Evaluation stage being reported.
 
         Returns:
-            Tracking metric keys mapped to values.
+            The tracking metrics.
         """
         counts = _clear_mot_counts(state, state.score_threshold)
-        report: dict[str, float] = {}
+        values: dict[str, float] = {}
         totals = _totals(counts)
         for label, label_counts in counts.items():
             if label < len(state.class_names) and label_counts["num_gt"] > 0:
-                report[f"mota_{state.class_names[label]}"] = _mota(label_counts)
-                report[f"id_switches_{state.class_names[label]}"] = float(
+                values[f"mota_{state.class_names[label]}"] = _mota(label_counts)
+                values[f"id_switches_{state.class_names[label]}"] = float(
                     label_counts["id_switches"]
                 )
         num_gt = max(totals["num_gt"], 1)
-        report.update(
+        values.update(
             {
                 "mota": _mota(totals),
                 "recall": totals["tp"] / num_gt,
@@ -105,10 +121,13 @@ class TrackingSummary(Metric[TrackingState]):
             threshold: _mota(_totals(_clear_mot_counts(state, threshold)))
             for threshold in state.sweep_score_thresholds
         }
-        sweep[state.score_threshold] = report["mota"]
+        sweep[state.score_threshold] = values["mota"]
         best_threshold = max(sweep, key=sweep.__getitem__)
-        report["mota_best"] = sweep[best_threshold]
-        report["mota_best_score_threshold"] = best_threshold
+        values["mota_best"] = sweep[best_threshold]
+        values["mota_best_score_threshold"] = best_threshold
+        report = MetricReport()
+        for name, value in values.items():
+            report.record(name, float(value))
         return report
 
 
@@ -218,16 +237,6 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
     """Accumulate the tracked boxes of a temporal detector per stream."""
 
     prefix = "track"
-    _required_keys = (
-        "predictions",
-        "gt_boxes",
-        "gt_labels",
-        "gt_instance_ids",
-        "gt_observed",
-        "stream_ids",
-        "timestamp",
-        "padding_mask",
-    )
 
     def __init__(
         self,
@@ -268,38 +277,57 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
         ):
             self.add_state(name, default=[], dist_reduce_fx=None)
 
-    def update(self, eval_out: dict[str, Any]) -> None:
+    def requirements(self) -> MetricRequirements:
+        """The detection frames with their tracks, their observed boxes and their timestamps.
+
+        Returns:
+            The requirements of the suite.
+        """
+        return MetricRequirements(detection3d=True, frame_meta=True, gt_observed=True, tracks=True)
+
+    def update(self, eval_output: EvalOutput) -> None:
         """Accumulate the observed ground truth and the confident tracked boxes of a batch.
 
         Args:
-            eval_out: Flat eval-output dict built by the model for one batch.
+            eval_output: The typed eval output the model built for one batch.
         """
-        for index, prediction in enumerate(eval_out["predictions"]):
-            if prediction["instance_ids"] is None:
-                raise ValueError("Tracking metrics need the track id of every predicted box.")
-            observed = eval_out["gt_observed"][index]
-            boxes = eval_out["gt_boxes"][index].detach()
+        output = eval_output.detection3d
+        if output is None:
+            raise ValueError(
+                "The tracking suite needs the detection3d frames, the eval output carries none."
+            )
+        for frame in output.frames:
+            prediction = frame.predictions
+            if (
+                prediction.instance_ids is None
+                or frame.gt_instance_ids is None
+                or frame.gt_observed is None
+                or frame.stream_id is None
+                or frame.frame_meta is None
+            ):
+                raise ValueError(
+                    "Tracking metrics need the track id of every predicted box, and the "
+                    "instance ids, the observed boxes, the stream and the timestamp of every frame."
+                )
+            observed = frame.gt_observed
+            boxes = frame.gt_boxes.detach()
             device = boxes.device
-            keep = (prediction["scores_3d"] >= self.min_score_threshold) & (
-                prediction["instance_ids"] >= 0
+            keep = (prediction.scores_3d >= self.min_score_threshold) & (
+                prediction.instance_ids >= 0
             )
             # A padding frame keeps its entry so every rank gathers as many, the score skips it
-            self.padding.append(
-                torch.tensor([bool(eval_out["padding_mask"][index])], device=device)
-            )
-            self.stream_ids.append(eval_out["stream_ids"][index].reshape(1).to(device))
+            self.padding.append(torch.tensor([frame.is_padding], device=device))
+            self.stream_ids.append(torch.tensor([frame.stream_id], device=device))
             self.timestamps.append(
-                torch.as_tensor(
-                    eval_out["timestamp"][index], dtype=torch.float64, device=device
-                ).reshape(1)
+                torch.tensor([frame.frame_meta.timestamp], dtype=torch.float64, device=device)
             )
             self.gt_xy.append(boxes[observed, :2].float())
-            self.gt_labels.append(eval_out["gt_labels"][index][observed].long())
-            self.gt_ids.append(eval_out["gt_instance_ids"][index][observed].long())
-            self.pred_xy.append(prediction["bboxes_3d"][keep, :2].detach().float())
-            self.pred_labels.append(prediction["labels_3d"][keep].long())
-            self.pred_ids.append(prediction["instance_ids"][keep].long())
-            self.pred_scores.append(prediction["scores_3d"][keep].detach().float())
+            self.gt_labels.append(frame.gt_labels[observed].long())
+            self.gt_ids.append(frame.gt_instance_ids[observed].long())
+            self.pred_xy.append(prediction.bboxes_3d[keep, :2].detach().float())
+            self.pred_labels.append(prediction.labels_3d[keep].long())
+            self.pred_ids.append(prediction.instance_ids[keep].long())
+            self.pred_scores.append(prediction.scores_3d[keep].detach().float())
 
     def state_for(
         self, metric_range: MetricRange | None, metric_filter: MetricFilter

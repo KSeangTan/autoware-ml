@@ -88,6 +88,36 @@ class TestGaussianFocalLoss(unittest.TestCase):
         self.assertTrue(torch.equal(self.prediction, prediction))
         self.assertTrue(torch.equal(self.target, target))
 
+    def test_half_precision_logits_are_refused(self) -> None:
+        """
+        Input: the heatmap logits in bfloat16 and in float16.
+        Expected: half precision rounds the sigmoid of a confident logit and the clamp bound
+        1 - 1e-4 to 1, which makes the loss infinite, so the loss takes float32 only and the
+        head casts its logits first.
+        Check: the ValueError naming float32.
+        """
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(dtype=dtype):
+                with self.assertRaisesRegex(ValueError, "float32"):
+                    self.loss_fn(self.prediction.to(dtype), self.target)
+
+    def test_avg_factor_replaces_the_peak_count(self) -> None:
+        """Test that a given average factor replaces the peak count as the divisor.
+
+        Input: the two-peak heatmap scored with an average factor of 4 and of 0.5.
+        Expected: a given average factor divides the summed loss instead of the peak count,
+        as given, also below 1.
+        Check: both losses against the summed loss (the default divides by the 2 peaks).
+        """
+        summed = self.loss_fn(self.prediction, self.target) * 2.0
+
+        self.assertTrue(
+            torch.isclose(self.loss_fn(self.prediction, self.target, avg_factor=4.0), summed / 4.0)
+        )
+        self.assertTrue(
+            torch.isclose(self.loss_fn(self.prediction, self.target, avg_factor=0.5), summed * 2.0)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

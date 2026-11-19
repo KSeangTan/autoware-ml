@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Lanelet2 map reading into region polygons, for the region-filter evaluation axis.
 
 A T4 scene ships ``map/lanelet2_map.osm`` in the same local map frame the ego
@@ -32,7 +46,7 @@ from typing import Protocol
 
 import lanelet2
 import numpy as np
-import shapely
+import shapely  # TODO: remove the shapely operations of this module to speed up the evaluation.
 from shapely import STRtree
 from shapely.geometry import Point, Polygon
 from shapely.ops import unary_union

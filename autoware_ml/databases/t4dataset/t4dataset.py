@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""T4 database and the parallel generation of its records."""
+
 from __future__ import annotations
 
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import logging
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass

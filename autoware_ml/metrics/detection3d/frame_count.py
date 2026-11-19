@@ -1,9 +1,24 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Number of evaluated frames."""
 
 from __future__ import annotations
 
 from autoware_ml.metrics.base import EvalStage, Metric
 from autoware_ml.metrics.detection3d.matching import Detection3DState
+from autoware_ml.metrics.report import MetricReport
 
 
 class FrameCount(Metric[Detection3DState]):
@@ -18,7 +33,7 @@ class FrameCount(Metric[Detection3DState]):
 
     range_invariant = True
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> dict[str, float]:
+    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
         """Count the accumulated frames.
 
         Args:
@@ -26,6 +41,8 @@ class FrameCount(Metric[Detection3DState]):
             stage: Evaluation stage requesting the metric.
 
         Returns:
-            Mapping with the frame count.
+            The frame count.
         """
-        return {"num_frames": float(len(state.samples))}
+        report = MetricReport()
+        report.record("num_frames", float(len(state.samples)))
+        return report

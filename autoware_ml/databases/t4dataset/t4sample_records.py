@@ -12,8 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Intermediate T4 sample record and its conversion to a dataset record."""
 
-from typing import Sequence
+from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict
 
 from autoware_ml.databases.schemas.box3d_schemas import Box3DDataModel

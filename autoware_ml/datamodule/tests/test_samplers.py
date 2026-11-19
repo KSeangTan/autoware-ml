@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Tests for the repeat factor sampling and the scene streaming sampler."""
 
 from __future__ import annotations
@@ -338,7 +352,11 @@ def test_lanes_stay_scene_contiguous_across_batches() -> None:
     Check: the indices alternate between the two lanes, each lane in frame order.
     """
     sampler = GroupStreamingSampler(
-        _FakeScenesDataset([10, 5, 5]), batch_size=2, shuffle=False, seed=0
+        _FakeScenesDataset([10, 5, 5]),
+        batch_size=2,
+        shuffle=False,
+        seed=0,
+        consistent_augmentation=False,
     )
     expected = [index for pair in zip(range(0, 10), range(10, 20)) for index in pair]
     assert list(sampler) == expected
@@ -353,7 +371,9 @@ def test_set_epoch_reshuffles_deterministically() -> None:
     dataset = _FakeScenesDataset([4] * 8)
 
     def epoch_indices(epoch: int) -> list[int]:
-        sampler = GroupStreamingSampler(dataset, batch_size=2, shuffle=True, seed=0)
+        sampler = GroupStreamingSampler(
+            dataset, batch_size=2, shuffle=True, seed=0, consistent_augmentation=False
+        )
         sampler.set_epoch(epoch)
         return list(sampler)
 
@@ -363,7 +383,11 @@ def test_set_epoch_reshuffles_deterministically() -> None:
 
 def test_shuffled_epochs_have_the_same_length() -> None:
     sampler = GroupStreamingSampler(
-        _FakeScenesDataset([9, 2, 7, 3, 8, 1, 6, 4, 5, 5]), batch_size=2, shuffle=True, seed=0
+        _FakeScenesDataset([9, 2, 7, 3, 8, 1, 6, 4, 5, 5]),
+        batch_size=2,
+        shuffle=True,
+        seed=0,
+        consistent_augmentation=False,
     )
     lengths = set()
     for epoch in range(20):
@@ -381,7 +405,13 @@ def test_raises_when_lanes_cannot_be_filled() -> None:
     Check: building the sampler raises a ValueError naming the lanes it cannot fill.
     """
     with pytest.raises(ValueError, match="cannot fill"):
-        GroupStreamingSampler(_FakeScenesDataset([1]), batch_size=2, shuffle=False, seed=0)
+        GroupStreamingSampler(
+            _FakeScenesDataset([1]),
+            batch_size=2,
+            shuffle=False,
+            seed=0,
+            consistent_augmentation=False,
+        )
 
 
 def test_long_scenes_are_cut_into_streams() -> None:
@@ -392,7 +422,12 @@ def test_long_scenes_are_cut_into_streams() -> None:
     Check: the scene groups and the indices of the two lanes.
     """
     sampler = GroupStreamingSampler(
-        _FakeScenesDataset([8, 2]), batch_size=2, shuffle=False, seed=0, max_group_length=4
+        _FakeScenesDataset([8, 2]),
+        batch_size=2,
+        shuffle=False,
+        seed=0,
+        consistent_augmentation=False,
+        max_group_length=4,
     )
     assert sampler.scene_groups == [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]]
     assert list(sampler) == [0, 5, 1, 6, 2, 7, 3, 8, 4, 9]
@@ -406,7 +441,12 @@ def test_rejects_a_non_positive_stream_length() -> None:
     """
     with pytest.raises(ValueError, match="max_group_length"):
         GroupStreamingSampler(
-            _FakeScenesDataset([4]), batch_size=1, shuffle=False, seed=0, max_group_length=0
+            _FakeScenesDataset([4]),
+            batch_size=1,
+            shuffle=False,
+            seed=0,
+            consistent_augmentation=False,
+            max_group_length=0,
         )
 
 
@@ -418,7 +458,13 @@ def test_is_a_distributed_sampler_so_lightning_does_not_wrap_it() -> None:
     split as the only rank.
     Check: its type, its number of replicas and its rank.
     """
-    sampler = GroupStreamingSampler(_FakeScenesDataset([4, 4]), batch_size=2, shuffle=False, seed=0)
+    sampler = GroupStreamingSampler(
+        _FakeScenesDataset([4, 4]),
+        batch_size=2,
+        shuffle=False,
+        seed=0,
+        consistent_augmentation=False,
+    )
     assert isinstance(sampler, DistributedSampler)
     assert (sampler.num_replicas, sampler.rank) == (1, 0)
 
@@ -429,7 +475,13 @@ def _ranks(
     """The sampler of every rank of a ``world_size``-rank job, built as every rank would."""
     samplers = []
     for rank in range(world_size):
-        sampler = GroupStreamingSampler(dataset, batch_size=batch_size, shuffle=shuffle, seed=seed)
+        sampler = GroupStreamingSampler(
+            dataset,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            seed=seed,
+            consistent_augmentation=False,
+        )
         sampler.num_replicas = world_size
         sampler.rank = rank
         samplers.append(sampler)
@@ -454,7 +506,9 @@ class TestFixedLengthTrainingEpochs:
         Check: the length and the number of indices yielded every epoch.
         """
         dataset = _FakeScenesDataset([7, 5, 18, 3, 8, 9])
-        sampler = GroupStreamingSampler(dataset, batch_size=2, shuffle=True, seed=0)
+        sampler = GroupStreamingSampler(
+            dataset, batch_size=2, shuffle=True, seed=0, consistent_augmentation=False
+        )
 
         lengths = []
         for epoch in range(6):
@@ -475,7 +529,9 @@ class TestFixedLengthTrainingEpochs:
         Check: every pair of consecutive frames of every lane.
         """
         dataset = _FakeScenesDataset([7, 5, 18, 3, 8, 9])
-        sampler = GroupStreamingSampler(dataset, batch_size=3, shuffle=True, seed=0)
+        sampler = GroupStreamingSampler(
+            dataset, batch_size=3, shuffle=True, seed=0, consistent_augmentation=False
+        )
 
         for epoch in range(4):
             sampler.set_epoch(epoch)
@@ -499,7 +555,9 @@ class TestEvaluationServesEveryFrame:
         Check: the indices are every frame, in order.
         """
         dataset = _FakeScenesDataset([7, 5, 18])
-        sampler = GroupStreamingSampler(dataset, batch_size=1, shuffle=False, seed=0)
+        sampler = GroupStreamingSampler(
+            dataset, batch_size=1, shuffle=False, seed=0, consistent_augmentation=False
+        )
 
         assert list(iter(sampler)) == list(range(dataset.total))
 
@@ -512,7 +570,11 @@ class TestEvaluationServesEveryFrame:
         Check: the frames of each lane and which of them is a padding slot.
         """
         sampler = GroupStreamingSampler(
-            _FakeScenesDataset([9]), batch_size=2, shuffle=False, seed=0
+            _FakeScenesDataset([9]),
+            batch_size=2,
+            shuffle=False,
+            seed=0,
+            consistent_augmentation=False,
         )
 
         lanes = _lanes(sampler)

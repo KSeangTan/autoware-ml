@@ -1,3 +1,19 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Dataset serving every task from the record table of a T4 database."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -315,7 +331,9 @@ class T4Dataset(BaseDataset):
             sensor_to_frame_matrix=torch.from_numpy(sensor_to_frame),
         )
 
-    def apply_transforms(self, model_gt_sample: ModelGTSample) -> ModelGTSample:
+    def apply_transforms(
+        self, model_gt_sample: ModelGTSample, stream_seed: Sequence[int] | None = None
+    ) -> ModelGTSample:
         """Run the transform pipeline and label the points of a corpus whose masks are unused.
 
         Every point of such a corpus gets the ignore index. The labels are written after the
@@ -323,11 +341,13 @@ class T4Dataset(BaseDataset):
 
         Args:
             model_gt_sample: ModelGTSample instance.
+            stream_seed: Integers naming the stream of the sample, None for a sample augmented
+                on its own.
 
         Returns:
             Transformed ModelGTSample instance.
         """
-        model_gt_sample = super().apply_transforms(model_gt_sample)
+        model_gt_sample = super().apply_transforms(model_gt_sample, stream_seed)
         if TaskType.SEGMENTATION3D not in self.dataset_tasks:
             return model_gt_sample
         if self.seg3d_supervised:

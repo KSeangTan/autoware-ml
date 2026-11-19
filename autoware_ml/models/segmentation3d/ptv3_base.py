@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Abstract base class and shared export modules for PTv3-based task models."""
 
 from __future__ import annotations
@@ -272,7 +286,7 @@ class PTv3BaseModel(ModuleBaseModel):
             )
         return self.encoder(self.build_encoder_inputs(voxels, num_points, voxel_coords))
 
-    def _compute_export_geometry(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def compute_export_geometry(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute sparse shape and serialization depth for export.
 
         Args:
@@ -662,7 +676,7 @@ def prepare_ptv3_export_inputs(
 ) -> PTv3ExportInputs:
     """Serialize a preprocessed voxel batch and precompute its pooling metadata."""
     voxels_data = _voxels_data(batch_inputs)
-    sparse_shape, serialization_depth = model._compute_export_geometry(voxels_data.voxels.device)
+    sparse_shape, serialization_depth = model.compute_export_geometry(voxels_data.voxels.device)
     encoder_inputs = model.build_encoder_inputs(
         voxels_data.voxels,
         voxels_data.num_points,

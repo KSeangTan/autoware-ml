@@ -1,3 +1,17 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Uncertainty usefulness, entropy as an error detector.
 
 Uncertainty is only worth anything if it flags the model's own mistakes. This
@@ -19,6 +33,7 @@ from __future__ import annotations
 import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric
+from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.segmentation3d.point_cloud import (
     PointCloudSeg3DState,
     valid_point_mask,
@@ -69,7 +84,7 @@ class UncertaintyUsefulness(Metric[PointCloudSeg3DState]):
         if self.num_bins < 2:
             raise ValueError("num_bins must be >= 2.")
 
-    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> dict[str, float]:
+    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> MetricReport:
         """Accumulate per-frame entropy histograms and score the AUROC.
 
         Args:
@@ -77,7 +92,7 @@ class UncertaintyUsefulness(Metric[PointCloudSeg3DState]):
             stage: Evaluation stage being reported.
 
         Returns:
-            Metric keys mapped to values.
+            This metric's report.
         """
         wrong_hist = np.zeros(self.num_bins, dtype=np.float64)
         correct_hist = np.zeros(self.num_bins, dtype=np.float64)
@@ -99,10 +114,13 @@ class UncertaintyUsefulness(Metric[PointCloudSeg3DState]):
 
         # Every key is always present, a bucket without errors reports NaN rather
         # than a key that comes and goes between epochs.
-        return {
-            "entropy_auroc": binned_auroc(wrong_hist, correct_hist),
-            "mean_entropy_wrong": wrong_entropy / wrong_count if wrong_count else float("nan"),
-            "mean_entropy_correct": (
-                correct_entropy / correct_count if correct_count else float("nan")
-            ),
-        }
+        report = MetricReport()
+        report.record("entropy_auroc", binned_auroc(wrong_hist, correct_hist))
+        report.record(
+            "mean_entropy_wrong", wrong_entropy / wrong_count if wrong_count else float("nan")
+        )
+        report.record(
+            "mean_entropy_correct",
+            correct_entropy / correct_count if correct_count else float("nan"),
+        )
+        return report

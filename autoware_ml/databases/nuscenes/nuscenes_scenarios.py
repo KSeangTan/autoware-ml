@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""NuScenes scenarios split by the official nuscenes-devkit scene lists."""
+
 from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from typing import Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 
 from nuscenes.nuscenes import NuScenes

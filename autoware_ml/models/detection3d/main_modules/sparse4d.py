@@ -39,6 +39,7 @@ from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.metrics.base import MetricSuite
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
+from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import Sparse4DHead
 from autoware_ml.models.detection3d.main_modules.sparse4ds.export_wrappers import (
     build_sparse4d_lidar_export_spec,
@@ -336,7 +337,7 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             batch_size=self.get_log_batch_size(multi_task_batch_inputs),
         )
 
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> dict[str, Any]:
+    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
         """Decode the detections and pair them with the ground truth for the metrics.
 
         Frames without detection supervision contribute empty predictions. A temporal head adds
@@ -347,20 +348,21 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             outputs: Raw outputs returned by :meth:`forward`.
 
         Returns:
-            Flat eval output dict consumed by the detection and the tracking metrics.
+            Eval output consumed by the detection and the tracking metrics.
         """
         det3d_mask = detection3d_frame_mask(detection3d_gt_batch(batch))
         predictions = empty_unsupervised_predictions(
             self.decode_outputs(batch, outputs).detection3d_predictions, det3d_mask
         )
-        eval_out = detection3d_eval_output(
-            ModelPredictions(detection3d_predictions=predictions), batch
-        )
         tracker = self.bbox_head.tracker
-        if tracker is not None:
-            eval_out["gt_observed"] = list(tracker.frame_observed)
-            eval_out["stream_ids"] = list(tracker.stream_ids)
-        return eval_out
+        return EvalOutput(
+            detection3d=detection3d_eval_output(
+                ModelPredictions(detection3d_predictions=predictions),
+                batch,
+                gt_observed=None if tracker is None else tracker.frame_observed,
+                stream_ids=None if tracker is None else tracker.stream_ids,
+            )
+        )
 
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs

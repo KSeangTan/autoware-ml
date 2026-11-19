@@ -333,11 +333,11 @@ def test_detector_eval_output_and_predictions_carry_boxes_only(tmp_path: Path) -
             eval_outputs.append(model.build_eval_output(batch, outputs))
         predictions = model.decode_outputs(batch, outputs)
 
-    first, second = eval_outputs
-    assert first["scene_token"] == ["db/scene/0"]
-    assert first["gt_observed"][0].all()
-    assert first["stream_ids"][0] == second["stream_ids"][0]
-    assert "pred_labels" not in first
+    first, second = (eval_output.detection3d.frames[0] for eval_output in eval_outputs)
+    assert first.frame_meta.scene_token == "db/scene/0"
+    assert first.gt_observed.all()
+    assert first.stream_id == second.stream_id
+    assert all(eval_output.segmentation3d is None for eval_output in eval_outputs)
     assert predictions.detection3d_predictions[0].bboxes_3d.shape[1] == 9
     assert predictions.segmentation3d_predictions is None
 
