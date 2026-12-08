@@ -82,13 +82,23 @@ class TestFrameMetaSample(FrameMetaTestCase):
         """
         Input: the class itself.
         Expected: the tuple exposes ``ego2global``, ``scene_token``, ``timestamp`` and the
-        optional ``lanelet_map_path``, which defaults to None for a frame without a map.
-        Check: compare ``_fields`` against the expected names and the default.
+        optional ``lanelet_map_path``, which defaults to None for a frame without a map, then
+        the optional ``lidar2images`` and ``image_size``, None for a frame without images.
+        Check: compare ``_fields`` against the expected names and the defaults.
         """
         self.assertEqual(
             FrameMetaSample._fields,
-            ("ego2global", "scene_token", "timestamp", "lanelet_map_path"),
+            (
+                "ego2global",
+                "scene_token",
+                "timestamp",
+                "lanelet_map_path",
+                "lidar2images",
+                "image_size",
+            ),
         )
+        self.assertIsNone(FrameMetaSample._field_defaults["lidar2images"])
+        self.assertIsNone(FrameMetaSample._field_defaults["image_size"])
         self.assertIsNone(
             FrameMetaSample(self.make_ego2global(0.0), "db/s/0", 0.0).lanelet_map_path
         )

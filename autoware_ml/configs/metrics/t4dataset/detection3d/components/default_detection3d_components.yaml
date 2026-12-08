@@ -75,6 +75,13 @@ detection3d_components:
   - { _target_: autoware_ml.metrics.detection3d.critical_fp_fn.CriticalFPFN, stages: [test], filter: '${metric_params.detection3d.filters.collision_filter}' }
   - { _target_: autoware_ml.metrics.detection3d.collision_weighted_map.CollisionWeightedMeanAP, stages: [test], filter: '${metric_params.detection3d.filters.collision_filter}' }
 
+# Camera-view slice, of the boxes a camera of the frame can see. A task with cameras adds it to
+# the det3d suite through metric_params.detection3d.extra_components.
+camera_visible_components:
+  - { _target_: autoware_ml.metrics.detection3d.frame_count.FrameCount, stages: [val, test], filter: '${metric_params.detection3d.filters.camera_visible_filter}' }
+  - { _target_: autoware_ml.metrics.detection3d.box_counts.BoxCounts, stages: [val, test], filter: '${metric_params.detection3d.filters.camera_visible_filter}' }
+  - { _target_: autoware_ml.metrics.detection3d.mean_ap.MeanAP, stages: [val, test], filter: '${metric_params.detection3d.filters.camera_visible_filter}' }
+
 # The det3d_ignored suite: the AP with the low-point boxes ignored, and those boxes themselves.
 ignored_boxes_components:
   - { _target_: autoware_ml.metrics.detection3d.box_counts.BoxCounts, stages: [val, test] }

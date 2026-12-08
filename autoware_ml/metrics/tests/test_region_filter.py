@@ -26,7 +26,21 @@ from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.frame_count import FrameCount as Det3DFrameCount
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
-from autoware_ml.metrics.filters import CollisionFilter, CorridorFilter, RegionFilter
+from autoware_ml.geometry.tests.test_camera_visibility import (
+    AHEAD,
+    ASIDE,
+    BEHIND,
+    CROSSING,
+    IMAGE_SIZE,
+    camera,
+)
+from autoware_ml.metrics.detection3d.box_counts import BoxCounts
+from autoware_ml.metrics.filters import (
+    CameraVisibleFilter,
+    CollisionFilter,
+    CorridorFilter,
+    RegionFilter,
+)
 from autoware_ml.metrics.geometry.lanelet import (
     LaneletMap,
     LaneletMapProvider,
@@ -715,3 +729,109 @@ def test_region_filter_eroded_margin_tests_the_surviving_region_part() -> None:
     mask = lanelet_map.intersects(("road",), [band_straddler, inside], margin=-2.0)
 
     assert mask.tolist() == [False, True]
+
+
+# --------------------------------------------------------------------------- #
+# Camera view: the boxes a camera of the frame can see
+# --------------------------------------------------------------------------- #
+
+
+def _camera_frame_meta(lidar2images: torch.Tensor | None = None):
+    """Frame metadata with a camera looking along the x axis, or the given cameras."""
+    cameras = camera()[None] if lidar2images is None else lidar2images
+    return frame_meta(None)._replace(lidar2images=cameras.float(), image_size=IMAGE_SIZE)
+
+
+def test_camera_visible_filter_keeps_what_a_camera_sees() -> None:
+    camera_filter = CameraVisibleFilter()
+    assert camera_filter.needs_frame_meta is True
+    assert camera_filter.name == "camera_visible"
+    meta = _camera_frame_meta()
+    boxes = np.array([AHEAD, BEHIND, ASIDE, CROSSING])
+    # The crossing wall fills the image with every corner outside of it
+    assert camera_filter.keep_boxes(boxes, meta).tolist() == [True, False, False, True]
+    points = np.array([[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0], [10.0, 20.0, 0.0]])
+    assert camera_filter.keep_points(points, meta).tolist() == [True, False, False]
+    assert camera_filter.keep_boxes(np.zeros((0, 7)), meta).shape == (0,)
+    assert camera_filter.keep_points(np.zeros((0, 3)), meta).shape == (0,)
+
+
+def test_camera_visible_filter_reads_the_extra_box_columns_as_they_come() -> None:
+    # The metric rows carry the velocity after the yaw
+    boxes = np.array([[*AHEAD, 3.0, -1.0], [*BEHIND, 3.0, -1.0]])
+    assert CameraVisibleFilter().keep_boxes(boxes, _camera_frame_meta()).tolist() == [True, False]
+
+
+def test_camera_visible_filter_is_unavailable_without_the_camera_projection() -> None:
+    camera_filter = CameraVisibleFilter()
+    assert camera_filter.available(_camera_frame_meta()) is True
+    assert camera_filter.available(frame_meta(None)) is False
+    with pytest.raises(ValueError, match="camera_visible"):
+        camera_filter.available(None)
+    with pytest.raises(ValueError, match="projection of the cameras"):
+        camera_filter.keep_boxes(np.array([AHEAD]), frame_meta(None))
+
+
+def test_camera_visible_filter_cache_key_follows_the_near_plane() -> None:
+    assert CameraVisibleFilter().cache_key == CameraVisibleFilter(near=0.1).cache_key
+    assert CameraVisibleFilter().cache_key != CameraVisibleFilter(near=0.5).cache_key
+    with pytest.raises(ValueError, match="near"):
+        CameraVisibleFilter(near=0.0)
+
+
+def test_detection3d_suite_camera_visible_slice_leaves_out_what_no_camera_sees() -> None:
+    # One car ahead that is found, one behind that no camera sees and nothing predicts, and a
+    # prediction behind matching nothing. The whole scene scores a miss and a false positive,
+    # the camera slice neither. A frame without images stays out of the slice.
+    camera_filter = CameraVisibleFilter()
+    suite = Detection3DMetricSuite(
+        components=[
+            MeanAP(stages=["val"]),
+            BoxCounts(stages=["val"]),
+            MeanAP(stages=["val"], filter=camera_filter),
+            BoxCounts(stages=["val"], filter=camera_filter),
+            Det3DFrameCount(stages=["val"], filter=camera_filter),
+        ],
+        class_names=("car",),
+        ranges=(),
+    )
+    suite.bind_stage(EvalStage.VAL)
+    ahead, behind, far_behind = (
+        [*AHEAD, 0.0, 0.0],
+        [*BEHIND, 0.0, 0.0],
+        [-40.0, *BEHIND[1:], 0.0, 0.0],
+    )
+    suite.update(
+        detection_eval_output(
+            [
+                detection_frame(
+                    predictions=prediction(
+                        torch.tensor([ahead, far_behind]),
+                        torch.tensor([0.9, 0.95]),
+                        torch.tensor([0, 0]),
+                    ),
+                    gt_boxes=torch.tensor([ahead, behind]),
+                    gt_labels=torch.tensor([0, 0]),
+                    meta=_camera_frame_meta(),
+                ),
+                detection_frame(
+                    predictions=empty_prediction(),
+                    gt_boxes=torch.tensor([ahead]),
+                    gt_labels=torch.tensor([0]),
+                    meta=frame_meta(None),
+                ),
+            ]
+        )
+    )
+    report = suite.result(EvalStage.VAL)
+
+    def value(name: str, filter_name: str = "") -> float:
+        return report.metric_value(MetricKey(name=name, filter_name=filter_name))
+
+    assert value("total_num_gts") == pytest.approx(3.0)
+    assert value("total_num_preds") == pytest.approx(2.0)
+    assert value("mAP") < 0.5
+    assert value("total_num_gts", "camera_visible") == pytest.approx(1.0)
+    assert value("total_num_preds", "camera_visible") == pytest.approx(1.0)
+    assert value("mAP", "camera_visible") == pytest.approx(1.0)
+    assert value("num_frames", "camera_visible") == pytest.approx(1.0)

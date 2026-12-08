@@ -64,3 +64,9 @@ model:
     # offset of the camera, to where the object is in that image. The image blocks alone shift,
     # the anchor and the lidar blocks stay at the time of the lidar frame.
     image_time_offset_shift: false
+
+# The det3d suite also reports the slice of the boxes a camera of the frame can see, under
+# det3d/camera_visible.
+metric_params:
+  detection3d:
+    extra_components: ${metric_params.detection3d.components.camera_visible_components}

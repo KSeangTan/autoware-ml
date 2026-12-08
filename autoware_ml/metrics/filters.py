@@ -15,13 +15,14 @@
 """Concrete evaluation filters.
 
 The base :class:`~autoware_ml.metrics.base.MetricFilter` / ``IdentityFilter`` live
-in ``base.py`` (no heavy deps). Three filters live here. ``CorridorFilter`` keeps
+in ``base.py`` (no heavy deps). Four filters live here. ``CorridorFilter`` keeps
 the elements inside a straight fixed strip ahead of ego and needs no map at all.
 ``RegionFilter`` keeps the elements whose base_link position, transformed to the
 map frame by the per-frame ego pose, falls inside a chosen set of lanelet2
 regions, so any metric can be reported on the road or on the walkway.
 ``CollisionFilter`` keeps the elements inside the ego collision area clipped to
 the road lanelets, the filter form of the collision model.
+``CameraVisibleFilter`` keeps the elements a camera of the frame can see.
 """
 
 from __future__ import annotations
@@ -38,7 +39,12 @@ import torch
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.base import MetricFilter, number_token
-from autoware_ml.metrics.detection3d.geometry import bev_corners_batch
+from autoware_ml.geometry.cameras.visibility import (
+    DEFAULT_NEAR,
+    boxes_in_camera_views,
+    points_in_camera_views,
+)
+from autoware_ml.metrics.detection3d.geometry import bev_corners_batch, box_corners_batch
 from autoware_ml.metrics.geometry.lanelet import KNOWN_REGION_TOKENS, LaneletMap
 from autoware_ml.metrics.geometry.reachability import (
     Agent,
@@ -523,3 +529,105 @@ class CollisionFilter(MetricFilter):
         if frame_meta.lanelet_map_path is None:
             return False
         return not self._ego_region(frame_meta).is_empty
+
+
+@dataclass(frozen=True)
+class CameraVisibleFilter(MetricFilter):
+    """Keep only elements at least one camera of the frame can see.
+
+    A vehicle whose cameras leave a sector uncovered (no rear camera, for example) gives a
+    camera model nothing to detect an object there with. This slice reports the metrics over
+    what the cameras cover: a ground truth box outside every camera is no miss and a
+    prediction there no false positive.
+
+    A box is kept when a part of it is inside the viewing volume of a camera, by the same
+    test as the training filter
+    (:class:`~autoware_ml.transforms.boxes3d.filters.BBoxesCameraVisibleFilter`), see
+    :func:`~autoware_ml.geometry.cameras.visibility.boxes_in_camera_views`. A point is kept
+    when it is inside the image of a camera. Neither test knows of occlusion.
+
+    The projection of the cameras comes with the frame metadata, as the model got it after
+    every augmentation. A frame without images stays out of the slice.
+
+    Attributes:
+        near: Distance in meters of the near plane from the camera center.
+        name: Display name prefixing the metric keys.
+    """
+
+    near: float = DEFAULT_NEAR
+    name: str = "camera_visible"
+
+    needs_frame_meta = True
+
+    def __post_init__(self) -> None:
+        """Validate the near plane."""
+        if self.near <= 0.0:
+            raise ValueError("near must be > 0.")
+        object.__setattr__(self, "near", float(self.near))
+
+    @property
+    def cache_key(self) -> str:
+        """Every parameter that shapes the mask, equal keys must mean equal masks."""
+        return f"camera_visible:n{self.near:g}"
+
+    def _cameras(self, frame_meta: FrameMetaSample | None) -> tuple[torch.Tensor, tuple[int, int]]:
+        """The projection and the image size of the cameras of the frame."""
+        frame_meta = self.require_frame_meta(frame_meta)
+        if frame_meta.lidar2images is None or frame_meta.image_size is None:
+            raise ValueError(
+                f"Filter {self.name!r} reads the projection of the cameras, the frame carries none."
+            )
+        return frame_meta.lidar2images.detach().cpu(), frame_meta.image_size
+
+    def keep_points(
+        self, points: Float[np.ndarray, "num_points 3"], frame_meta: FrameMetaSample | None
+    ) -> Bool[np.ndarray, " num_points"]:
+        """Mask of the points inside the image of a camera.
+
+        Args:
+            points: Point positions in the lidar frame.
+            frame_meta: Metadata of the frame, with the projection of its cameras.
+
+        Returns:
+            Boolean mask of the points a camera sees.
+        """
+        points = np.asarray(points, dtype=np.float64)
+        lidar2images, image_size = self._cameras(frame_meta)
+        if points.shape[0] == 0:
+            return np.zeros((0,), dtype=bool)
+        return points_in_camera_views(
+            torch.from_numpy(points[:, :3]), lidar2images, image_size, self.near
+        ).numpy()
+
+    def keep_boxes(
+        self,
+        boxes: Float[np.ndarray, "num_boxes num_box_params"],
+        frame_meta: FrameMetaSample | None,
+    ) -> Bool[np.ndarray, " num_boxes"]:
+        """Mask of the boxes a camera can see a part of.
+
+        Args:
+            boxes: Box rows ``[cx, cy, cz, dx, dy, dz, yaw, ...]`` in the lidar frame.
+            frame_meta: Metadata of the frame, with the projection of its cameras.
+
+        Returns:
+            Boolean mask of the boxes a camera sees.
+        """
+        boxes = np.asarray(boxes, dtype=np.float64)
+        lidar2images, image_size = self._cameras(frame_meta)
+        if boxes.shape[0] == 0:
+            return np.zeros((0,), dtype=bool)
+        return boxes_in_camera_views(
+            torch.from_numpy(box_corners_batch(boxes)), lidar2images, image_size, self.near
+        ).numpy()
+
+    def available(self, frame_meta: FrameMetaSample | None) -> bool:
+        """False for frames without images, so the suite excludes them.
+
+        Args:
+            frame_meta: Metadata of the frame, with the projection of its cameras.
+
+        Returns:
+            Whether the frame carries the projection of its cameras.
+        """
+        return self.require_frame_meta(frame_meta).lidar2images is not None

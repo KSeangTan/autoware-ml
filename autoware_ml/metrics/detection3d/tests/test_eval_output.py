@@ -20,6 +20,7 @@ import torch
 
 from autoware_ml.dataclasses.batch.detection3d import Detection3DGTBatch
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
+from autoware_ml.dataclasses.geometry.images import ImageGTBatch
 from autoware_ml.dataclasses.batch.sample_batch import ModelGTBatch
 from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
@@ -194,6 +195,50 @@ class TestTypedDetection3DEvalOutput(unittest.TestCase):
         self.assertEqual(second.frame_meta.scene_token, "db/scene_b/1")
         self.assertEqual(first.frame_meta.lanelet_map_path, "/maps/scene_a.osm")
         self.assertIsNone(second.frame_meta.lanelet_map_path)
+
+    def test_frame_meta_carries_the_camera_projection_of_its_frame(self) -> None:
+        """
+        Input: the two-sample batch with frame metadata and two cameras of 4x6 images.
+        Expected: every frame carries the projection of its own cameras and the image size, a
+            batch without images carries none.
+        Check: lidar2images and image_size of both frames, with and without images.
+        """
+        gt_batch = self.multi_task_batch_inputs.multi_task_gt_batch._replace(
+            frame_meta_batch=FrameMetaBatch(
+                ego2globals=torch.eye(4, device=self.device).repeat(2, 1, 1),
+                scene_tokens=["db/scene_a/0", "db/scene_b/1"],
+                timestamps=torch.tensor([0.0, 0.1], dtype=torch.float64, device=self.device),
+                lanelet_map_paths=[None, None],
+            )
+        )
+        matrices = torch.eye(4, device=self.device).repeat(2, 2, 1, 1)
+        matrices[1] *= 2.0
+        images = ImageGTBatch(
+            images=torch.zeros(2, 2, 3, 4, 6, device=self.device),
+            depth_maps=None,
+            camera_intrinsics=torch.eye(3, device=self.device).repeat(2, 2, 1, 1),
+            image_augmentation_matrices=matrices.clone(),
+            lidar2images=matrices,
+            lidar2cams=matrices.clone(),
+            calibration_statuses=None,
+        )
+
+        without = detection3d_eval_output(
+            batch_inputs=self._with_gt_batch(gt_batch), predictions=self.multi_task_predictions
+        )
+        output = detection3d_eval_output(
+            batch_inputs=self._with_gt_batch(gt_batch).model_copy(update={"image_data": images}),
+            predictions=self.multi_task_predictions,
+        )
+
+        for frame in without.frames:
+            assert frame.frame_meta is not None
+            self.assertIsNone(frame.frame_meta.lidar2images)
+            self.assertIsNone(frame.frame_meta.image_size)
+        for index, frame in enumerate(output.frames):
+            assert frame.frame_meta is not None and frame.frame_meta.lidar2images is not None
+            self.assertTrue(torch.equal(frame.frame_meta.lidar2images, matrices[index]))
+            self.assertEqual(frame.frame_meta.image_size, (4, 6))
 
     def test_flags_the_padding_samples(self) -> None:
         """

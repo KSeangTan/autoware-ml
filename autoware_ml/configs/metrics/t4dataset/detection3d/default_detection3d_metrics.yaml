@@ -6,6 +6,10 @@ defaults:
   - class_catalog: default
   - _self_
 
+# Components a task adds to the det3d suite on top of the default ones, a slice that only
+# its inputs can serve for example (components.camera_visible_components).
+extra_components: []
+
 class_groups:
   _target_: autoware_ml.metrics.class_catalog.detection3d_class_groups
   _convert_: all

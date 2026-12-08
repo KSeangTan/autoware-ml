@@ -51,12 +51,19 @@ class FrameMetaSample(NamedTuple):
             the frame against its own corpus, so frames of different sources carry the maps of
             their own roots. ``None`` when the scene or the corpus has no map, which keeps the
             frame out of the map-backed metric slices.
+        lidar2images: Lidar frame to pixel matrices of the cameras of the frame, as the model
+            got them after every augmentation. ``None`` when the frame carries no images or
+            nothing attached them, which keeps the frame out of the camera metric slices.
+        image_size: ``(height, width)`` of the images ``lidar2images`` projects into, set
+            together with it.
     """
 
     ego2global: Float32[Tensor, "4 4"]
     scene_token: str
     timestamp: float
     lanelet_map_path: str | None = None
+    lidar2images: Float32[Tensor, "num_cameras 4 4"] | None = None
+    image_size: tuple[int, int] | None = None
 
 
 class FrameMetaBatch(NamedTuple):

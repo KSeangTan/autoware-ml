@@ -65,6 +65,27 @@ def bev_corners_batch(boxes: np.ndarray) -> np.ndarray:
     return np.stack([corners_x, corners_y], axis=2)
 
 
+def box_corners_batch(boxes: np.ndarray) -> np.ndarray:
+    """The eight corners of every box, as an ``(N, 8, 3)`` array.
+
+    The four BEV corners of :func:`bev_corners_batch` at the bottom of the box, then the same
+    four at its top. ``cz`` is the height of the box center.
+
+    Args:
+        boxes: Box rows ``(N, 7+)``.
+
+    Returns:
+        Corner coordinates ``(N, 8, 3)``.
+    """
+    boxes = np.asarray(boxes, dtype=np.float64)
+    footprint = bev_corners_batch(boxes)
+    half_dz = np.broadcast_to((boxes[:, 5] / 2.0)[:, None, None], (boxes.shape[0], 4, 1))
+    center_z = boxes[:, 2][:, None, None]
+    bottom = np.concatenate([footprint, center_z - half_dz], axis=2)
+    top = np.concatenate([footprint, center_z + half_dz], axis=2)
+    return np.concatenate([bottom, top], axis=1)
+
+
 def bev_corners(box: np.ndarray) -> np.ndarray:
     """:func:`bev_corners_batch` for a single box row, as a ``(4, 2)`` array.
 
