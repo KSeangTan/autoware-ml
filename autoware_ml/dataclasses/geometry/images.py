@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import NamedTuple
 from collections.abc import Sequence
 
-from jaxtyping import Float32, Int64
+from jaxtyping import Float32, Float64, Int64
 import torch
 from torch import Tensor
 
@@ -65,6 +65,9 @@ class ImageGTBatch(NamedTuple):
     lidar2cams: Float32[Tensor, "batch_size num_cameras 4 4"]
     # Calibration status of every camera, None until the misalignment augmentation has run
     calibration_statuses: Int64[Tensor, "batch_size num_cameras"] | None
+    # Capture time of every image in seconds, in float64 because float32 cannot resolve epoch
+    # seconds. None for a batch built without them.
+    timestamps: Float64[Tensor, "batch_size num_cameras"] | None = None
 
     @staticmethod
     def collate_gt_samples(
@@ -110,6 +113,7 @@ class ImageGTBatch(NamedTuple):
             lidar2cams=lidar2cams,
             lidar2images=lidar2images,
             calibration_statuses=calibration_statuses,
+            timestamps=torch.stack([sample.timestamps for sample in images_gt_samples]),
         )
 
     def augmented_camera_intrinsics(self) -> Float32[Tensor, "batch_size num_cameras 3 3"]:
@@ -175,6 +179,7 @@ class ImageGTBatch(NamedTuple):
                 if self.calibration_statuses is not None
                 else None
             ),
+            timestamps=(self.timestamps.to(device) if self.timestamps is not None else None),
         )
 
 

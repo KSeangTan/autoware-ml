@@ -119,7 +119,9 @@ def _camera_network() -> Sparse4DCamera:
     return Sparse4DCamera(_StubImageBackbone(), _StubImageNeck(), IMAGE_STRIDES)
 
 
-def _with_images(batch: ModelBatchInputs) -> ModelBatchInputs:
+def _with_images(
+    batch: ModelBatchInputs, timestamps: torch.Tensor | None = None
+) -> ModelBatchInputs:
     """Add the front and the rear camera of the image fixtures to a batch of one frame."""
     projection = torch.stack([lidar2image(1.0), lidar2image(-1.0)])[None]
     identity = torch.eye(4).expand(1, 2, 4, 4)
@@ -132,6 +134,7 @@ def _with_images(batch: ModelBatchInputs) -> ModelBatchInputs:
             lidar2images=projection,
             lidar2cams=identity,
             calibration_statuses=None,
+            timestamps=timestamps,
         )
     )
 
@@ -227,6 +230,53 @@ def test_detector_trains_on_the_images_and_reaches_every_parameter(
         assert missing == []
 
     assert model.bbox_head.instance_bank._slot_valid.tolist() == [True]
+
+
+def _camera_detector(tmp_path: Path, **head_settings: object) -> Sparse4DDetectionModel:
+    """Build a small camera only detector over the stub camera branch."""
+    torch.manual_seed(0)
+    return Sparse4DDetectionModel(
+        data_preprocessor=DataPreprocessor(preprocessor_modules=[]),
+        lidar_network=None,
+        camera_network=_camera_network(),
+        bbox_head=build_sparse4d_head(
+            make_anchor_file(tmp_path),
+            lidar_sampling="none",
+            image_strides=IMAGE_STRIDES,
+            image_channels=IMAGE_CHANNELS,
+            **head_settings,
+        ),
+        log_dict_configs=LogDictConfigs(prog_bar=False),
+    )
+
+
+def test_image_time_offsets_resolve_milliseconds_of_epoch_seconds(tmp_path: Path) -> None:
+    frame_time = 1.7e9
+    image_timestamps = torch.tensor([[frame_time + 0.044, frame_time - 0.02]], dtype=torch.float64)
+    batch = _with_images(frame_inputs(torch.device("cpu"), frame_time), image_timestamps)
+
+    offsets = Sparse4DDetectionModel._image_time_offsets(batch)
+
+    assert offsets.dtype == torch.float32 and offsets.shape == (1, 2)
+    assert torch.allclose(offsets, torch.tensor([[0.044, -0.02]]), atol=1e-6)
+    assert Sparse4DDetectionModel._image_time_offsets(_with_images(batch)) is None
+
+
+@pytest.mark.parametrize("time_offset_embed", ["standalone", "mix"])
+def test_detector_embeds_the_time_offsets_of_its_cameras(
+    tmp_path: Path, time_offset_embed: str
+) -> None:
+    model = _camera_detector(tmp_path, image_time_offset_embed=time_offset_embed)
+    frame_time = 1.7e9
+    image_timestamps = torch.tensor([[frame_time + 0.044, frame_time - 0.02]], dtype=torch.float64)
+    batch = _with_images(frame_inputs(torch.device("cpu"), frame_time), image_timestamps)
+
+    outputs = model(batch)
+    metrics = model.compute_metrics(batch, outputs)
+
+    assert torch.isfinite(metrics["loss"])
+    with pytest.raises(ValueError, match="carry none"):
+        model(_with_images(batch))
 
 
 def test_camera_branch_needs_the_images(tmp_path: Path) -> None:

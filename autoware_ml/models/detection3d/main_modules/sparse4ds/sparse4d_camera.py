@@ -114,6 +114,7 @@ class Sparse4DCamera(nn.Module):
         self,
         image_batch: Float32[torch.Tensor, "batch_size num_cams 3 height width"],
         lidar2images: Float32[torch.Tensor, "batch_size num_cams 4 4"],
+        time_offsets: Float32[torch.Tensor, "batch_size num_cams"] | None = None,
     ) -> ImageFeatures:
         """Encode multiview images into the pyramid of every camera.
 
@@ -121,6 +122,8 @@ class Sparse4DCamera(nn.Module):
             image_batch: Multiview images ``(B, V, 3, H, W)``.
             lidar2images: Lidar frame to pixel matrices of those images, with the lidar and the
                 image augmentations folded in.
+            time_offsets: Capture time of every image against the time of the lidar frame in
+                seconds, None when unknown.
 
         Returns:
             The pyramid with the projection that places it.
@@ -139,4 +142,5 @@ class Sparse4DCamera(nn.Module):
             strides=self.feature_strides,
             lidar2image=lidar2images,
             image_size=(image_batch.shape[-2], image_batch.shape[-1]),
+            time_offsets=time_offsets,
         )

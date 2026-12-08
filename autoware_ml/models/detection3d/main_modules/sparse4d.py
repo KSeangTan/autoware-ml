@@ -227,8 +227,33 @@ class Sparse4DDetectionModel(ModuleBaseModel):
         if image_data is None:
             raise ValueError("The Sparse4D camera branch needs the images in the model inputs.")
         return self.camera_network(
-            image_batch=image_data.images, lidar2images=image_data.lidar2images
+            image_batch=image_data.images,
+            lidar2images=image_data.lidar2images,
+            time_offsets=self._image_time_offsets(multi_task_batch_inputs),
         )
+
+    @staticmethod
+    def _image_time_offsets(multi_task_batch_inputs: ModelBatchInputs) -> torch.Tensor | None:
+        """Capture time of every image against the time of its lidar frame.
+
+        The cameras of a frame do not fire with the lidar, each one is some tens of milliseconds
+        off it. The difference is taken in float64, where epoch seconds still resolve
+        milliseconds, and served in float32.
+
+        Args:
+            multi_task_batch_inputs: Model inputs with the images and the frame metadata.
+
+        Returns:
+            The offsets ``(B, V)`` in seconds, positive for an image taken after the lidar
+            frame. None when the batch carries no image timestamps or no frame metadata.
+        """
+        image_data = multi_task_batch_inputs.image_data
+        frame_meta = multi_task_batch_inputs.multi_task_gt_batch.frame_meta_batch
+        if image_data is None or image_data.timestamps is None or frame_meta is None:
+            return None
+        image_timestamps = image_data.timestamps.to(torch.float64)
+        frame_timestamps = frame_meta.timestamps.to(image_timestamps)
+        return (image_timestamps - frame_timestamps[:, None]).float()
 
     def _run_head(
         self,

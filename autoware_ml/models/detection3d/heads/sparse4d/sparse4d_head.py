@@ -790,6 +790,15 @@ class SparseBox3DKeyPointsGenerator(nn.Module):
         key_points = torch.matmul(rotation[:, :, None], key_points[..., None]).squeeze(-1)
         return key_points + anchor[..., None, _X : _Z + 1]
 
+    @staticmethod
+    def velocity(anchor: torch.Tensor) -> torch.Tensor:
+        """Velocity of the anchors ``(B, N, 3)`` in meters per second, level with the ground.
+
+        The keypoints do not move by it. The image block moves its samples by the velocity
+        times the time offset of every camera, see :class:`ImageDeformableAggregation`.
+        """
+        return F.pad(anchor[..., _VX : _VY + 1], (0, 1))
+
 
 class BEVCrossAttention(nn.Module):
     """Attend from every query to every cell of the BEV maps, in place of the aggregation.
@@ -1386,6 +1395,9 @@ class Sparse4DHead(SparseQueryHead):
         image_strides: Sequence[int] = (),
         image_channels: int | None = None,
         image_camera_embed: bool = True,
+        image_time_offset_embed: str | None = None,
+        image_time_offset_scale: float = 0.1,
+        image_time_offset_shift: bool = False,
         aggregation: Callable[..., SparseDeformableAggregation] = SparseDeformableAggregation,
         yaw_free_classes: Sequence[str] = (),
         yaw_reversible_classes: Sequence[str] = (),
@@ -1491,6 +1503,16 @@ class Sparse4DHead(SparseQueryHead):
             image_channels: Feature dimension of the image pyramid, ``embed_dims`` when None.
             image_camera_embed: Whether the sampling weights of a camera read an embedding of
                 its projection.
+            image_time_offset_embed: How the sampling weights of a camera read the time of its
+                image against the lidar frame. ``standalone`` adds the embedding of an encoder
+                of its own to the embedding of the projection, ``mix`` appends the offset to
+                the projection the camera encoder reads, which needs ``image_camera_embed``,
+                and None leaves the offset out.
+            image_time_offset_scale: Seconds the time offset is divided by before it is
+                encoded, the frame period.
+            image_time_offset_shift: Whether the image blocks move the keypoints of an anchor
+                in every camera by its velocity times the time offset of the camera. The anchor
+                and the keypoints of the lidar blocks stay at the time of the lidar frame.
             aggregation: Builds the deformable aggregation of one decoder block from its keyword
                 arguments.
             yaw_free_classes: Classes without a heading, such as traffic cones, whose yaw
@@ -1510,10 +1532,16 @@ class Sparse4DHead(SparseQueryHead):
             raise ValueError(
                 "lidar_sampling none leaves the head the image features alone, set image_strides."
             )
-        if (image_channels is not None or not image_camera_embed) and len(image_strides) == 0:
+        if (
+            image_channels is not None
+            or not image_camera_embed
+            or image_time_offset_embed is not None
+            or image_time_offset_shift
+        ) and len(image_strides) == 0:
             raise ValueError(
-                "image_channels and image_camera_embed set the image blocks of image_strides, "
-                "a head without the strides has none."
+                "image_channels, image_camera_embed, image_time_offset_embed and "
+                "image_time_offset_shift set the image blocks of image_strides, a head without "
+                "the strides has none."
             )
         if local_attention and lidar_sampling != "bev_attention":
             raise ValueError(
@@ -1719,6 +1747,9 @@ class Sparse4DHead(SparseQueryHead):
                 proj_drop=dropout,
                 attn_drop=attn_drop,
                 camera_embed=image_camera_embed,
+                time_offset_embed=image_time_offset_embed,
+                time_offset_scale=image_time_offset_scale,
+                time_offset_shift=image_time_offset_shift,
             ),
             image_strides=image_strides,
         )

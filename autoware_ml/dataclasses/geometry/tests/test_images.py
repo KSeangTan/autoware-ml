@@ -95,7 +95,7 @@ class TestImageGTBatchFields(ImageGTBatchTestCase):
     def test_field_order(self) -> None:
         """
         Input: the class itself.
-        Expected: the tuple exposes its seven fields in the documented order, since downstream
+        Expected: the tuple exposes its eight fields in the documented order, since downstream
         code unpacks the batch positionally.
         Check: compare ``_fields`` against the expected names.
         """
@@ -109,6 +109,7 @@ class TestImageGTBatchFields(ImageGTBatchTestCase):
                 "lidar2images",
                 "lidar2cams",
                 "calibration_statuses",
+                "timestamps",
             ),
         )
 
@@ -178,9 +179,12 @@ class TestImageGTBatchCollate(ImageGTBatchTestCase):
         self.assertEqual(batch.image_augmentation_matrices.shape, (batch_size, num_cameras, 4, 4))
         self.assertEqual(batch.lidar2images.shape, (batch_size, num_cameras, 4, 4))
         self.assertEqual(batch.lidar2cams.shape, (batch_size, num_cameras, 4, 4))
+        self.assertEqual(batch.timestamps.shape, (batch_size, num_cameras))
+        self.assertEqual(batch.timestamps.dtype, torch.float64)
         self.assertIsNone(batch.depth_maps)
 
         for index, sample in enumerate(self.samples):
+            self.assertTrue(torch.equal(batch.timestamps[index], sample.timestamps))
             self.assertTrue(torch.equal(batch.images[index], sample.images))
             self.assertTrue(torch.equal(batch.camera_intrinsics[index], sample.camera_intrinsics))
             self.assertTrue(

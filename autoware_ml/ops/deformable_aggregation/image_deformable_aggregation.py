@@ -44,11 +44,15 @@ class ImageLevel:
         feat: Image features of the camera ``(B, C, H, W)``.
         lidar2image: Lidar frame to pixel matrices of the camera ``(B, 4, 4)``.
         image_size: ``(height, width)`` of the images the pixels are of.
+        shift: Displacement of the keypoints of every anchor in this camera ``(B, N, 3)`` in
+            meters, the way its object moves between the lidar frame and the image. None
+            samples the keypoints where they are.
     """
 
     feat: torch.Tensor
     lidar2image: torch.Tensor
     image_size: tuple[int, int]
+    shift: torch.Tensor | None = None
 
     def sample(self, key_points: torch.Tensor) -> torch.Tensor:
         """Sample the map bilinearly at the projected keypoints, unseen ones read zeros.
@@ -59,6 +63,8 @@ class ImageLevel:
         Returns:
             Sampled features ``(B, N, P, C)``.
         """
+        if self.shift is not None:
+            key_points = key_points + self.shift[:, :, None].to(key_points.dtype)
         grid, _ = project_key_points(key_points, self.lidar2image[:, None], self.image_size)
         sampled = F.grid_sample(
             self.feat,
@@ -84,18 +90,22 @@ class ImageFeatures:
         lidar2image: Lidar frame to pixel matrices ``(B, V, 4, 4)`` of those images, with the
             lidar and the image augmentations folded in.
         image_size: ``(height, width)`` of the images.
+        time_offsets: Capture time of every image against the time of the lidar frame
+            ``(B, V)`` in seconds, positive for an image taken after it. None when unknown.
     """
 
     levels: tuple[torch.Tensor, ...]
     strides: tuple[int, ...]
     lidar2image: torch.Tensor
     image_size: tuple[int, int]
+    time_offsets: torch.Tensor | None = None
 
     def __post_init__(self) -> None:
         """Check the pyramid against its strides.
 
         Raises:
-            ValueError: If the levels do not match the strides, the cameras or the image size.
+            ValueError: If the levels do not match the strides, the cameras or the image size,
+                or the time offsets the cameras.
         """
         if len(self.levels) == 0 or len(self.levels) != len(self.strides):
             raise ValueError(
@@ -106,6 +116,11 @@ class ImageFeatures:
             raise ValueError(f"The image strides must rise from the finest, got {self.strides}.")
         height, width = self.image_size
         views = self.lidar2image.shape[:2]
+        if self.time_offsets is not None and tuple(self.time_offsets.shape) != tuple(views):
+            raise ValueError(
+                f"The time offsets must be (B, V) over the {tuple(views)} cameras of "
+                f"lidar2image, got {tuple(self.time_offsets.shape)}."
+            )
         for level, stride in zip(self.levels, self.strides, strict=True):
             expected = (math.ceil(height / stride), math.ceil(width / stride))
             if level.dim() != 5 or tuple(level.shape[:2]) != tuple(views):
@@ -124,10 +139,23 @@ class ImageFeatures:
         """Number of frames."""
         return self.levels[0].shape[0]
 
-    def camera_levels(self) -> list[ImageLevel]:
-        """Level of every camera and stride, camera major and the strides from the finest."""
+    def camera_levels(self, shifts: torch.Tensor | None = None) -> list[ImageLevel]:
+        """Level of every camera and stride, camera major and the strides from the finest.
+
+        Args:
+            shifts: Displacement of the keypoints of every anchor in every camera
+                ``(B, V, N, 3)`` in meters. None samples every camera at the same keypoints.
+
+        Returns:
+            The levels, each with the displacement of its camera.
+        """
         return [
-            ImageLevel(level[:, view], self.lidar2image[:, view], self.image_size)
+            ImageLevel(
+                level[:, view],
+                self.lidar2image[:, view],
+                self.image_size,
+                None if shifts is None else shifts[:, view],
+            )
             for view in range(self.lidar2image.shape[1])
             for level in self.levels
         ]
@@ -154,7 +182,8 @@ def project_key_points(
     integer pixel coordinate, so the grid takes it half a pixel in.
 
     Args:
-        key_points: Keypoints in the lidar frame ``(B, N, P, 3)``.
+        key_points: Keypoints in the lidar frame ``(B, N, P, 3)``, or the keypoints of every
+            camera ``(B, V, N, P, 3)``.
         lidar2image: Lidar frame to pixel matrices ``(B, V, 4, 4)``.
         image_size: ``(height, width)`` of the images.
 
@@ -167,7 +196,8 @@ def project_key_points(
     with torch.autocast(device_type=key_points.device.type, enabled=False):
         points = key_points.float()
         homogeneous = torch.cat([points, torch.ones_like(points[..., :1])], dim=-1)
-        projected = torch.einsum("bvij,bnpj->bvnpi", lidar2image.float()[..., :3, :], homogeneous)
+        equation = "bvij,bnpj->bvnpi" if points.dim() == 4 else "bvij,bvnpj->bvnpi"
+        projected = torch.einsum(equation, lidar2image.float()[..., :3, :], homogeneous)
         depth = projected[..., 2]
         in_front = depth > MIN_DEPTH
         pixels = projected[..., :2] / depth.clamp(min=MIN_DEPTH)[..., None]

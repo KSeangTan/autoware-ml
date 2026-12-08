@@ -52,3 +52,15 @@ model:
     image_channels: ${image_channels}
     # The sampling weights of a camera read an embedding of its projection
     image_camera_embed: true
+    # How the sampling weights of a camera read the time of its image against the lidar frame:
+    #   standalone: an encoder of its own, like the one of the projection, added to its embedding
+    #   mix: the offset is appended to the projection, one encoder embeds the two together
+    #   null: the offset is not used
+    # The offset is divided by image_time_offset_scale seconds, the frame period, before it is
+    # encoded.
+    image_time_offset_embed: null
+    image_time_offset_scale: 0.1
+    # Whether the keypoints of an anchor move in every camera by its velocity times the time
+    # offset of the camera, to where the object is in that image. The image blocks alone shift,
+    # the anchor and the lidar blocks stay at the time of the lidar frame.
+    image_time_offset_shift: false
