@@ -30,8 +30,10 @@ from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import (
 from autoware_ml.models.detection3d.heads.sparse4d.sparse_query_head import (
     TEMPORAL_STATE_INPUT_NAMES,
 )
+from autoware_ml.dataclasses.batch.detection2d import Detection2DGTBatch, Detection2DGTSample
 from autoware_ml.dataclasses.geometry.images import ImageGTBatch
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
+from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.main_modules.sparse4d import Sparse4DDetectionModel
 from autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera import Sparse4DCamera
 from autoware_ml.models.detection3d.main_modules.sparse4ds.tests.lidar_fixtures import (
@@ -52,6 +54,7 @@ from autoware_ml.models.detection3d.tests.sparse4d_image_fixtures import (
 from autoware_ml.models.module_base_model import LogDictConfigs
 from autoware_ml.models.multi.tests.test_ptv3_det3d_seg3d_sparse4d import frame_inputs
 from autoware_ml.preprocessing.data_preprocessor import DataPreprocessor
+from autoware_ml.types.geometry import Box2DFieldIndex
 
 
 def _build_head(
@@ -248,6 +251,160 @@ def _camera_detector(tmp_path: Path, **head_settings: object) -> Sparse4DDetecti
         ),
         log_dict_configs=LogDictConfigs(prog_bar=False),
     )
+
+
+def _focal_head(
+    stride: int = 8, class_names: tuple[str, ...] = ("car", "pedestrian")
+) -> FocalHead2D:
+    """Build a small auxiliary 2D head over one map of the stub camera branch."""
+    return FocalHead2D(
+        class_names=class_names, in_channels=IMAGE_CHANNELS, embed_dims=32, stride=stride
+    )
+
+
+def _with_2d_boxes(batch: ModelBatchInputs) -> ModelBatchInputs:
+    """Give the front camera of every sample one box of class 0, the rear camera none."""
+    rows = torch.tensor([[4.0, 2.0, 20.0, 12.0, 12.0, 7.0]])
+    samples = [
+        Detection2DGTSample(
+            gt_bboxes_2d=[rows, torch.zeros(0, len(Box2DFieldIndex))],
+            gt_labels_2d=[torch.zeros(1, dtype=torch.int32), torch.zeros(0, dtype=torch.int32)],
+        )
+        for _ in range(batch.batch_size())
+    ]
+    gt_batch = batch.multi_task_gt_batch._replace(
+        detection2d_gt_batch=Detection2DGTBatch.collate_gt_samples(samples, max_num_2d_gt_bboxes=4)
+    )
+    return batch.replace(multi_task_gt_batch=gt_batch)
+
+
+AUXILIARY_2D_LOSSES = {
+    "loss_cls2d",
+    "loss_heatmap2d",
+    "loss_bbox2d",
+    "loss_iou2d",
+    "loss_centers2d",
+}
+
+
+def test_auxiliary_2d_head_trains_the_image_features(tmp_path: Path) -> None:
+    model = _camera_detector(tmp_path)
+    model.auxiliary_2d_head = _focal_head()
+    batch = _with_2d_boxes(_with_images(frame_inputs(torch.device("cpu"), 100.0)))
+
+    outputs = model(batch)
+    metrics = model.compute_metrics(batch, outputs)
+    metrics["loss"].backward()
+
+    auxiliary_2d = outputs.detection3d().sparse4d_head().auxiliary_2d
+    height, width = IMAGE_SIZE
+    # Both cameras of the frame, every token of the stride 8 map
+    assert auxiliary_2d.cls_scores.shape == (2, (height // 8) * (width // 8), 2)
+    assert AUXILIARY_2D_LOSSES <= set(metrics)
+    assert all(torch.isfinite(metrics[name]) for name in AUXILIARY_2D_LOSSES)
+    assert float(metrics["loss_bbox2d"]) > 0.0
+    missing = [
+        name
+        for name, parameter in model.named_parameters()
+        if parameter.requires_grad and parameter.grad is None
+    ]
+    assert missing == []
+
+
+def test_auxiliary_2d_head_adds_its_losses_to_the_total(tmp_path: Path) -> None:
+    batch = _with_2d_boxes(_with_images(frame_inputs(torch.device("cpu"), 100.0)))
+    plain = _camera_detector(tmp_path)
+    model = _camera_detector(tmp_path)
+    model.auxiliary_2d_head = _focal_head()
+
+    # The same seed gives both detectors the same dropout and denoising noise
+    torch.manual_seed(1)
+    plain_metrics = plain.compute_metrics(batch, plain(batch))
+    torch.manual_seed(1)
+    metrics = model.compute_metrics(batch, model(batch))
+
+    auxiliary_total = sum(metrics[name] for name in AUXILIARY_2D_LOSSES)
+    assert not AUXILIARY_2D_LOSSES & set(plain_metrics)
+    assert torch.allclose(metrics["loss"], plain_metrics["loss"] + auxiliary_total, atol=1e-5)
+
+
+def test_auxiliary_2d_head_does_not_run_in_evaluation(tmp_path: Path) -> None:
+    model = _camera_detector(tmp_path)
+    model.auxiliary_2d_head = _focal_head()
+    model.eval()
+    # No 2D boxes: evaluation serves none
+    batch = _with_images(frame_inputs(torch.device("cpu"), 100.0))
+
+    outputs = model(batch)
+    metrics = model.compute_metrics(batch, outputs)
+
+    assert outputs.detection3d().sparse4d_head().auxiliary_2d is None
+    assert not AUXILIARY_2D_LOSSES & set(metrics)
+
+
+def test_auxiliary_2d_head_leaves_out_the_frames_without_detection_supervision(
+    tmp_path: Path,
+) -> None:
+    model = _camera_detector(tmp_path)
+    model.auxiliary_2d_head = _focal_head()
+    batch = _with_2d_boxes(_with_images(frame_inputs(torch.device("cpu"), 100.0)))
+    gt_batch = batch.multi_task_gt_batch
+    batch = batch.replace(
+        multi_task_gt_batch=gt_batch._replace(padding_mask=torch.ones_like(gt_batch.padding_mask))
+    )
+
+    metrics = model.compute_metrics(batch, model(batch))
+    metrics["loss"].backward()
+
+    assert float(metrics["loss"]) == 0.0
+    assert all(float(metrics[name]) == 0.0 for name in AUXILIARY_2D_LOSSES)
+    assert all(parameter.grad is not None for parameter in model.auxiliary_2d_head.parameters())
+
+
+def test_auxiliary_2d_head_needs_the_2d_boxes(tmp_path: Path) -> None:
+    model = _camera_detector(tmp_path)
+    model.auxiliary_2d_head = _focal_head()
+    batch = _with_images(frame_inputs(torch.device("cpu"), 100.0))
+
+    with pytest.raises(ValueError, match="LoadAnnotations2DFromBoxes3D"):
+        model.compute_metrics(batch, model(batch))
+
+
+def _detector_with_2d_head(
+    tmp_path: Path, auxiliary_2d_head: FocalHead2D, with_camera: bool = True
+) -> Sparse4DDetectionModel:
+    """Build a detector with an auxiliary 2D head, over the camera or the lidar branch."""
+    return Sparse4DDetectionModel(
+        data_preprocessor=DataPreprocessor(preprocessor_modules=[]),
+        lidar_network=None if with_camera else build_lidar_network(),
+        camera_network=_camera_network() if with_camera else None,
+        bbox_head=build_sparse4d_head(
+            make_anchor_file(tmp_path),
+            lidar_sampling="none",
+            image_strides=IMAGE_STRIDES,
+            image_channels=IMAGE_CHANNELS,
+        )
+        if with_camera
+        else _build_head(tmp_path),
+        log_dict_configs=LogDictConfigs(prog_bar=False),
+        auxiliary_2d_head=auxiliary_2d_head,
+    )
+
+
+def test_auxiliary_2d_head_needs_a_camera_branch(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="needs a camera_network"):
+        _detector_with_2d_head(tmp_path, _focal_head(), with_camera=False)
+
+
+def test_auxiliary_2d_head_reads_a_stride_of_the_camera_branch(tmp_path: Path) -> None:
+    assert _detector_with_2d_head(tmp_path, _focal_head(stride=4)).auxiliary_2d_head.stride == 4
+    with pytest.raises(ValueError, match="one of the strides of the camera branch"):
+        _detector_with_2d_head(tmp_path, _focal_head(stride=16))
+
+
+def test_auxiliary_2d_head_counts_the_classes_of_the_head(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="classes of bbox_head"):
+        _detector_with_2d_head(tmp_path, _focal_head(class_names=("car",)))
 
 
 def test_image_time_offsets_resolve_milliseconds_of_epoch_seconds(tmp_path: Path) -> None:

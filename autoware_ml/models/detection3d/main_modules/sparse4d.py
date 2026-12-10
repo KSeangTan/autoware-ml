@@ -30,6 +30,7 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
+from autoware_ml.dataclasses.models.detection2d.head_outputs import FocalHead2DOutputs
 from autoware_ml.dataclasses.models.detection3d.head_outputs import (
     Detection3DHeadOutputs,
     Sparse4DHeadOutputs,
@@ -40,6 +41,7 @@ from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.metrics.base import MetricSuite
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
+from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import Sparse4DHead
 from autoware_ml.models.detection3d.main_modules.sparse4ds.export_wrappers import (
     build_sparse4d_lidar_export_spec,
@@ -73,6 +75,7 @@ class Sparse4DDetectionModel(ModuleBaseModel):
         camera_network: Sparse4DCamera | None,
         bbox_head: Sparse4DHead,
         log_dict_configs: LogDictConfigs,
+        auxiliary_2d_head: FocalHead2D | None = None,
         optimizer: Callable[..., Optimizer] | None = None,
         scheduler: Callable[[Optimizer], LRScheduler] | None = None,
         optimizer_group_overrides: Mapping[str, Mapping[str, Any]] | None = None,
@@ -89,6 +92,10 @@ class Sparse4DDetectionModel(ModuleBaseModel):
                 head read, None for a lidar only detector.
             bbox_head: Sparse4D query head.
             log_dict_configs: Logging configuration for training and validation.
+            auxiliary_2d_head: Optional auxiliary 2D head that supervises the image features in
+                training, on the map of the camera branch at its stride; inference and the
+                exported graphs never run it. Its classes are those of ``bbox_head``, in the
+                same order.
             optimizer: Optimizer factory.
             scheduler: Scheduler factory.
             optimizer_group_overrides: Optimizer overrides keyed by optimizer group name, see
@@ -98,7 +105,9 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             metrics: Detection metrics accumulated during validation and test.
 
         Raises:
-            ValueError: If neither branch is given.
+            ValueError: If neither branch is given, or if ``auxiliary_2d_head`` comes without a
+                camera branch, reads a stride the camera branch does not return or does not
+                count the classes of ``bbox_head``.
         """
         super().__init__(
             data_preprocessor=data_preprocessor,
@@ -114,6 +123,22 @@ class Sparse4DDetectionModel(ModuleBaseModel):
         self.lidar_network = lidar_network
         self.camera_network = camera_network
         self.bbox_head = bbox_head
+        if auxiliary_2d_head is not None:
+            if camera_network is None:
+                raise ValueError("The auxiliary 2D head of Sparse4D needs a camera_network.")
+            if auxiliary_2d_head.stride not in camera_network.feature_strides:
+                raise ValueError(
+                    f"auxiliary_2d_head.stride must be one of the strides of the camera branch "
+                    f"{camera_network.feature_strides}, got {auxiliary_2d_head.stride}."
+                )
+            # The 2D labels are the labels of the projected 3D boxes, so the logits of the 2D
+            # head follow the classes of the 3D head.
+            if auxiliary_2d_head.num_classes != bbox_head.num_classes:
+                raise ValueError(
+                    f"auxiliary_2d_head must list the {bbox_head.num_classes} classes of "
+                    f"bbox_head in its order, got {auxiliary_2d_head.class_names}."
+                )
+        self.auxiliary_2d_head = auxiliary_2d_head
 
     def build_optimizer_groups(self) -> dict[str, list[torch.nn.Parameter]]:
         """Split the parameters into the image backbone, the image neck and the rest.
@@ -148,7 +173,7 @@ class Sparse4DDetectionModel(ModuleBaseModel):
                 metadata and the detection ground truth.
 
         Returns:
-            The Sparse4D head outputs.
+            The Sparse4D head outputs, with the auxiliary 2D outputs in training.
 
         Raises:
             ValueError: If the batch carries no frame metadata, or misses the voxels or the
@@ -160,6 +185,10 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             None if self.camera_network is None else self._image_features(multi_task_batch_inputs)
         )
         det3d_outputs = self._run_head(bev_map, multi_task_batch_inputs, frame_meta, image_features)
+        if self.auxiliary_2d_head is not None and self.training:
+            det3d_outputs = det3d_outputs.model_copy(
+                update={"auxiliary_2d": self._auxiliary_2d_outputs(image_features)}
+            )
         return ModelOutputs(
             detection3d_head_outputs=Detection3DHeadOutputs(
                 center_head_outputs=None,
@@ -232,6 +261,21 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             time_offsets=self._image_time_offsets(multi_task_batch_inputs),
         )
 
+    def _auxiliary_2d_outputs(self, image_features: ImageFeatures) -> FocalHead2DOutputs:
+        """Run the auxiliary 2D head on the map of the image pyramid at its stride.
+
+        Args:
+            image_features: Image pyramid of the camera branch.
+
+        Returns:
+            The dense 2D predictions of every image of the batch.
+        """
+        level = image_features.strides.index(self.auxiliary_2d_head.stride)
+        image_height, image_width = image_features.image_size
+        return self.auxiliary_2d_head(
+            image_features.levels[level], image_height=image_height, image_width=image_width
+        )
+
     @staticmethod
     def _image_time_offsets(multi_task_batch_inputs: ModelBatchInputs) -> torch.Tensor | None:
         """Capture time of every image against the time of its lidar frame.
@@ -301,14 +345,19 @@ class Sparse4DDetectionModel(ModuleBaseModel):
 
         Frames without ground-truth boxes and samples that only pad a streaming lane take no
         part in the loss. Without any such frame the loss is zero with gradients, which keeps
-        the detection branch visible to DDP.
+        the detection branch visible to DDP. In training the auxiliary 2D head adds its
+        ``loss_*2d`` terms over the same frames.
 
         Args:
-            multi_task_batch_inputs: Model inputs with the ground truth.
+            multi_task_batch_inputs: Model inputs with the ground truth, and in training with
+                an auxiliary 2D head the 2D boxes of every camera.
             multi_task_outputs: Raw outputs from :meth:`forward`.
 
         Returns:
-            The losses of the head, ``loss`` the total.
+            The losses of the heads, ``loss`` the total.
+
+        Raises:
+            ValueError: If the auxiliary 2D head trains without 2D boxes.
         """
         det3d_outputs = multi_task_outputs.detection3d().sparse4d_head()
         gt_detections = detection3d_gt_batch(multi_task_batch_inputs)
@@ -335,8 +384,49 @@ class Sparse4DDetectionModel(ModuleBaseModel):
                 lanes,
             )
             metrics = self.bbox_head.loss_from_targets(supervised_outputs, det3d_targets, lanes)
+        if self.auxiliary_2d_head is not None and self.training:
+            auxiliary_losses = self._auxiliary_2d_losses(
+                multi_task_batch_inputs, det3d_outputs, det3d_mask
+            )
+            metrics.update(auxiliary_losses)
+            metrics["loss"] = metrics["loss"] + sum(auxiliary_losses.values())
         self._log_step_metrics(metrics, multi_task_batch_inputs)
         return metrics
+
+    def _auxiliary_2d_losses(
+        self,
+        multi_task_batch_inputs: ModelBatchInputs,
+        det3d_outputs: Sparse4DHeadOutputs,
+        det3d_mask: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Compute the losses of the auxiliary 2D head over the frames with detection supervision.
+
+        The 2D boxes are the projections of the 3D boxes, so a frame the 3D head does not
+        supervise, one without boxes or one padding a streaming lane, is not a background
+        frame for the 2D head either: its 2D boxes are left out and the tokens of its images
+        get no classification and no heatmap weight. Without any supervised frame the losses
+        are zero with gradients.
+
+        Args:
+            multi_task_batch_inputs: Model inputs with the 2D boxes of every camera.
+            det3d_outputs: Outputs of the head with the auxiliary 2D outputs.
+            det3d_mask: True for every frame with detection supervision.
+
+        Returns:
+            The ``loss_*2d`` terms.
+
+        Raises:
+            ValueError: If the batch carries no 2D boxes or the outputs no 2D predictions.
+        """
+        detection2d = multi_task_batch_inputs.multi_task_gt_batch.detection2d_gt_batch
+        if detection2d is None or det3d_outputs.auxiliary_2d is None:
+            raise ValueError(
+                "The auxiliary 2D head trains on the 2D boxes of the batch; add "
+                "LoadAnnotations2DFromBoxes3D to the training transforms."
+            )
+        return self.auxiliary_2d_head.loss(
+            det3d_outputs.auxiliary_2d, detection2d, padding_mask=~det3d_mask
+        )
 
     def _log_step_metrics(
         self, metrics: Mapping[str, torch.Tensor], multi_task_batch_inputs: ModelBatchInputs

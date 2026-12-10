@@ -295,6 +295,9 @@ class Sparse4DHeadOutputs(BaseModel):
       denoising: Denoising queries of the training step, None when the head adds none.
       instance_feature: Instance features of the last decoder layer, read by the heads that
         build on the detections. None when the outputs come from an export graph.
+      auxiliary_2d: Outputs of the auxiliary 2D head that supervises the image features in
+        training, over every image of the batch. None when the model has no such head or does
+        not train.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -305,6 +308,7 @@ class Sparse4DHeadOutputs(BaseModel):
     instance_ids: Int64[torch.Tensor, "batch_size num_queries"] | None
     denoising: Sparse4DDenoisingOutputs | None
     instance_feature: Float[torch.Tensor, "batch_size num_queries embed_dims"] | None = None
+    auxiliary_2d: FocalHead2DOutputs | None = None
 
     @model_validator(mode="after")
     def _check_layers_and_queries(self) -> Sparse4DHeadOutputs:
@@ -344,6 +348,9 @@ class Sparse4DHeadOutputs(BaseModel):
     def select_samples(self, mask: Bool[torch.Tensor, " batch_size"]) -> Sparse4DHeadOutputs:
         """
         Keep the outputs of the samples a mask selects.
+
+        The auxiliary 2D outputs are left out: their loss masks the samples itself, over every
+        image of the batch.
 
         Args:
             mask: True for every sample to keep.

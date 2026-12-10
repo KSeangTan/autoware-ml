@@ -1,0 +1,21 @@
+# @package model.auxiliary_2d_head
+# Auxiliary 2D head of the camera branch of Sparse4D, composed after base_image.yaml or
+# base_camera.yaml. It trains the image features on the 2D boxes of every camera and never runs
+# in inference. The head reads one map of the image neck, the one at `stride`, which must be one
+# of `image_strides`, and the images must be a multiple of it.
+#
+# The training transforms of the experiment have to project the 3D boxes into the cameras with
+# autoware_ml.transforms.camera.annotations2d.LoadAnnotations2DFromBoxes3D, after the image and
+# the lidar augmentations, and the training dataset has to set `max_num_2d_gt_bboxes`.
+#
+# The default HungarianAssigner2D already matches with the loss weights below as its costs.
+_target_: autoware_ml.models.detection2d.heads.focal2d.FocalHead2D
+class_names: ${taxonomy.detection3d.class_names}
+in_channels: ${image_channels}
+embed_dims: 256
+stride: 16
+loss_cls_weight: 2.0
+loss_bbox_weight: 5.0
+loss_iou_weight: 2.0
+loss_centers2d_weight: 10.0
+loss_heatmap_weight: 1.0

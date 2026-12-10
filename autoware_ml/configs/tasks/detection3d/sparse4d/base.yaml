@@ -142,6 +142,9 @@ model:
 
   # No camera branch by default, base_image.yaml adds one with the image blocks of the head.
   camera_network: null
+  # The experiments that train the auxiliary 2D head of the camera branch compose
+  # focal2d_head.yaml.
+  auxiliary_2d_head: null
 
   bbox_head:
     _target_: autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head.Sparse4DHead

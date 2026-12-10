@@ -26,7 +26,11 @@ PointTransformerV3 is a LiDAR encoder for LiDAR 3D semantic segmentation and
   holds the sin/cos voxel encoder, the sparse encoder, the SECOND backbone and
   FPN of `BEVFusionLidar`, reading single frames without a time lag, and the
   queries sample the BEV map of the neck, placed on the voxel grid with its
-  cell size. The detector has a camera branch slot that is not supported yet.
+  cell size. The detector has a camera branch slot that is not supported yet. With
+  a camera branch, the add-on `detection3d/sparse4d/focal2d_head` trains the
+  image features with `FocalHead2D`, the auxiliary 2D head of StreamPETR, on
+  the 2D boxes `LoadAnnotations2DFromBoxes3D` projects into every camera. The
+  head reads one map of the image neck and never runs in inference.
 
 The models read single lidar frames, every point as `(x, y, z, intensity)`. The voxel feature
 encoder turns each voxel into the mean x, y, z and intensity of its points, 4 features per voxel,
