@@ -102,6 +102,12 @@ def get_ext_modules() -> list[Extension]:
             ],
         ),
         make_cuda_ext(
+            name="image_deformable_aggregation_ext",
+            module="autoware_ml.ops.deformable_aggregation",
+            sources=["src/image_deformable_aggregation.cpp"],
+            sources_cuda=["src/image_deformable_aggregation_cuda.cu"],
+        ),
+        make_cuda_ext(
             name="diff_iou_rotated_ext",
             module="autoware_ml.ops.diff_iou_rotated",
             sources=["src/diff_iou_rotated.cpp"],

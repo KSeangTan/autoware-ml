@@ -20,6 +20,11 @@ bookkeeping, it should not live in `ops/`.
 - `deformable_aggregation/`
   - multi-level sparse voxel sampling at the keypoints of Sparse4D anchors
   - exports as one `autoware::SparseDeformableAggregation` node per decoder layer
+  - multi-camera multi-scale image sampling at the projected keypoints of Sparse4D anchors.
+    The CUDA extension is adapted from the deformable aggregation of
+    [Sparse4D](https://github.com/HorizonRobotics/Sparse4D) (MIT License) with 64 bit sample
+    indices; on the CPU the same sum is taken with one `grid_sample` per map
+  - exports as one `autoware::ImageDeformableAggregation` node per decoder layer
 - `diff_iou_rotated/`
   - differentiable IoU of rotated 2D/3D boxes. The polygon construction and the vertex
     sorting kernel are adapted from mmcv; the candidate deduplication, the geometry

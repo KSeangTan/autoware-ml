@@ -24,12 +24,11 @@ import torch
 import torch.nn as nn
 
 from autoware_ml.models.detection3d.heads.sparse4d.sampling_weights import keypoint_dropout
-from autoware_ml.ops.deformable_aggregation.bev_deformable_aggregation import (
-    bev_deformable_aggregation,
-)
 from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import (
     ImageFeatures,
+    image_deformable_aggregation,
     project_key_points,
+    unit_image_locations,
 )
 
 # Entries of the 3x4 projection of a camera, the input of the camera embedding
@@ -85,8 +84,8 @@ class ImageDeformableAggregation(nn.Module):
     block samples it and the boxes are labeled. The velocity is detached, the box loss trains
     it and the samples of the images do not.
 
-    The samples are aggregated by :func:`bev_deformable_aggregation`, the function of the lidar
-    BEV block, with the map of every camera and stride as one of its levels.
+    The samples are aggregated by :func:`image_deformable_aggregation`, on CUDA the kernel of
+    Sparse4D over the flattened maps of every camera and stride.
 
     The weights normalize over the samples the cameras see. A keypoint behind a camera or
     outside its image reads zeros, and most anchors lie in one or two of the cameras, so a
@@ -216,16 +215,17 @@ class ImageDeformableAggregation(nn.Module):
         key_points = self.kps_generator(anchor, instance_feature)
         shifts = self._camera_shifts(anchor, image_features) if self.time_offset_shift else None
         # A camera sees a keypoint where it samples it, after the shift of that camera
-        _, visible = project_key_points(
+        grid, visible = project_key_points(
             key_points if shifts is None else key_points[:, None] + shifts[:, :, :, None],
             image_features.lidar2image,
             image_features.image_size,
         )
         weights = self._weights(instance_feature + anchor_embed, image_features, visible)
-        # The aggregation of the lidar BEV block, over the map of every camera and stride
-        features = bev_deformable_aggregation(
-            key_points, weights.flatten(2, 4), image_features.camera_levels(shifts)
+        # The weights (B, N, V, L, P, G) in the order of the aggregation (B, N, P, V, L, G)
+        features = image_deformable_aggregation(
+            image_features.flattened, unit_image_locations(grid), weights.permute(0, 1, 4, 2, 3, 5)
         )
+        features = features.to(instance_feature.dtype)
         return instance_feature + self.proj_drop(self.output_proj(features))
 
     def _camera_shifts(self, anchor: torch.Tensor, image_features: ImageFeatures) -> torch.Tensor:

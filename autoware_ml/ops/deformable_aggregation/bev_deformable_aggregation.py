@@ -27,8 +27,8 @@ import torch.nn.functional as F
 class KeyPointLevel(Protocol):
     """Dense features that metric keypoints sample, what the aggregation reads of a level.
 
-    A level places the keypoints on its own map: :class:`BEVLevel` by their ``(x, y)`` on the
-    BEV grid, and the image level of a camera by their projection into its image.
+    A level places the keypoints on its own map, :class:`BEVLevel` by their ``(x, y)`` on the
+    BEV grid.
     """
 
     feat: torch.Tensor
@@ -75,9 +75,8 @@ def bev_deformable_aggregation(
 ) -> torch.Tensor:
     """Sum the samples of every level and keypoint with their weights per feature group.
 
-    The aggregation of the lidar and of the image blocks: the levels are the BEV maps of the
-    lidar branch, or the map of every camera and stride of the camera branch. Exports as one
-    ONNX ``GridSample`` per level and plain arithmetic.
+    The aggregation of the lidar BEV blocks over the BEV maps of the lidar branch. Exports as
+    one ONNX ``GridSample`` per level and plain arithmetic.
 
     Args:
         key_points: Metric keypoints ``(B, N, P, 3)``.
