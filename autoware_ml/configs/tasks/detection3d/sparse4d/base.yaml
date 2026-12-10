@@ -69,10 +69,6 @@ deploy:
     do_constant_folding: false
     modules:
       sparse4d_lidar:
-        dynamic_axes:
-          voxels: { 0: voxels_num }
-          coors: { 0: voxels_num }
-          num_points_per_voxel: { 0: voxels_num }
         metainfo:
           class_names: ${taxonomy.detection3d.class_names}
           point_cloud_range: ${point_cloud_range}

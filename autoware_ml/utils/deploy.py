@@ -27,21 +27,23 @@ from dataclasses import dataclass
 import inspect
 import logging
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import hydra
 import lightning as L
 import onnx
 from onnx.external_data_helper import convert_model_from_external_data
 from omegaconf import DictConfig, OmegaConf
+import tensorrt as trt
 import torch
 from torch.export import Dim
 
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.ops.segment.scatter_reduce import register_scatter_reduce_onnx_symbolic
-
-if TYPE_CHECKING:
-    import tensorrt as trt
+from autoware_ml.utils.tensorrt_plugins import (
+    register_tensorrt_plugins,
+    resolve_tensorrt_plugin_libraries,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +62,6 @@ class ExportSpec:
             the input and output names. The model declares them here, not in its config.
             The TorchScript exporter (``dynamo=False``) takes them as its ``dynamic_axes``;
             ``torch.export`` (``dynamo=True``) gets one ``Dim`` per name over the inputs.
-        supported_stages: Export stages supported by this specification.
     """
 
     module: torch.nn.Module
@@ -68,7 +69,6 @@ class ExportSpec:
     input_names: list[str]
     output_names: list[str]
     dynamic_axes: dict[str, dict[int, str]] | None = None
-    supported_stages: frozenset[str] = frozenset({"onnx", "tensorrt"})
 
     def __post_init__(self) -> None:
         """Refuse a spec that leaves an input or every output unnamed, or an axis of no tensor.
@@ -268,7 +268,7 @@ def validate_onnx_names_not_configured(onnx_cfg: DictConfig) -> None:
 
     The export spec names the tensors and declares the dynamic axes, for both exporters.
 
-    ``run_deploy`` checks it before the MLflow run is created or the model loads.
+    ``run_deploy`` checks it before the deploy run is created or the model loads.
 
     Args:
         onnx_cfg: ``deploy.onnx``, with its optional ``modules`` overrides.
@@ -383,13 +383,24 @@ def modify_onnx_graph(onnx_path: Path, modify_graph_cfg: DictConfig) -> Path:
     return modified_path
 
 
-def create_tensorrt_builder_config(tensorrt_cfg: DictConfig) -> tuple[Any, Any, Any, Any]:
-    """Create TensorRT builder objects for engine generation."""
-    # TODO(JonnaMat): Import tensorrt at the top.
-    import tensorrt as trt  # noqa: PLC0415
+def create_tensorrt_builder_config(
+    tensorrt_cfg: DictConfig,
+) -> tuple[trt.Builder, trt.INetworkDefinition, trt.OnnxParser, trt.IBuilderConfig]:
+    """Create TensorRT builder objects for engine generation.
 
-    trt_logger = trt.Logger(trt.Logger.WARNING)
-    trt.init_libnvinfer_plugins(trt_logger, "")
+    Args:
+        tensorrt_cfg: The ``deploy.tensorrt`` section; the libraries under its
+            ``plugin_libraries`` are loaded before the ONNX parser is created.
+
+    Returns:
+        The builder, the strongly typed network, the ONNX parser and the builder config.
+
+    Raises:
+        ValueError: If ``plugin_libraries`` is not a list of paths.
+        FileNotFoundError: If a plugin library is not a file.
+        OSError: If a plugin library cannot be loaded.
+    """
+    trt_logger = register_tensorrt_plugins(resolve_tensorrt_plugin_libraries(tensorrt_cfg))
     builder = trt.Builder(trt_logger)
     # Always strongly typed: deploy.onnx.precision decides which dtypes the ONNX carries, and the
     # engine has to use them as exported rather than let the builder reassign precisions.
@@ -492,6 +503,19 @@ def create_optimization_profile(
     return profile
 
 
+def engine_path(artifacts_dir: str | Path, graph_name: str) -> Path:
+    """Path of a graph's TensorRT engine: ``<artifacts_dir>/<graph_name>.engine``.
+
+    Args:
+        artifacts_dir: Directory the export writes to.
+        graph_name: The graph's name, the artifact stem.
+
+    Returns:
+        The engine path the export writes and a runtime loads.
+    """
+    return Path(artifacts_dir) / f"{graph_name}.engine"
+
+
 def build_tensorrt_engine(
     onnx_path: Path,
     deploy_cfg: DictConfig,
@@ -503,13 +527,17 @@ def build_tensorrt_engine(
     Args:
         onnx_path: The module's ONNX file.
         deploy_cfg: The ``deploy`` section; the module's shapes are read from
-            ``deploy.tensorrt.modules.<module_name>.input_shapes``.
+            ``deploy.tensorrt.modules.<module_name>.input_shapes`` and the plugin libraries
+            to load from ``deploy.tensorrt.plugin_libraries``.
         output_path: Where the ``.engine`` file goes.
         module_name: The exported module, as the export specs name it.
 
     Raises:
+        FileNotFoundError: When a plugin library is not a file.
+        OSError: When a plugin library cannot be loaded.
         ValueError: When the module's ``input_shapes`` entry is wrong or missing for a dynamic
-            input (see :func:`create_optimization_profile`).
+            input (see :func:`create_optimization_profile`), or the plugin libraries are
+            refused (see :func:`create_tensorrt_builder_config`).
         RuntimeError: When the build fails.
     """
     logger.info("Building TensorRT engine...")
@@ -537,8 +565,3 @@ def should_export_stage(stage_cfg: DictConfig | None) -> bool:
     if stage_cfg is None:
         return False
     return bool(stage_cfg.get("enabled", True))
-
-
-def supports_export_stage(export_spec: ExportSpec, stage_name: str) -> bool:
-    """Return whether an export specification supports a stage."""
-    return stage_name in export_spec.supported_stages

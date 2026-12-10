@@ -14,7 +14,7 @@
 
 """Shared scaffolding for the map-backed metric tests.
 
-The collision provider needs a vehicle, a class list and a lanelet map, and every
+The collision provider needs a vehicle, a class table and a lanelet map, and every
 collision test needs the same ones. The map stub answers only what the provider
 asks of it: the drivable union and the local speed limit.
 
@@ -26,8 +26,13 @@ hands that path over in the frame context, and a frame without a map hands ``Non
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from unittest import mock
+
 import pytest
 
+from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.geometry.lanelet import LaneletMap
 from autoware_ml.metrics.geometry.reachability import VehicleGeometry
 
@@ -36,9 +41,14 @@ STUB_MAP_PATH = "stub://map"
 _SERVED_MAPS: dict[str, object] = {}
 
 
-@pytest.fixture(autouse=True)
-def stub_lanelet_map_loader(monkeypatch: pytest.MonkeyPatch):
-    """Load lanelet maps from the registry instead of OSM files, empty for every test."""
+@contextmanager
+def stubbed_lanelet_map_loader() -> Iterator[None]:
+    """Load lanelet maps from the registry instead of OSM files, empty on entry and exit.
+
+    The autouse fixture below applies it to every pytest test. A ``unittest.TestCase`` that
+    serves maps enters it in ``setUp`` as well, so the plain unittest runner, which does not
+    read this module's fixtures, sees the same loader.
+    """
     _SERVED_MAPS.clear()
     load_osm = LaneletMap.from_osm
 
@@ -47,9 +57,18 @@ def stub_lanelet_map_loader(monkeypatch: pytest.MonkeyPatch):
         # the None of a map-less frame, still goes through the real loader and fails as loud.
         return _SERVED_MAPS[path] if path in _SERVED_MAPS else load_osm(path)
 
-    monkeypatch.setattr(LaneletMap, "from_osm", classmethod(from_osm_or_served))
-    yield
-    _SERVED_MAPS.clear()
+    try:
+        with mock.patch.object(LaneletMap, "from_osm", classmethod(from_osm_or_served)):
+            yield
+    finally:
+        _SERVED_MAPS.clear()
+
+
+@pytest.fixture(autouse=True)
+def stub_lanelet_map_loader():
+    """Apply :func:`stubbed_lanelet_map_loader` to every test."""
+    with stubbed_lanelet_map_loader():
+        yield
 
 
 def serve_lanelet_map(lanelet_map: object, path: str = STUB_MAP_PATH) -> str:
@@ -92,6 +111,43 @@ CLASS_NAMES = (
     "debris",
     "bicycle_rack",
     "vehicle_extension",
+)
+
+
+_WHEELED = {"group": "grouped_vehicle", "max_distance": 121.0, "motion_model": "wheeled"}
+_STATIC = {"group": "grouped_obstacle", "max_distance": 121.0, "motion_model": "static"}
+CLASS_TABLE = Detection3DClassTable.from_catalog(
+    {
+        "car": _WHEELED,
+        "truck": _WHEELED,
+        "bus": _WHEELED,
+        "train": _WHEELED,
+        "motorcycle": _WHEELED,
+        "bicycle": {
+            "group": "grouped_living",
+            "max_distance": 121.0,
+            "motion_model": "omnidirectional",
+            "max_speed": 6.0,
+        },
+        "pedestrian": {
+            "group": "grouped_living",
+            "max_distance": 121.0,
+            "motion_model": "omnidirectional",
+            "max_speed": 3.0,
+        },
+        "animal": {
+            "group": "grouped_living",
+            "max_distance": 121.0,
+            "motion_model": "omnidirectional",
+            "max_speed": 4.0,
+        },
+        "barrier": _STATIC,
+        "traffic_cone": _STATIC,
+        "debris": _STATIC,
+        "bicycle_rack": _STATIC,
+        "vehicle_extension": _STATIC,
+    },
+    CLASS_NAMES,
 )
 
 

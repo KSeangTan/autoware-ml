@@ -30,7 +30,10 @@ from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
 from autoware_ml.dataclasses.batch.detection3d import Detection3DGTBatch
-from autoware_ml.dataclasses.models.detection3d.head_outputs import Detection3DHeadOutputs
+from autoware_ml.dataclasses.models.detection3d.head_outputs import (
+    Detection3DHeadOutputs,
+    StreamPETRHeadOutputs,
+)
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
@@ -38,7 +41,8 @@ from autoware_ml.metrics.base import MetricSuite
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.common.multiview_image_encoder import MultiviewImageEncoder
-from autoware_ml.models.detection3d.heads.streampetr import StreamPETRHead
+from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
+from autoware_ml.models.detection3d.heads.streampetr import MemoryBank, StreamPETRHead
 from autoware_ml.models.detection3d.task_modules.partial_annotations import PartialAnnotations
 from autoware_ml.models.detection3d.task_modules.streaming import (
     compose_poses,
@@ -136,6 +140,9 @@ class _StreamPETRHeadMemoryExportWrapper(nn.Module):
     and the motion since the previous frame, ``inv(pose) @ previous_pose`` in float64 (the
     identity on a stream's first frame): the bank then stays in the previous vehicle frame, every
     number within the perception range, and the result is the same.
+
+    The wrapper decodes with the bank of its inputs and writes nothing to the head, so it can run
+    on a head whose ``forward()`` stream continues afterwards.
     """
 
     def __init__(self, head: StreamPETRHead) -> None:
@@ -166,10 +173,7 @@ class _StreamPETRHeadMemoryExportWrapper(nn.Module):
         # bank is cleared again, so the entries sit at the lidar origin rather than at the
         # map origin, and then seeded as the head seeds a fresh bank.
         prev_exists = (pre_memory_egopose.flatten(1).abs().amax(dim=1) > 0).float()
-        head.memory_embedding = memory_refresh(pre_memory_embedding, prev_exists)
-        head.memory_timestamp = memory_refresh(pre_memory_timestamp, prev_exists)
-        head.memory_velo = memory_refresh(pre_memory_velo, prev_exists)
-        head.memory_reference_point, head.memory_egopose = head.reset_state(
+        reference_point, egopose = head.reset_state(
             prev_exists,
             memory_refresh(
                 transform_reference_points(pre_memory_reference_point, data_ego_pose_inv),
@@ -179,14 +183,21 @@ class _StreamPETRHeadMemoryExportWrapper(nn.Module):
                 compose_poses(data_ego_pose_inv.unsqueeze(1), pre_memory_egopose), prev_exists
             ),
         )
+        bank = MemoryBank(
+            memory_refresh(pre_memory_embedding, prev_exists),
+            reference_point,
+            memory_refresh(pre_memory_timestamp, prev_exists),
+            egopose,
+            memory_refresh(pre_memory_velo, prev_exists),
+        )
 
         memory, pos_embed = head.embed_tokens(x, pos_embed, cone)
         reference_points, _, _ = head.prepare_for_dn(x.shape[0], None, None)
         all_cls_scores, all_bbox_preds, decoder_outputs = head.decode(
-            memory, pos_embed, reference_points, None, sanitize=False
+            memory, pos_embed, reference_points, None, bank, sanitize=False
         )
         post_memory = head.push_memory(
-            data_ego_pose, all_cls_scores, all_bbox_preds, decoder_outputs
+            bank, data_ego_pose, all_cls_scores, all_bbox_preds, decoder_outputs
         )
         # Only the last decoder layer leaves the graph (see the class docstring).
         return (
@@ -213,10 +224,13 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
         img_neck: nn.Module,
         bbox_head: StreamPETRHead,
         log_dict_configs: LogDictConfigs,
+        image_size: Sequence[int],
+        auxiliary_2d_head: FocalHead2D | None = None,
         optimizer: Callable[..., Optimizer] | None = None,
         scheduler: Callable[[Optimizer], LRScheduler] | None = None,
         optimizer_group_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         scheduler_config: Mapping[str, Any] | None = None,
+        metric_suites: Sequence[MetricSuite] | None = None,
         metrics: Sequence[MetricSuite] | None = None,
         partial_annotations: PartialAnnotations | None = None,
     ) -> None:
@@ -228,18 +242,25 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
             img_neck: Image neck producing the tokens the head attends to.
             bbox_head: StreamPETR query head.
             log_dict_configs: Logging configuration for training and validation.
+            image_size: Height and width of the camera images the exported graphs take. The
+                position embedding graph holds the token grid of their feature map as
+                constants.
+            auxiliary_2d_head: Optional auxiliary 2D head that supervises the image features
+                in training; inference and the exported graphs never
+                run it. Its classes are those of ``bbox_head``, in the same order.
             optimizer: Optimizer factory.
             scheduler: Scheduler factory.
             optimizer_group_overrides: Optimizer overrides keyed by the groups of
                 :meth:`build_optimizer_groups`.
             scheduler_config: Lightning scheduler metadata such as ``interval``.
-            metrics: Detection metrics accumulated during validation and test.
+            metric_suites: Detection metric suites accumulated during validation and test.
+            metrics: Deprecated name of ``metric_suites``.
             partial_annotations: Maps the dataset's per-sample annotation flag to the classes
-                the head must not supervise in that sample. None supervises every class.
+                the heads must not supervise in that sample. None supervises every class.
 
         Raises:
-            ValueError: If ``partial_annotations`` does not list the classes of the head in
-                the head's order.
+            ValueError: If ``partial_annotations`` or ``auxiliary_2d_head`` does not list the
+                classes of ``bbox_head`` in its order.
         """
         super().__init__(
             data_preprocessor=data_preprocessor,
@@ -248,6 +269,7 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
             scheduler=scheduler,
             optimizer_group_overrides=optimizer_group_overrides,
             scheduler_config=scheduler_config,
+            metric_suites=metric_suites,
             metrics=metrics,
         )
         # The attribute keeps the checkpoint keys and the AWML converter prefixes,
@@ -266,7 +288,17 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
                 "partial_annotations.class_names must equal bbox_head.class_names in the same "
                 f"order, got {partial_annotations.class_names} and {bbox_head.class_names}."
             )
+        # The 2D labels are the labels of the projected 3D boxes, and the 2D head reads the
+        # same masks, so its logits must follow the classes of the 3D head.
+        if auxiliary_2d_head is not None and auxiliary_2d_head.class_names != bbox_head.class_names:
+            raise ValueError(
+                "auxiliary_2d_head.class_names must equal bbox_head.class_names in the same order, "
+                f"got {auxiliary_2d_head.class_names} and {bbox_head.class_names}."
+            )
+        self.auxiliary_2d_head = auxiliary_2d_head
         self.partial_annotations = partial_annotations
+        self.image_size = (int(image_size[0]), int(image_size[1]))
+        self.feature_size = self.image_feature_extractor.feature_size(self.image_size)
 
     def _start_streams(self) -> None:
         """Reset the temporal memory: the lanes of a new phase or epoch start new streams.
@@ -312,7 +344,7 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
                 the frame metadata of every lane.
 
         Returns:
-            The StreamPETR head outputs.
+            The StreamPETR head outputs, with the auxiliary 2D outputs in training.
 
         Raises:
             ValueError: If the model inputs miss the images or the frame metadata.
@@ -330,7 +362,7 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
 
         img = image_data.images
         img_features = self.image_feature_extractor(img)
-        head_outputs = self.bbox_head(
+        head_outputs: StreamPETRHeadOutputs = self.bbox_head(
             img_features=img_features,
             image_height=int(img.shape[-2]),
             image_width=int(img.shape[-1]),
@@ -349,6 +381,15 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
             gt_boxes=gt_boxes,
             gt_labels=gt_labels,
         )
+        if self.auxiliary_2d_head is not None and self.training:
+            head_outputs = StreamPETRHeadOutputs(
+                all_cls_scores=head_outputs.all_cls_scores,
+                all_bbox_preds=head_outputs.all_bbox_preds,
+                denoising=head_outputs.denoising,
+                auxiliary_2d=self.auxiliary_2d_head(
+                    img_features, image_height=int(img.shape[-2]), image_width=int(img.shape[-1])
+                ),
+            )
         return ModelOutputs(
             detection3d_head_outputs=Detection3DHeadOutputs(streampetr_head_outputs=head_outputs)
         )
@@ -356,45 +397,65 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
     def compute_metrics(
         self, multi_task_batch_inputs: ModelBatchInputs, multi_task_outputs: ModelOutputs
     ) -> dict[str, torch.Tensor]:
-        """Compute the head's multi-layer detection and denoising losses.
+        """Compute the head's detection and denoising losses plus the auxiliary 2D losses.
 
         With ``partial_annotations`` the annotation flag of every frame becomes the mask of
-        the classes the head supervises in that frame.
+        the classes both heads supervise in that frame.
 
-        The padding samples of a streaming batch take no part in them: they carry no box,
-        and the head counts them as annotated with no class, so their queries get no
-        classification weight.
+        The padding samples of a streaming batch take no part in them: they carry no 3D box,
+        both heads count them as annotated with no class, so their queries and tokens get no
+        classification weight, and the 2D head also leaves out their 2D boxes and the
+        heatmap of their images.
 
         Args:
-            multi_task_batch_inputs: Model inputs holding the ground truth boxes and the
-                padding mask.
+            multi_task_batch_inputs: Model inputs holding the 3D ground truth, the padding
+                mask, and in training with an auxiliary 2D head the per-camera 2D boxes.
             multi_task_outputs: StreamPETR head outputs.
 
         Returns:
-            Loss dictionary produced by the detection head.
+            Loss dictionary of the detection head, extended by the ``loss_*2d`` terms.
 
         Raises:
-            ValueError: If the batch carries no detection ground truth, or no annotation flag
-                while ``partial_annotations`` is configured.
+            ValueError: If the batch carries no detection ground truth, no annotation flag
+                while ``partial_annotations`` is configured, or the auxiliary 2D head trains
+                without 2D boxes.
         """
         gt_batch = multi_task_batch_inputs.multi_task_gt_batch
-        if gt_batch.detection3d_gt_batch is None:
+        gt_detections = gt_batch.detection3d_gt_batch
+        if gt_detections is None:
             raise ValueError("StreamPETR losses need the 3D detection ground truth of the batch.")
-        gt_boxes, gt_labels = _ground_truth(gt_batch.detection3d_gt_batch, gt_batch.padding_mask)
+        gt_boxes, gt_labels = _ground_truth(gt_detections, gt_batch.padding_mask)
         gt_annotated_class_masks = (
             self.partial_annotations.build_annotated_class_masks(
-                gt_batch.detection3d_gt_batch.gt_traffic_cone_barrier_bbox_status
+                gt_detections.gt_traffic_cone_barrier_bbox_status
             )
             if self.partial_annotations is not None
             else None
         )
-        return self.bbox_head.loss(
-            multi_task_outputs.detection3d().streampetr_head(),
+        head_outputs = multi_task_outputs.detection3d().streampetr_head()
+        losses = self.bbox_head.loss(
+            head_outputs,
             gt_boxes,
             gt_labels,
-            padding_mask=gt_batch.padding_mask,
             gt_annotated_class_masks=gt_annotated_class_masks,
+            padding_mask=gt_batch.padding_mask,
         )
+        if self.auxiliary_2d_head is not None and self.training:
+            detection2d = gt_batch.detection2d_gt_batch
+            if detection2d is None or head_outputs.auxiliary_2d is None:
+                raise ValueError(
+                    "The auxiliary 2D head trains on the 2D boxes of the batch; add "
+                    "LoadAnnotations2DFromBoxes3D to the training transforms."
+                )
+            auxiliary_losses = self.auxiliary_2d_head.loss(
+                head_outputs.auxiliary_2d,
+                detection2d,
+                gt_annotated_class_masks=gt_annotated_class_masks,
+                padding_mask=gt_batch.padding_mask,
+            )
+            losses.update(auxiliary_losses)
+            losses["loss"] = losses["loss"] + sum(auxiliary_losses.values())
+        return losses
 
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs
@@ -452,14 +513,19 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
             Ordered mapping of module name to export specification.
 
         Raises:
-            ValueError: If the model inputs carry no images.
+            ValueError: If the model inputs carry no images, images of another size than
+                ``image_size``, or the image encoder makes another feature map of them than
+                ``feature_size``.
         """
         image_data = batch_inputs.image_data
         if image_data is None:
             raise ValueError("The StreamPETR export needs the images of the batch.")
-        # The exported modules contain no CUDA-specific ops. Tracing on CPU
-        # keeps every graph constant device-neutral, which ONNX constant
-        # folding requires. The first sample of the batch traces the graphs.
+        if tuple(image_data.images.shape[-2:]) != self.image_size:
+            raise ValueError(
+                f"The batch holds {tuple(image_data.images.shape[-2:])} images; the graphs are "
+                f"exported for {self.image_size} images."
+            )
+        # The first sample of the batch traces the graphs, on a CPU copy of the model.
         img = image_data.images[:1].cpu()
         # The runtime binds the 4x4 intrinsics of the resized images and the inverse of the
         # augmented projection, so both come from the augmented calibration.
@@ -472,7 +538,12 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
         export_head = export_model.bbox_head
         with torch.no_grad():
             img_feats = export_model.image_feature_extractor(img)
-            feature_hw = (int(img_feats.shape[-2]), int(img_feats.shape[-1]))
+            # Two layouts of one token count would otherwise export without an error.
+            if tuple(img_feats.shape[-2:]) != self.feature_size:
+                raise ValueError(
+                    f"The image encoder makes {tuple(img_feats.shape[-2:])} feature maps; the "
+                    f"position embedding graph is exported for {self.feature_size} feature maps."
+                )
             img_metas_pad = img.new_tensor([image_height, image_width, 3])
             pos_embed, cone = export_head.position_embedding(
                 img_feats,
@@ -496,7 +567,7 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
         # head after tracing, which would leave the decoder dropout active in the wrappers
         # that are run after the export (the export verification). Build them in eval mode.
         position_embedding_wrapper = _StreamPETRPositionEmbeddingExportWrapper(
-            export_head, num_cams, feature_hw
+            export_head, num_cams, self.feature_size
         ).eval()
         head_memory_wrapper = _StreamPETRHeadMemoryExportWrapper(export_head).eval()
         return {

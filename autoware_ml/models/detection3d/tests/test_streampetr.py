@@ -21,6 +21,7 @@ from copy import deepcopy
 import math
 from pathlib import Path
 
+from jaxtyping import Float32
 import numpy as np
 from omegaconf import OmegaConf
 import onnxruntime
@@ -28,6 +29,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from autoware_ml.dataclasses.batch.detection2d import Detection2DGTBatch, Detection2DGTSample
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
 from autoware_ml.dataclasses.geometry.images import ImageGTBatch
 from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
@@ -35,6 +37,7 @@ from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.models.common.necks.lss_fpn import GeneralizedLSSFPN
+from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.streampetr import StreamPETRHead
 from autoware_ml.models.detection3d.streampetr import StreamPETRDetection3DModel, _ground_truth
 from autoware_ml.models.detection3d.task_modules.assigners import HungarianAssigner3D
@@ -52,10 +55,13 @@ from autoware_ml.models.tests.batch_inputs_fixtures import (
     build_detection3d_gt_batch,
 )
 from autoware_ml.preprocessing.data_preprocessor import DataPreprocessor
+from autoware_ml.types.geometry import Box2DFieldIndex
 from autoware_ml.utils.deploy import ExportSpec, export_to_onnx
 
 NUM_CAMS = 6
 IMAGE_HW = (96, 160)
+#: Feature map of ``IMAGE_HW`` on the tiny backbone, at the stride of 8 the head takes.
+FEATURE_HW = (12, 20)
 CLASS_NAMES = ["car", "traffic_cone", "barrier"]
 
 
@@ -101,16 +107,31 @@ class _ResetCountingSuite(MetricSuite[None]):
 
 
 def _build_model(
-    metrics: Sequence[MetricSuite] | None = None,
+    metric_suites: Sequence[MetricSuite] | None = None,
+    auxiliary_2d_head: FocalHead2D | None = None,
     partial_annotations: PartialAnnotations | None = None,
+    class_names: Sequence[str] = CLASS_NAMES,
 ) -> StreamPETRDetection3DModel:
+    """Build a small StreamPETR on the tiny backbone, without preprocessing.
+
+    Args:
+        metric_suites: Metric suites the model evaluates, if any.
+        auxiliary_2d_head: The auxiliary 2D head, ``None`` to train without it.
+        partial_annotations: The partially annotated classes, ``None`` to supervise every class.
+        class_names: Classes of the detection head.
+
+    Returns:
+        The model.
+    """
     return StreamPETRDetection3DModel(
         data_preprocessor=DataPreprocessor(preprocessor_modules=[]),
         img_backbone=_TinyMultiScaleBackbone(),
         img_neck=GeneralizedLSSFPN(in_channels=[128, 256, 512], out_channels=128),
-        bbox_head=_build_head(),
+        bbox_head=_build_head(class_names=class_names),
         log_dict_configs=LogDictConfigs(prog_bar=False),
-        metrics=metrics,
+        image_size=IMAGE_HW,
+        auxiliary_2d_head=auxiliary_2d_head,
+        metric_suites=metric_suites,
         partial_annotations=partial_annotations,
     )
 
@@ -120,9 +141,25 @@ def _cone_barrier_annotations(class_names: Sequence[str] = CLASS_NAMES) -> Parti
     return PartialAnnotations(class_names, ["traffic_cone", "barrier"])
 
 
-def _build_head(memory_len: int = 32, topk_proposals: int = 8, num_propagated: int = 8):
+def _build_head(
+    memory_len: int = 32,
+    topk_proposals: int = 8,
+    num_propagated: int = 8,
+    class_names: Sequence[str] = CLASS_NAMES,
+) -> StreamPETRHead:
+    """Build a small StreamPETR head with denoising queries on the +-10 m range.
+
+    Args:
+        memory_len: Entries of the temporal memory bank.
+        topk_proposals: Proposals of every frame that enter the bank.
+        num_propagated: Bank entries that extend the queries of the next frame.
+        class_names: Classes of the head.
+
+    Returns:
+        The head.
+    """
     return StreamPETRHead(
-        class_names=CLASS_NAMES,
+        class_names=class_names,
         in_channels=128,
         hidden_dim=128,
         num_queries=32,
@@ -297,7 +334,7 @@ def test_forward_reads_the_stream_metadata_of_the_batch() -> None:
     assert head.stream_continuity.scene_tokens == ["db/scene_a/0"]
     assert head.stream_continuity.timestamps.dtype == torch.float64
     # The bank is stored in the map frame, so the stored pose is the frame's pose.
-    torch.testing.assert_close(head.memory_egopose[0, 0], ego2global)
+    torch.testing.assert_close(head.memory_bank.egopose[0, 0], ego2global)
 
 
 def test_checkpoint_keys_keep_the_image_encoder_prefixes() -> None:
@@ -452,7 +489,7 @@ def test_streampetr_memory_resets_when_the_lane_changes_scene() -> None:
                 torch.randn(1, NUM_CAMS, 3, *IMAGE_HW), timestamps=[0.0], scene_tokens=["a"]
             ),
         )
-        assert (head.memory_embedding[:, :topk] != 0).any()
+        assert (head.memory_bank.embedding[:, :topk] != 0).any()
         model(
             _build_batch_inputs(
                 torch.randn(1, NUM_CAMS, 3, *IMAGE_HW), timestamps=[1.0], scene_tokens=["b"]
@@ -460,9 +497,9 @@ def test_streampetr_memory_resets_when_the_lane_changes_scene() -> None:
         )
 
     # The first frame's proposals were pushed to slots [topk, 2 * topk) and must be gone.
-    assert (head.memory_embedding[:, topk:] == 0).all()
-    assert (head.memory_embedding[:, :topk] != 0).any()
-    assert torch.isfinite(head.memory_embedding).all()
+    assert (head.memory_bank.embedding[:, topk:] == 0).all()
+    assert (head.memory_bank.embedding[:, :topk] != 0).any()
+    assert torch.isfinite(head.memory_bank.embedding).all()
 
 
 def _far_pose(x: float, y: float, yaw: float) -> torch.Tensor:
@@ -525,20 +562,20 @@ def test_exported_head_matches_eval_forward_on_a_propagated_frame() -> None:
     with torch.no_grad():
         model(warm_up)
         pre_memory = (
-            head.memory_embedding.clone(),
-            head.memory_reference_point.clone(),
-            head.memory_timestamp.clone().float(),
-            head.memory_egopose.clone(),
-            head.memory_velo.clone(),
+            head.memory_bank.embedding.clone(),
+            head.memory_bank.reference_point.clone(),
+            head.memory_bank.timestamp.clone().float(),
+            head.memory_bank.egopose.clone(),
+            head.memory_bank.velo.clone(),
         )
 
         reference = model(second).detection3d().streampetr_head()
         reference_memory = (
-            head.memory_embedding,
-            head.memory_reference_point,
-            head.memory_timestamp.float(),
-            head.memory_egopose,
-            head.memory_velo,
+            head.memory_bank.embedding,
+            head.memory_bank.reference_point,
+            head.memory_bank.timestamp.float(),
+            head.memory_bank.egopose,
+            head.memory_bank.velo,
         )
 
         exported, specs = _exported_head_outputs(model, second, pose, pre_memory)
@@ -601,7 +638,7 @@ def test_exported_head_matches_eval_forward_on_the_first_frame_of_a_stream() -> 
 
     with torch.no_grad():
         reference = model(first).detection3d().streampetr_head()
-        reference_points = head.memory_reference_point
+        reference_points = head.memory_bank.reference_point
         exported, _ = _exported_head_outputs(model, first, pose, zero_bank)
 
     torch.testing.assert_close(exported["all_bbox_preds"][0].T, reference.all_bbox_preds[-1, 0])
@@ -627,6 +664,57 @@ def test_export_wrappers_are_built_in_eval_mode() -> None:
         assert not specs[name].module.training
         assert not specs[name].module.head.training
     assert specs["position_embedding"].module.head is specs["pts_head_memory"].module.head
+
+
+def test_export_holds_the_token_grid_of_image_size() -> None:
+    """Test that the position embedding spec embeds the feature map of the configured images.
+
+    Input: the export specs of an eval model configured for and given ``IMAGE_HW`` images.
+    Expected: the graph embeds one token per camera and cell of ``FEATURE_HW``, the feature
+    map the tiny encoder makes of ``IMAGE_HW``.
+    Check: the token count of both outputs of the position embedding spec.
+    """
+    model = _build_model().eval()
+    batch_inputs = _build_batch_inputs(torch.randn(1, NUM_CAMS, 3, *IMAGE_HW))
+
+    with torch.no_grad():
+        spec = model.build_export_specs(batch_inputs)["position_embedding"]
+        pos_embed, cone = spec.module(*spec.args)
+
+    num_tokens = NUM_CAMS * FEATURE_HW[0] * FEATURE_HW[1]
+    assert pos_embed.shape == (1, num_tokens, model.bbox_head.hidden_dim)
+    assert cone.shape == (1, num_tokens, 8)
+
+
+def test_export_refuses_images_of_another_size() -> None:
+    """Test that the export refuses a frame of another size than the configured images.
+
+    Input: a frame of images twice as large as ``IMAGE_HW``, the configured size.
+    Expected: ValueError naming the configured size, instead of an image encoder graph whose
+    token grid differs from the one of the position embedding graph.
+    Check: the error message.
+    """
+    model = _build_model().eval()
+    large = torch.randn(1, NUM_CAMS, 3, 2 * IMAGE_HW[0], 2 * IMAGE_HW[1])
+
+    with pytest.raises(ValueError, match=r"exported for \(96, 160\) images"):
+        model.build_export_specs(_build_batch_inputs(large))
+
+
+def test_export_refuses_a_feature_map_of_another_layout() -> None:
+    """Test that the export refuses a feature map that is not the one the model derived.
+
+    Input: a model whose ``feature_size`` is the transposed ``FEATURE_HW``, the same number of
+    tokens in another layout, and a frame of ``IMAGE_HW`` images.
+    Expected: ValueError naming both sizes, instead of a position embedding graph whose tokens
+    sit in other cells than those of the image encoder graph.
+    Check: the error message.
+    """
+    model = _build_model().eval()
+    model.feature_size = (FEATURE_HW[1], FEATURE_HW[0])
+
+    with pytest.raises(ValueError, match=r"makes \(12, 20\) feature maps.*for \(20, 12\)"):
+        model.build_export_specs(_build_batch_inputs(torch.randn(1, NUM_CAMS, 3, *IMAGE_HW)))
 
 
 def _onnx_sessions(
@@ -750,14 +838,14 @@ def test_onnx_graphs_match_the_eval_forward_over_a_stream(tmp_path: Path, feedin
                 torch.from_numpy(outputs["post_memory_reference_point"][0, : head.memory_len]),
                 graph_to_vehicle,
             ),
-            in_vehicle_frame(head.memory_reference_point[0], head_to_vehicle),
+            in_vehicle_frame(head.memory_bank.reference_point[0], head_to_vehicle),
             atol=2e-3,
             rtol=0.0,
         )
         torch.testing.assert_close(
             graph_to_vehicle
             @ torch.from_numpy(outputs["post_memory_egopose"][0, : head.memory_len]).double(),
-            head_to_vehicle @ head.memory_egopose[0].double(),
+            head_to_vehicle @ head.memory_bank.egopose[0].double(),
             atol=2e-3,
             rtol=0.0,
         )
@@ -817,9 +905,10 @@ def test_rejects_a_top_k_larger_than_the_queries_of_a_frame() -> None:
     head = _build_head(memory_len=64, topk_proposals=40, num_propagated=8)
     num_layers, num_slots = head.num_decoder_layers, head.num_queries + head.num_propagated
     pose = torch.eye(4).unsqueeze(0)
-    head.pre_update_memory(torch.zeros(1, dtype=torch.float64), torch.zeros(1), pose)
+    frame_bank = head.pre_update_memory(torch.zeros(1, dtype=torch.float64), torch.zeros(1), pose)
 
     bank = head.push_memory(
+        frame_bank,
         pose,
         torch.randn(num_layers, 1, num_slots, head.num_classes),
         torch.randn(num_layers, 1, num_slots, 10),
@@ -919,11 +1008,11 @@ def test_phase_hooks_start_new_streams() -> None:
     model = _build_model().eval()
     with torch.no_grad():
         model(_build_batch_inputs(torch.randn(1, NUM_CAMS, 3, *IMAGE_HW)))
-    assert model.bbox_head.memory_embedding is not None
+    assert model.bbox_head.memory_bank is not None
 
     model.on_validation_epoch_start()
 
-    assert model.bbox_head.memory_embedding is None
+    assert model.bbox_head.memory_bank is None
     assert model.bbox_head.stream_continuity.scene_tokens is None
 
 
@@ -935,9 +1024,9 @@ def test_phase_hooks_reset_the_metrics_before_starting_new_streams() -> None:
     does not accumulate across validation epochs.
     Check: each suite was reset once more, and the streams were reset as well.
     """
-    model = _build_model(metrics=[_ResetCountingSuite()])
-    val_suite = model._stage_metrics(EvalStage.VAL)[0]
-    test_suite = model._stage_metrics(EvalStage.TEST)[0]
+    model = _build_model(metric_suites=[_ResetCountingSuite()])
+    val_suite = model._stage_suites(EvalStage.VAL)[0]
+    test_suite = model._stage_suites(EvalStage.TEST)[0]
     resets_after_construction = (val_suite.resets, test_suite.resets)
 
     model.on_validation_epoch_start()
@@ -1034,15 +1123,39 @@ def test_memory_alignment_preserves_meter_motion_under_bf16_autocast() -> None:
     head.reset_memory()
     zero_time = torch.zeros(1, dtype=torch.float64)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        head.pre_update_memory(zero_time, torch.zeros(1), torch.inverse(first_pose).unsqueeze(0))
+        bank = head.pre_update_memory(
+            zero_time, torch.zeros(1), torch.inverse(first_pose).unsqueeze(0)
+        )
         # Store one bank entry at the first ego origin, in the global frame.
-        head.memory_reference_point[:, 0] = first_pose[:3, 3]
-        head.pre_update_memory(zero_time, torch.ones(1), torch.inverse(second_pose).unsqueeze(0))
+        bank.reference_point[:, 0] = first_pose[:3, 3]
+        head.memory_bank = bank
+        bank = head.pre_update_memory(
+            zero_time, torch.ones(1), torch.inverse(second_pose).unsqueeze(0)
+        )
 
-    assert head.memory_reference_point.dtype == torch.float32
-    assert head.memory_egopose.dtype == torch.float32
-    local_point = head.memory_reference_point[0, 0]
+    assert bank.reference_point.dtype == torch.float32
+    assert bank.egopose.dtype == torch.float32
+    local_point = bank.reference_point[0, 0]
     assert torch.allclose(local_point, torch.tensor([-2.5, 0.0, 0.0]), atol=0.05)
+
+
+def test_pre_update_memory_gives_the_bank_of_the_frame_without_keeping_it() -> None:
+    """Test that aligning the bank to a frame leaves the bank the head keeps alone.
+
+    Input: a fresh head, then the same head keeping a bank, each aligned to a frame.
+    Expected: only post_update_memory stores a bank, so the alignment stores nothing.
+    Check: the head keeps no bank after the first call and the same bank after the second.
+    """
+    head = _build_head().eval()
+    zero_time = torch.zeros(1, dtype=torch.float64)
+    pose = torch.eye(4).unsqueeze(0)
+
+    head.reset_memory()
+    stored = head.pre_update_memory(zero_time, torch.zeros(1), pose)
+    assert head.memory_bank is None
+    head.memory_bank = stored
+    head.pre_update_memory(zero_time, torch.ones(1), pose)
+    assert head.memory_bank is stored
 
 
 @pytest.fixture
@@ -1080,26 +1193,27 @@ def test_memory_alignment_keeps_millimeters_under_the_cli_matmul_precision() -> 
     zero_time = torch.zeros(1, dtype=torch.float64, device=device)
 
     head.reset_memory()
-    head.pre_update_memory(
+    bank = head.pre_update_memory(
         zero_time, torch.zeros(1, device=device), torch.linalg.inv(first_pose.double()).float()
     )
     head.post_update_memory(
+        bank,
         zero_time,
         first_pose,
         torch.randn(num_layers, 1, num_slots, head.num_classes, device=device),
         boxes,
         torch.randn(num_layers, 1, num_slots, head.hidden_dim, device=device),
     )
-    head.pre_update_memory(
+    bank = head.pre_update_memory(
         zero_time, torch.ones(1, device=device), torch.linalg.inv(second_pose.double()).float()
     )
 
     relative = (torch.linalg.inv(second_pose.double()) @ first_pose.double())[0]
-    pushed_poses = head.memory_egopose[0, : head.topk_proposals].double()
+    pushed_poses = bank.egopose[0, : head.topk_proposals].double()
     assert (pushed_poses[:, :3, 3] - relative[:3, 3]).norm(dim=-1).max() < 0.01
     # The reference points the bank stores are map-frame too and move by elementwise products
     # as well, so they hold the same precision.
-    pushed_centers = head.memory_reference_point[0, : head.topk_proposals].double()
+    pushed_centers = bank.reference_point[0, : head.topk_proposals].double()
     expected_center = relative[:3, :3] @ local_center.double() + relative[:3, 3]
     assert (pushed_centers - expected_center).norm(dim=-1).max() < 0.01
 
@@ -1116,7 +1230,7 @@ def test_forward_sanitizes_nan_poisoned_memory() -> None:
 
     model(_build_batch_inputs(img, timestamps=[0.0], scene_tokens=["a"]))
     head = model.bbox_head
-    head.memory_embedding[:, :4] = float("nan")
+    head.memory_bank.embedding[:, :4] = float("nan")
     outputs = model(_build_batch_inputs(img, timestamps=[0.5], scene_tokens=["a"]))
 
     head_outputs = outputs.detection3d().streampetr_head()
@@ -1170,28 +1284,76 @@ def _two_samples_with_boxes() -> tuple[torch.Tensor, list[torch.Tensor], list[to
     return images, boxes, [torch.tensor([1]), torch.tensor([1])]
 
 
+AUXILIARY_2D_LOSS_KEYS = (
+    "loss_cls2d",
+    "loss_bbox2d",
+    "loss_iou2d",
+    "loss_centers2d",
+    "loss_heatmap2d",
+)
+
+
+def _build_focal_head(class_names: Sequence[str] = CLASS_NAMES) -> FocalHead2D:
+    # The tiny neck emits its tokens at stride 8.
+    return FocalHead2D(class_names=class_names, in_channels=128, embed_dims=32, stride=8)
+
+
+def _with_2d_boxes(
+    batch_inputs: ModelBatchInputs,
+    rows: Float32[torch.Tensor, "num_rows num_Box2DFieldIndex"] | None = None,
+) -> ModelBatchInputs:
+    """Give every camera of every sample the 2D rows, of class 0, the last camera none.
+
+    The rows are laid out by Box2DFieldIndex; by default one box with its center in the middle.
+    """
+    if rows is None:
+        rows = torch.tensor([[10.0, 10.0, 60.0, 60.0, 35.0, 35.0]])
+    num_samples = batch_inputs.batch_size()
+    samples = [
+        Detection2DGTSample(
+            gt_bboxes_2d=[rows] * (NUM_CAMS - 1) + [torch.zeros(0, len(Box2DFieldIndex))],
+            gt_labels_2d=[torch.zeros(len(rows), dtype=torch.int32)] * (NUM_CAMS - 1)
+            + [torch.zeros(0, dtype=torch.int32)],
+        )
+        for _ in range(num_samples)
+    ]
+    gt_batch = batch_inputs.multi_task_gt_batch._replace(
+        detection2d_gt_batch=Detection2DGTBatch.collate_gt_samples(samples, max_num_2d_gt_bboxes=4)
+    )
+    return batch_inputs.replace(multi_task_gt_batch=gt_batch)
+
+
+@pytest.mark.parametrize("with_2d_head", [False, True], ids=["3d_head", "with_2d_head"])
 @pytest.mark.parametrize(
     "cone_barrier_status",
     [None, [True, False, True]],
     ids=["without_partial_annotations", "with_partial_annotations"],
 )
 def test_a_padding_sample_takes_no_part_in_the_loss(
-    cone_barrier_status: list[bool] | None,
+    cone_barrier_status: list[bool] | None, with_2d_head: bool
 ) -> None:
-    """
+    """Test that a padding sample takes no part in the loss of either head.
+
     Input: two real training samples with one box each, once alone and once followed by a
     padding sample that carries a box too, every image requiring a gradient; without partial
     annotations, and with them, the second sample annotated without traffic cones and barriers
-    and the padding sample flagged as annotated with them.
+    and the padding sample flagged as annotated with them; without and with the auxiliary
+    FocalHead2D, every sample then carrying 2D rows too.
     Expected: the padding sample seeds no denoising query, matches no query and gets no
-    classification weight whatever its flag says, so the loss is that of the real samples and
-    none of it reaches the padding sample's images.
-    Check: the loss terms of the two batches, the denoising queries, and the image gradients
-    (zero only for the padding sample).
+    classification weight whatever its flag says, and the 2D head leaves out its 2D boxes and
+    the classification and heatmap of its image tokens, so the loss is that of the real
+    samples and none of it reaches the padding sample's images.
+    Check: the loss terms of the two batches, the five 2D terms among them with the 2D head,
+    the denoising queries, and the image gradients (zero only for the padding sample).
     """
     torch.manual_seed(0)
     partial_annotations = None if cone_barrier_status is None else _cone_barrier_annotations()
-    model = _independent_samples(_build_model(partial_annotations=partial_annotations).train())
+    auxiliary_2d_head = _build_focal_head() if with_2d_head else None
+    model = _independent_samples(
+        _build_model(
+            auxiliary_2d_head=auxiliary_2d_head, partial_annotations=partial_annotations
+        ).train()
+    )
     images, boxes, labels = _two_samples_with_boxes()
     padded_images = torch.cat([images, images[:1]]).requires_grad_()
     real_batch = _build_batch_inputs(images, gt_boxes=boxes, gt_labels=labels)
@@ -1201,6 +1363,9 @@ def test_a_padding_sample_takes_no_part_in_the_loss(
         ),
         [False, False, True],
     )
+    if with_2d_head:
+        real_batch = _with_2d_boxes(real_batch)
+        padded_batch = _with_2d_boxes(padded_batch)
     if cone_barrier_status is not None:
         real_batch = _with_cone_barrier_status(real_batch, cone_barrier_status[:2])
         padded_batch = _with_cone_barrier_status(padded_batch, cone_barrier_status)
@@ -1215,6 +1380,8 @@ def test_a_padding_sample_takes_no_part_in_the_loss(
     padded_losses["loss"].backward()
 
     assert padded_losses.keys() == real_losses.keys()
+    if with_2d_head:
+        assert set(AUXILIARY_2D_LOSS_KEYS) <= real_losses.keys()
     for key, value in real_losses.items():
         torch.testing.assert_close(padded_losses[key], value, msg=key)
     denoising = padded_outputs.detection3d().streampetr_head().denoising
@@ -1329,33 +1496,197 @@ def test_a_padding_slot_starts_a_new_stream_and_leaves_the_next_epoch_alone() ->
         torch.testing.assert_close(observed_head.all_bbox_preds, expected_head.all_bbox_preds)
 
 
-def _one_box_batch() -> ModelBatchInputs:
-    """One frame with one car."""
+def _one_box_batch(batch_size: int = 1) -> ModelBatchInputs:
+    """Frames with one car each."""
     return _build_batch_inputs(
-        torch.randn(1, NUM_CAMS, 3, *IMAGE_HW),
-        gt_boxes=[_collated_box(0.0, 0.0, 0.5, 4.0, 2.0, 1.5, 0.2, 0.0, 0.0, 0.0)],
-        gt_labels=[torch.tensor([0])],
+        torch.randn(batch_size, NUM_CAMS, 3, *IMAGE_HW),
+        gt_boxes=[_collated_box(0.0, 0.0, 0.5, 4.0, 2.0, 1.5, 0.2, 0.0, 0.0, 0.0)] * batch_size,
+        gt_labels=[torch.tensor([0])] * batch_size,
     )
 
 
-def test_partial_annotations_mask_the_cone_barrier_terms_of_unannotated_frames() -> None:
+def test_auxiliary_2d_head_trains_on_the_2d_boxes_of_the_batch() -> None:
+    """Test that the auxiliary 2D head trains on the 2D boxes and adds its losses to the total.
+
+    Input: a training batch of two samples with one 3D box each and one 2D box on every camera
+    but the last, through a StreamPETR model with the auxiliary FocalHead2D.
+    Expected: the 2D head predicts on every camera image of the batch and adds its five losses,
+    all finite, to the detection loss, and its classification layer is trained.
+    Check: the number of 2D predictions, the five 2D losses finite, the total against the
+    detection loss plus the five 2D terms, and the gradients of the 2D classification layer
+    after backward.
     """
-    Input: one training frame with one car through a model with partial annotations, scored
-    with its traffic-cone and barrier status True, then False, then without the status, and
-    once more with partial annotations removed.
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).train()
+    batch_inputs = _with_2d_boxes(_one_box_batch(batch_size=2))
+
+    outputs = model(batch_inputs)
+    losses = model.compute_metrics(batch_inputs, outputs)
+
+    auxiliary = outputs.detection3d().streampetr_head().auxiliary_2d
+    assert auxiliary is not None
+    assert auxiliary.cls_scores.shape[0] == 2 * NUM_CAMS
+    assert all(torch.isfinite(losses[key]) for key in AUXILIARY_2D_LOSS_KEYS)
+    gt_detections = batch_inputs.multi_task_gt_batch.detection3d_gt_batch
+    padding_mask = batch_inputs.multi_task_gt_batch.padding_mask
+    without_auxiliary = model.bbox_head.loss(
+        outputs.detection3d().streampetr_head(),
+        *_ground_truth(gt_detections, padding_mask),
+        padding_mask=padding_mask,
+    )
+    torch.testing.assert_close(
+        losses["loss"],
+        without_auxiliary["loss"] + sum(losses[key] for key in AUXILIARY_2D_LOSS_KEYS),
+    )
+    losses["loss"].backward()
+    assert all(parameter.grad is not None for parameter in model.auxiliary_2d_head.cls.parameters())
+
+
+def test_the_auxiliary_2d_losses_train_the_image_features_and_leave_the_3d_head_alone() -> None:
+    """Test that the 2D losses reach the image features and no parameter of the 3D head.
+
+    Input: a training batch of two samples with 2D boxes through a model with the auxiliary
+    FocalHead2D, back-propagating the five 2D losses alone.
+    Expected: the 2D head supervises the image features it shares with the 3D head, so its
+    losses reach the neck and the backbone, and no parameter of the 3D head, which reads the
+    same features but none of the 2D outputs.
+    Check: the neck and the backbone have non-zero gradients, the 3D head has none.
+    """
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).train()
+    batch_inputs = _with_2d_boxes(_one_box_batch(batch_size=2))
+
+    outputs = model(batch_inputs)
+    losses = model.compute_metrics(batch_inputs, outputs)
+    sum(losses[key] for key in AUXILIARY_2D_LOSS_KEYS).backward()
+
+    encoder = model.image_feature_extractor
+    for module in (encoder.img_neck, encoder.img_backbone):
+        assert any(
+            parameter.grad is not None and bool(parameter.grad.abs().sum() > 0)
+            for parameter in module.parameters()
+        )
+    assert all(parameter.grad is None for parameter in model.bbox_head.parameters())
+
+
+def test_auxiliary_2d_head_trains_on_the_collated_2d_boxes_as_they_are() -> None:
+    """Test that the model hands the collated 2D batch to the 2D head as it is.
+
+    Input: a training batch whose cameras hold two 2D rows each, laid out by Box2DFieldIndex,
+    with the object centers off the box middles, and a last camera without boxes.
+    Expected: FocalHead2D takes the collated 2D batch, padded per camera with its valid
+    counts, so the model hands it over as it is and splits nothing.
+    Check: the collated batch holds the rows, the labels and the valid counts of every
+    camera, and the five 2D terms of the model equal those of the 2D head's loss on it.
+    """
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).train()
+    rows = torch.tensor(
+        [[10.0, 10.0, 60.0, 60.0, 30.0, 40.0], [70.0, 20.0, 110.0, 80.0, 95.0, 45.0]]
+    )
+    batch_inputs = _with_2d_boxes(_one_box_batch(), rows)
+    outputs = model(batch_inputs)
+
+    losses = model.compute_metrics(batch_inputs, outputs)
+
+    detection2d = batch_inputs.multi_task_gt_batch.detection2d_gt_batch
+    assert detection2d.gt_valid_bboxes_2d.tolist() == [[2] * (NUM_CAMS - 1) + [0]]
+    torch.testing.assert_close(detection2d.gt_bboxes_2d[0, 0, :2], rows)
+    assert detection2d.gt_labels_2d[0, 0, :2].tolist() == [0, 0]
+    expected = model.auxiliary_2d_head.loss(
+        outputs.detection3d().streampetr_head().auxiliary_2d,
+        detection2d,
+        padding_mask=batch_inputs.multi_task_gt_batch.padding_mask,
+    )
+    for key in AUXILIARY_2D_LOSS_KEYS:
+        torch.testing.assert_close(losses[key], expected[key], msg=key)
+
+
+def test_auxiliary_2d_head_needs_the_2d_boxes_in_training() -> None:
+    """Test that a training batch without 2D boxes is refused, naming the transform.
+
+    Input: a training batch without 2D ground truth, through a model with the auxiliary 2D head.
+    Expected: the 2D head cannot train without 2D boxes, and skipping it would silently train
+    the model without its auxiliary supervision, so the loss is refused and names the transform
+    that adds the boxes.
+    Check: a ValueError naming LoadAnnotations2DFromBoxes3D is raised.
+    """
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).train()
+    batch_inputs = _one_box_batch()
+
+    outputs = model(batch_inputs)
+
+    with pytest.raises(ValueError, match="LoadAnnotations2DFromBoxes3D"):
+        model.compute_metrics(batch_inputs, outputs)
+
+
+def test_evaluation_skips_the_auxiliary_2d_head() -> None:
+    """Test that evaluation neither runs the auxiliary 2D head nor needs 2D boxes.
+
+    Input: a batch without 2D ground truth, through a model with the auxiliary 2D head in
+    evaluation mode.
+    Expected: the 2D head only supervises the image features in training, so evaluation neither
+    runs it nor needs 2D boxes.
+    Check: the outputs carry no auxiliary predictions and the losses no 2D term.
+    """
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).eval()
+    batch_inputs = _one_box_batch()
+
+    with torch.no_grad():
+        outputs = model(batch_inputs)
+        losses = model.compute_metrics(batch_inputs, outputs)
+
+    assert outputs.detection3d().streampetr_head().auxiliary_2d is None
+    assert "loss_cls2d" not in losses
+
+
+def test_a_batch_of_padding_alone_gives_a_zero_auxiliary_2d_loss() -> None:
+    """Test that a batch of padding alone gives a zero 2D loss that still reaches every parameter.
+
+    Input: a training batch whose two samples are both padding slots carrying 3D boxes and 2D
+    rows, through a model with the auxiliary FocalHead2D.
+    Expected: the batch runs through both heads so every rank takes the same steps, but it
+    supervises nothing: every 2D term and the total are a finite zero that keeps the graph,
+    so backward reaches every parameter of the 2D head like on any other rank.
+    Check: the five 2D terms and the total are zero, the total requires a gradient, and
+    after backward every parameter of the 2D head has a gradient.
+    """
+    model = _build_model(auxiliary_2d_head=_build_focal_head()).train()
+    images, boxes, labels = _two_samples_with_boxes()
+    batch_inputs = _with_padding(
+        _with_2d_boxes(_build_batch_inputs(images, gt_boxes=boxes, gt_labels=labels)),
+        [True, True],
+    )
+
+    outputs = model(batch_inputs)
+    losses = model.compute_metrics(batch_inputs, outputs)
+    losses["loss"].backward()
+
+    assert all(float(losses[key].detach()) == 0.0 for key in AUXILIARY_2D_LOSS_KEYS)
+    assert float(losses["loss"].detach()) == 0.0
+    assert losses["loss"].requires_grad
+    assert all(parameter.grad is not None for parameter in model.auxiliary_2d_head.parameters())
+
+
+def test_partial_annotations_mask_the_cone_barrier_terms_of_unannotated_frames() -> None:
+    """Test that partial annotations drop the cone and barrier terms of both heads.
+
+    Input: one training frame with one car and 2D boxes through a model with partial
+    annotations and the auxiliary 2D head, scored with its traffic-cone and barrier status
+    True, then False, then without the status, and once more with partial annotations removed.
     Expected: a frame annotated with traffic cones and barriers is scored exactly as without
-    partial annotations. A frame annotated without them does not teach the head that they are
-    absent: dropping their background terms lowers only the classification losses of the
-    matched and the denoising queries. The status is required as soon as partial annotations
-    are configured.
+    partial annotations. A frame annotated without them does not teach either head that they
+    are absent: dropping their background terms lowers only the classification losses, of the
+    matched and the denoising queries of the 3D head and of the 2D head, and the 2D heatmap
+    loss, whose cone and barrier channels drop out. The status is required as soon as partial
+    annotations are configured.
     Check: every loss term of the annotated frame against those without partial annotations,
-    both classification losses are lower without the cones and barriers, both regression
-    losses are unchanged, and the batch without the status raises a ValueError naming
-    gt_traffic_cone_barrier_bbox_status.
+    the three classification losses and the heatmap loss are lower without the cones and
+    barriers, every other loss is unchanged, and the batch without the status raises a
+    ValueError naming gt_traffic_cone_barrier_bbox_status.
     """
     torch.manual_seed(0)
-    model = _build_model(partial_annotations=_cone_barrier_annotations()).train()
-    batch_inputs = _one_box_batch()
+    model = _build_model(
+        auxiliary_2d_head=_build_focal_head(), partial_annotations=_cone_barrier_annotations()
+    ).train()
+    batch_inputs = _with_2d_boxes(_one_box_batch())
     outputs = model(batch_inputs)
 
     annotated = model.compute_metrics(_with_cone_barrier_status(batch_inputs, [True]), outputs)
@@ -1370,7 +1701,9 @@ def test_partial_annotations_mask_the_cone_barrier_terms_of_unannotated_frames()
         assert torch.equal(annotated[key], value), key
     assert ignored["loss_cls"] < annotated["loss_cls"]
     assert ignored["dn_loss_cls"] < annotated["dn_loss_cls"]
-    for key in ("loss_bbox", "dn_loss_bbox"):
+    assert ignored["loss_cls2d"] < annotated["loss_cls2d"]
+    assert ignored["loss_heatmap2d"] < annotated["loss_heatmap2d"]
+    for key in ("loss_bbox", "dn_loss_bbox", "loss_bbox2d", "loss_iou2d", "loss_centers2d"):
         assert torch.equal(ignored[key], annotated[key]), key
 
 
@@ -1397,3 +1730,15 @@ def test_partial_annotations_must_list_the_classes_of_the_head_in_order(
     """
     with pytest.raises(ValueError, match=r"bbox_head\.class_names in the same order"):
         _build_model(partial_annotations=_cone_barrier_annotations(class_names))
+
+
+def test_the_auxiliary_2d_head_must_list_the_classes_of_the_3d_head_in_order() -> None:
+    """Test that the auxiliary 2D head must list the classes of the 3D head in order.
+
+    Input: an auxiliary 2D head over the classes of the 3D head in another order.
+    Expected: the 2D labels are those of the projected 3D boxes and the 2D head reads the same
+    annotated class masks, both by position, so the model refuses the head when it is built.
+    Check: the ValueError naming auxiliary_2d_head.class_names.
+    """
+    with pytest.raises(ValueError, match=r"auxiliary_2d_head\.class_names"):
+        _build_model(auxiliary_2d_head=_build_focal_head(["traffic_cone", "car", "barrier"]))

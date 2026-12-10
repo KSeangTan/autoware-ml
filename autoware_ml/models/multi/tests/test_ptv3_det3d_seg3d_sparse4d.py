@@ -173,7 +173,7 @@ def test_split_export_decodes_like_the_model_and_carries_the_bank_state(tmp_path
         )
         reference = model.bbox_head.forward_temporal_export(stages, *reset_state)
 
-    assert list(specs) == ["ptv3_lidar_encoder", "ptv3_seg3d_head", "ptv3_det3d_head"]
+    assert list(specs) == ["ptv3_encoder", "ptv3_seg3d_head", "ptv3_det3d_head"]
     assert spec.input_names[4:] == list(TEMPORAL_STATE_INPUT_NAMES)
     for name in spec.output_names:
         assert torch.allclose(first[name], reference[name], atol=1e-5), name

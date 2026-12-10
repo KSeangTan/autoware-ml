@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -35,6 +36,12 @@ from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.dataclasses.models.segmentation3d.head_outputs import Segmentation3DHeadOutputs
+from autoware_ml.deployment.graphs import (
+    DeploymentGraph,
+    GraphTensor,
+    export_spec_for_graph,
+    run_graph_module,
+)
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.detection3d.heads.sparse4d.lidar_aggregation import (
@@ -52,7 +59,6 @@ from autoware_ml.models.detection3d.heads.sparse4d.sparse_query_head import (
 )
 from autoware_ml.models.detection3d.ptv3 import (
     PTv3Det3DFeaturePyramid,
-    det3d_head_export_args,
     det3d_head_export_dynamic_axes,
     det3d_head_export_input_names,
     rebuild_point_chain,
@@ -72,11 +78,12 @@ from autoware_ml.models.segmentation3d.heads.ptv3 import (
     segmentation3d_predict_outputs,
 )
 from autoware_ml.models.segmentation3d.ptv3_base import (
+    DET3D_HEAD_GRAPH,
+    ENCODER_GRAPH,
+    SEG3D_HEAD_GRAPH,
     PTv3BaseModel,
-    PTv3ExportContext,
-    build_encoder_export_spec,
-    build_ptv3_export_context,
-    build_seg3d_head_export_spec,
+    PTv3EncoderExportModule,
+    PTv3Seg3DHeadExportModule,
     split_block_parameters,
 )
 from autoware_ml.utils.deploy import ExportSpec
@@ -395,14 +402,17 @@ class PTv3Det3DSeg3DSparse4DModel(PTv3BaseModel):
                 "export."
             )
         context = build_ptv3_export_context(self, multi_task_batch_inputs)
+        seg3d_head_graph = (
+            PTv3Seg3DHeadExportModule(
+                self.seg3d_head, self.EXPORT_ORDER, context.sparse_shape, self.encoder.stride
+            )
+            .eval()
+            .build_deployment_graph()
+        )
         return {
-            "ptv3_lidar_encoder": build_encoder_export_spec(context),
-            "ptv3_seg3d_head": build_seg3d_head_export_spec(
-                context,
-                self.seg3d_head.prepare_for_export(self.EXPORT_ORDER),
-                ["pred_labels", "pred_probs"],
-            ),
-            "ptv3_det3d_head": self.build_det3d_head_export_spec(context, multi_task_batch_inputs),
+            ENCODER_GRAPH: context.export_spec(context.encoder_graph),
+            SEG3D_HEAD_GRAPH: context.export_spec(seg3d_head_graph),
+            DET3D_HEAD_GRAPH: self.build_det3d_head_export_spec(context, multi_task_batch_inputs),
         }
 
     def build_det3d_head_export_spec(
@@ -421,6 +431,73 @@ class PTv3Det3DSeg3DSparse4DModel(PTv3BaseModel):
             context,
             PTv3Sparse4DHeadExportModule(self.det_fusion, self.bbox_head.prepare_for_export()),
         )
+
+
+@dataclass(frozen=True)
+class PTv3ExportContext:
+    """Shared front half of the split export: the encoder graph and the tensors the heads read.
+
+    Attributes:
+        encoder_graph: The PTv3 encoder graph, as the PTv3 models declare it.
+        tensors: The serialized example batch, the stage features the encoder graph returned
+            for it and the voxel coordinates of every stage, by graph input name.
+        sparse_shape: Static sparse shape baked into the graphs.
+    """
+
+    encoder_graph: DeploymentGraph
+    tensors: Mapping[str, GraphTensor]
+    sparse_shape: torch.Tensor
+
+    @property
+    def stage_count(self) -> int:
+        """Number of encoder stages, the input level included."""
+        return len(self.encoder_graph.output_names)
+
+    def args(self, input_names: Sequence[str]) -> tuple[GraphTensor, ...]:
+        """Example tensors of the named graph inputs, in order."""
+        return tuple(self.tensors[name] for name in input_names)
+
+    def export_spec(self, graph: DeploymentGraph) -> ExportSpec:
+        """Export spec of a graph that reads only the tensors of this context."""
+        return export_spec_for_graph(graph, self.args(graph.input_names))
+
+
+def build_ptv3_export_context(
+    model: PTv3BaseModel, multi_task_batch_inputs: ModelBatchInputs
+) -> PTv3ExportContext:
+    """Serialize the example batch and run the encoder graph once over it.
+
+    Args:
+        model: PTv3 model whose encoder is exported.
+        multi_task_batch_inputs: Example preprocessed single-sample batch with the voxels.
+
+    Returns:
+        The encoder graph and every tensor the head graphs read.
+    """
+    tensors = model.serialize_points(multi_task_batch_inputs)
+    sparse_shape, serialization_depth = model.compute_export_geometry(tensors["voxels"].device)
+    encoder_graph = (
+        PTv3EncoderExportModule(
+            model.encoder,
+            model.voxel_encoder,
+            model.EXPORT_ORDER,
+            sparse_shape,
+            serialization_depth,
+        )
+        .eval()
+        .build_deployment_graph()
+    )
+    with torch.no_grad():
+        tensors.update(
+            run_graph_module(
+                encoder_graph, tuple(tensors[name] for name in encoder_graph.input_names)
+            )
+        )
+    # The det head reads the voxel coordinates of every stage it samples under one name
+    tensors["point_grid_coord_0"] = tensors["grid_coord"]
+    for stage in range(1, len(encoder_graph.output_names)):
+        tensors[f"point_grid_coord_{stage}"] = tensors[f"serialized_pooling_{stage - 1}_grid_coord"]
+    return PTv3ExportContext(encoder_graph, tensors, sparse_shape)
 
 
 def _flagged(values: Sequence[torch.Tensor], flags: Sequence[bool]) -> list[torch.Tensor]:
@@ -450,7 +527,10 @@ def build_sparse4d_head_export_spec(
     det_fusion = module.det_fusion
     finest_stage = context.stage_count - det_fusion.num_stages
     deepest_grid_coord = det_fusion.keep_deepest
-    stage_args = det3d_head_export_args(context, finest_stage, deepest_grid_coord)
+    stage_names = det3d_head_export_input_names(
+        context.stage_count, finest_stage, deepest_grid_coord
+    )
+    stage_args = context.args(stage_names)
     return ExportSpec(
         module=module.eval(),
         args=(
@@ -459,7 +539,7 @@ def build_sparse4d_head_export_spec(
             *head_context_args,
         ),
         input_names=[
-            *det3d_head_export_input_names(context.stage_count, finest_stage, deepest_grid_coord),
+            *stage_names,
             *TEMPORAL_STATE_INPUT_NAMES,
             *head_context_names,
         ],
@@ -467,7 +547,6 @@ def build_sparse4d_head_export_spec(
         dynamic_axes=det3d_head_export_dynamic_axes(
             context.stage_count, finest_stage, deepest_grid_coord
         ),
-        supported_stages=PTv3BaseModel.EXPORT_SUPPORTED_STAGES,
     )
 
 

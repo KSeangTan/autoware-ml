@@ -183,4 +183,9 @@ def build_sparse4d_lidar_export_spec(
         ),
         input_names=list(SPARSE4D_LIDAR_EXPORT_INPUT_NAMES),
         output_names=list(module.output_names),
+        dynamic_axes={
+            "voxels": {0: "voxels_num"},
+            "coors": {0: "voxels_num"},
+            "num_points_per_voxel": {0: "voxels_num"},
+        },
     )

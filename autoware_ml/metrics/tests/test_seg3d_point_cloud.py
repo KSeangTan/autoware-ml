@@ -21,11 +21,15 @@ pinned without a model or GPU.
 
 from __future__ import annotations
 
+import unittest
+
 import numpy as np
 import pytest
+from scipy.spatial import cKDTree
 from scipy.stats import rankdata
 import torch
 
+from autoware_ml.geometry.utils import points_in_rotated_box
 from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.segmentation3d.calibration import CalibrationError
 from autoware_ml.metrics.segmentation3d.confident_error import ConfidentErrorRate
@@ -41,7 +45,12 @@ from autoware_ml.metrics.segmentation3d.point_cloud import (
     confidence,
     normalized_entropy,
 )
-from autoware_ml.metrics.segmentation3d.spatial import tolerant_error_mask
+from autoware_ml.metrics.segmentation3d.spatial import (
+    _prefilter_cells,
+    cluster_counts,
+    cluster_sizes,
+    tolerant_error_mask,
+)
 from autoware_ml.metrics.report import MetricKey
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
@@ -432,6 +441,142 @@ def test_partial_detection3d_requires_the_shared_taxonomy_prefix() -> None:
         )
 
 
+class TestPointCloudSuiteClassNames(unittest.TestCase):
+    """Unit tests for the class names the point cloud suite accepts."""
+
+    def test_class_names_of_the_wrong_length_are_rejected(self) -> None:
+        """
+        Input: a suite of four classes built with one name, and with five names.
+        Expected: too few names would emit error_rate_car next to error_rate_class_1, so both
+        fail when the suite is built.
+        Check: ValueError naming class_names for both lengths.
+        """
+        wrong_names = {
+            "too_few": ("car",),
+            "too_many": ("car", "truck", "road", "sidewalk", "pole"),
+        }
+        for name, class_names in wrong_names.items():
+            with self.subTest(names=name):
+                with self.assertRaisesRegex(ValueError, "class_names names"):
+                    Segmentation3DPointCloudMetricSuite(
+                        components=[ErrorClusters(stages=["test"])],
+                        num_classes=4,
+                        class_names=class_names,
+                    )
+
+    def test_suite_without_class_names_is_built(self) -> None:
+        """
+        Input: a suite of four classes built without names.
+        Expected: None stays valid and leaves the keys to the index fallback.
+        Check: the suite holds no names.
+        """
+        suite = Segmentation3DPointCloudMetricSuite(
+            components=[ErrorClusters(stages=["test"])], num_classes=4
+        )
+        self.assertIsNone(suite.class_names)
+
+
+class TestPartialDetection3DScoreOnManyBoxes(unittest.TestCase):
+    """Tests the partial detection score on frames with many boxes of several classes."""
+
+    DET3D_NAMES = ("ped", "cone", "car")
+    SEG3D_NAMES = ("ped", "cone", "car", "road")
+
+    def _random_frame(self, seed: int) -> FramePoints:
+        rng = np.random.default_rng(seed)
+        num_points, num_boxes = 4000, 40
+        coord = np.column_stack(
+            [rng.uniform(-10.0, 10.0, (num_points, 2)), rng.uniform(-1.0, 1.0, num_points)]
+        )
+        boxes = np.column_stack(
+            [
+                rng.uniform(-9.0, 9.0, (num_boxes, 2)),
+                rng.uniform(-0.5, 0.5, num_boxes),
+                rng.uniform(0.5, 4.0, (num_boxes, 2)),
+                rng.uniform(0.5, 2.0, num_boxes),
+                rng.uniform(-np.pi, np.pi, num_boxes),
+            ]
+        ).astype(np.float32)
+        return FramePoints(
+            coord=coord,
+            pred=rng.integers(0, 4, num_points),
+            # -1 is the ignore index, so some points inside a box are not scored at all
+            target=rng.integers(-1, 4, num_points),
+            confidence=np.zeros(num_points, dtype=np.float32),
+            entropy=np.zeros(num_points, dtype=np.float32),
+            gt_boxes=boxes,
+            gt_box_labels=rng.integers(0, 3, num_boxes),
+        )
+
+    def _state(self, frames: list[FramePoints]) -> PointCloudSeg3DState:
+        return PointCloudSeg3DState(
+            frames, num_classes=4, ignore_index=-1, class_names=self.SEG3D_NAMES, num_frames=1
+        )
+
+    def test_scores_equal_testing_every_box_against_every_point(self) -> None:
+        """Test that the scores equal those of testing each box against the whole frame."""
+        for seed in range(3):
+            for min_points in (1, 4):
+                with self.subTest(seed=seed, min_points=min_points):
+                    frame = self._random_frame(seed)
+                    out = PartialDetection3DScore(
+                        det3d_class_names=self.DET3D_NAMES,
+                        seg3d_class_names=self.SEG3D_NAMES,
+                        class_names=("ped", "cone"),
+                        min_points=min_points,
+                    ).evaluate(self._state([frame]), EvalStage.TEST)
+
+                    valid = frame.target >= 0
+                    credits: dict[int, list[float]] = {0: [], 1: []}
+                    skipped = 0
+                    for box, label in zip(frame.gt_boxes, frame.gt_box_labels, strict=True):
+                        if int(label) not in credits:
+                            continue
+                        own = valid & points_in_rotated_box(frame.coord, box)
+                        own &= frame.target == label
+                        n = int(own.sum())
+                        if n < min_points:
+                            skipped += 1
+                            continue
+                        k = int((frame.pred[own] == label).sum())
+                        credits[int(label)].append((k / (k + 1.0)) / (n / (n + 1.0)))
+
+                    self.assertGreater(min(len(values) for values in credits.values()), 3)
+                    self.assertEqual(
+                        out.metric_value(MetricKey(name="pd_skipped_low_point_boxes")),
+                        float(skipped),
+                    )
+                    for label, name in ((0, "ped"), (1, "cone")):
+                        self.assertAlmostEqual(
+                            out.metric_value(MetricKey(name=f"pd_score_{name}")),
+                            float(np.mean(credits[label])),
+                            places=12,
+                        )
+
+    def test_skips_every_scored_box_of_a_frame_without_a_valid_point(self) -> None:
+        """Test that a frame whose points are all ignored skips its scored boxes only."""
+        frame = self._random_frame(0)
+        ignored = FramePoints(
+            coord=frame.coord,
+            pred=frame.pred,
+            target=np.full_like(frame.target, -1),
+            confidence=frame.confidence,
+            entropy=frame.entropy,
+            gt_boxes=frame.gt_boxes,
+            gt_box_labels=frame.gt_box_labels,
+        )
+        out = PartialDetection3DScore(
+            det3d_class_names=self.DET3D_NAMES,
+            seg3d_class_names=self.SEG3D_NAMES,
+            class_names=("ped", "cone"),
+        ).evaluate(self._state([ignored]), EvalStage.TEST)
+        self.assertEqual(
+            out.metric_value(MetricKey(name="pd_skipped_low_point_boxes")),
+            float(np.sum(frame.gt_box_labels < 2)),
+        )
+        self.assertTrue(np.isnan(out.metric_value(MetricKey(name="mpd_score"))))
+
+
 def test_tolerant_error_mask_equals_brute_force_reference() -> None:
     # The per-class nearest-neighbour formulation must reproduce the direct
     # definition: wrong, and no point predicted the true class within radius.
@@ -455,6 +600,166 @@ def test_tolerant_error_mask_equals_brute_force_reference() -> None:
         np.testing.assert_array_equal(
             tolerant_error_mask(coord, pred, target, radius), _reference(radius)
         )
+
+
+class TestTolerantErrorMask(unittest.TestCase):
+    """Tests the neighbourhood rescue at and around its radius and with a stray point."""
+
+    def test_rescues_at_exactly_the_radius(self) -> None:
+        """Test that a candidate at the radius rescues and one a float step beyond does not.
+
+        Input: two wrong points, each the other's only candidate of its true class, once
+        exactly 0.25 m apart and once one float step further, with a 0.25 m radius.
+        Expected: a candidate at exactly the radius rescues, as the counting query did, and
+        one a step beyond does not.
+        Check: no error at the radius, both points errors one step beyond it.
+        """
+        target = np.array([0, 1])
+        pred = np.array([1, 0])
+        at_radius = np.array([[0.0, 0.0, 0.0], [0.25, 0.0, 0.0]])
+        beyond = np.array([[0.0, 0.0, 0.0], [np.nextafter(0.25, 1.0), 0.0, 0.0]])
+
+        np.testing.assert_array_equal(
+            tolerant_error_mask(at_radius, pred, target, 0.25), [False, False]
+        )
+        np.testing.assert_array_equal(tolerant_error_mask(beyond, pred, target, 0.25), [True, True])
+
+    def test_rescues_pairs_on_either_side_of_a_cell_border(self) -> None:
+        """Test that the ground grid keeps every candidate within the radius.
+
+        Input: one correct point at the origin, which fixes the grid's origin, and 17
+        pairs of wrong points, each point the other's only candidate within the radius,
+        placed one 0.25 m radius apart along x, for a 0.25 m radius. The first point of a
+        pair sits below the first cell border by 0.3 of a radius halved 0 to 16 times;
+        the pairs lie 1 m apart in y.
+        Expected: the two points of a pair sit in adjacent cells, so each rescues the
+        other. A cell narrower than the radius by m puts a pair whose first point is
+        between m and 2m of a radius below the border two cells apart, so halving
+        steps catch every narrowing from 0.3 down to 2.3e-6 of a radius.
+        Check: no point is an error.
+        """
+        radius = 0.25
+        fractions = [1 - 0.3 * 2.0**-halvings for halvings in range(17)]
+        coord = [[0.0, 0.0, 0.0]]
+        for row, fraction in enumerate(fractions, start=1):
+            y = 4 * radius * row
+            coord += [[fraction * radius, y, 0.0], [fraction * radius + radius, y, 0.0]]
+        target = np.array([2] + [0, 1] * len(fractions))
+        pred = np.array([2] + [1, 0] * len(fractions))
+
+        mask = tolerant_error_mask(np.array(coord), pred, target, radius)
+
+        np.testing.assert_array_equal(mask, np.zeros(len(coord), dtype=bool))
+
+    def test_matches_the_counting_query_within_rounding_of_the_radius(self) -> None:
+        """Test that the rescue matches the counting query within rounding of the radius.
+
+        Input: 20,000 pairs of wrong points, each point the other's candidate, spread over
+        200 m, with the two points of a pair a radius apart give or take up to four float
+        steps in a random direction, for a 1 m radius.
+        Expected: every pair whose distance rounds to within the radius is rescued exactly
+        as the previous counting query (``query_ball_point``) rescued it, so the distance
+        check must use the query's own arithmetic.
+        Check: the mask equals the counting query's mask, and the pairs include both
+        points that are rescued and points that are not.
+        """
+        rng = np.random.default_rng(7)
+        radius, pairs = 1.0, 20_000
+        first = rng.uniform(-100.0, 100.0, (pairs, 3))
+        direction = rng.normal(size=(pairs, 3))
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        steps = rng.integers(-4, 5, pairs) * np.finfo(np.float64).eps
+        second = first + direction * (radius * (1.0 + steps))[:, None]
+        coord = np.concatenate([first, second])
+        target = np.repeat([0, 1], pairs)
+        pred = np.repeat([1, 0], pairs)
+
+        expected = np.ones(2 * pairs, dtype=bool)
+        for true_class in (0, 1):
+            queries = np.flatnonzero(target == true_class)
+            counts = cKDTree(coord[pred == true_class]).query_ball_point(
+                coord[queries], r=radius, return_length=True
+            )
+            expected[queries[counts > 0]] = False
+        self.assertTrue(expected.any() and not expected.all())
+
+        np.testing.assert_array_equal(tolerant_error_mask(coord, pred, target, radius), expected)
+
+    def test_ignores_a_point_far_from_the_scene(self) -> None:
+        """Test that a point far from the scene changes no mask and rescues no one.
+
+        Input: 600 random points with some errors, then the same points plus one correct
+        point 1e9 m away, of a class no other point has.
+        Expected: the stray point makes the candidate grid too large, so the search falls
+        back to every candidate and still gives the same mask; the stray point rescues no
+        one.
+        Check: the 600 points alone get a grid and the stray point makes the search fall
+        back; the mask of the 600 points is unchanged and the stray point is no error.
+        """
+        rng = np.random.default_rng(11)
+        coord = rng.uniform(-5, 5, (600, 3))
+        target = rng.integers(0, 4, 600)
+        pred = np.where(rng.random(600) < 0.3, rng.integers(0, 4, 600), target)
+        expected = tolerant_error_mask(coord, pred, target, 0.6)
+        self.assertTrue(expected.any() and not expected.all())
+
+        far = np.vstack([coord, [[1.0e9, 0.0, 0.0]]])
+        mask = tolerant_error_mask(far, np.append(pred, 9), np.append(target, 9), 0.6)
+
+        np.testing.assert_array_equal(mask[:600], expected)
+        self.assertFalse(mask[600])
+        self.assertIsNotNone(_prefilter_cells(coord[:, :2], 0.6)[0])
+        self.assertIsNone(_prefilter_cells(far[:, :2], 0.6)[0])
+
+
+class TestClusterCounts(unittest.TestCase):
+    """Tests the cluster counts that share one neighbour search."""
+
+    def test_equal_clustering_each_class_on_its_own(self) -> None:
+        """
+        Input: 1,500 points scattered around 40 random centres with five labels, for three
+        seeds and a smallest cluster of 1 and 3 points, counted over six classes.
+        Expected: one shared search gives the count of clustering all points and the count
+        of clustering each class's points on their own; the sixth class, which has no
+        points, has no cluster.
+        Check: the whole count and every per-class count against ``cluster_sizes``.
+        """
+        for seed in range(3):
+            for min_points in (1, 3):
+                with self.subTest(seed=seed, min_points=min_points):
+                    rng = np.random.default_rng(seed)
+                    centres = rng.uniform(-15, 15, (40, 3))
+                    coord = centres[rng.integers(0, 40, 1500)] + rng.normal(0, 0.4, (1500, 3))
+                    coord = coord.astype(np.float32)
+                    labels = rng.integers(0, 5, 1500)
+
+                    whole, per_class = cluster_counts(
+                        coord, labels, 6, radius=0.5, min_points=min_points
+                    )
+
+                    self.assertEqual(whole, int(np.sum(cluster_sizes(coord, 0.5) >= min_points)))
+                    expected = [
+                        int(np.sum(cluster_sizes(coord[labels == c], 0.5) >= min_points))
+                        for c in range(6)
+                    ]
+                    self.assertEqual(per_class.tolist(), expected)
+                    self.assertEqual(expected[5], 0)
+
+    def test_without_points_or_links(self) -> None:
+        """
+        Input: no points, then three points 5 m apart with labels 0, 0 and 2, radius 0.5 m.
+        Expected: no points give no cluster; unlinked points are one cluster each, whole
+        and per class.
+        Check: (0, [0, 0, 0]) for no points, (3, [2, 0, 1]) and sizes [1, 1, 1] for the
+        three.
+        """
+        whole, per_class = cluster_counts(np.zeros((0, 3)), np.zeros((0,), dtype=np.int64), 3, 0.5)
+        self.assertEqual((whole, per_class.tolist()), (0, [0, 0, 0]))
+
+        apart = np.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+        whole, per_class = cluster_counts(apart, np.array([0, 0, 2]), 3, 0.5)
+        self.assertEqual((whole, per_class.tolist()), (3, [2, 0, 1]))
+        self.assertEqual(cluster_sizes(apart, 0.5).tolist(), [1, 1, 1])
 
 
 def test_entropy_auroc_binned_matches_rankdata_reference() -> None:
