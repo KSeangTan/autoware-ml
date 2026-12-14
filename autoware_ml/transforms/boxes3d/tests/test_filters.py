@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+import unittest
 
 import pytest
 import torch
@@ -38,6 +39,7 @@ from autoware_ml.transforms.boxes3d.filters import (
     BBoxesAttributeFilter,
     BBoxesCameraVisibleFilter,
     BBoxesIgnoreIndexFilter,
+    BBoxesImageOverlapFilter,
     BBoxesMinPointsFilter,
     BBoxesPhysicalFilter,
     BBoxesPointCount,
@@ -467,6 +469,92 @@ def test_camera_visible_filter_can_drop_every_box_and_leaves_no_box_untouched() 
     filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
     assert len(filtered.detection3d_gt_bboxes_3d) == 0
     assert len(BBoxesCameraVisibleFilter()(filtered).detection3d_gt_bboxes_3d) == 0
+
+
+# The same object labelled twice, the second label 1 cm aside
+AHEAD_AGAIN = [10.0, 0.01, 0.0, 4.0, 2.0, 1.5, 0.0]
+# Twice as far and twice as large as AHEAD, so its 2D box in a camera at the origin is the same
+AHEAD_HIDDEN = [20.0, 0.0, 0.0, 8.0, 4.0, 3.0, 0.0]
+# Around AHEAD at the same depth, twice as wide and as high
+AROUND_AHEAD = [10.0, 0.0, 0.0, 4.0, 4.0, 3.0, 0.0]
+# Two boxes so near and large that the front camera clips both to the whole image
+FILLING = [3.0, 0.0, 0.0, 2.0, 8.0, 6.0, 0.0]
+FILLING_ASIDE = [3.0, -2.5, 0.0, 2.0, 8.0, 6.0, 0.0]
+
+
+class TestBBoxesImageOverlapFilter(unittest.TestCase):
+    """Tests of the filter of the boxes that lie inside another box in the images."""
+
+    def _kept(self, boxes: Sequence[Sequence[float]], cameras: torch.Tensor, **kwargs) -> list:
+        model_gt_sample = _with_cameras(_camera_boxes_sample(boxes), cameras)
+        filtered = BBoxesImageOverlapFilter(**kwargs)(model_gt_sample)
+        return filtered.detection3d_gt_bboxes_3d.bbox_labels.tolist()
+
+    def test_drops_the_later_box_of_a_repeated_label(self) -> None:
+        """
+        Input: A box, the same box 1 cm aside under another class index and a box elsewhere
+          in the image.
+        Expected: The second box is dropped, the first and the third stay.
+        """
+        elsewhere = [20.0, 3.0, 0.0, 4.0, 2.0, 1.5, 0.0]
+        self.assertEqual(self._kept([AHEAD, AHEAD_AGAIN, elsewhere], camera()[None]), [0, 2])
+
+    def test_drops_the_box_inside_another_box_whatever_their_order(self) -> None:
+        """
+        Input: A box and a box around it at the same depth, in both orders.
+        Expected: The inner box is dropped and the outer one stays.
+        """
+        self.assertEqual(self._kept([AHEAD, AROUND_AHEAD], camera()[None]), [1])
+        self.assertEqual(self._kept([AROUND_AHEAD, AHEAD], camera()[None]), [0])
+
+    def test_keeps_two_boxes_that_cover_half_of_each_other(self) -> None:
+        """
+        Input: Two boxes of the same size side by side, half of each inside the other.
+        Expected: Both stay.
+        """
+        aside = [10.0, 1.0, 0.0, 4.0, 2.0, 1.5, 0.0]
+        self.assertEqual(self._kept([AHEAD, aside], camera()[None]), [0, 1])
+
+    def test_drops_a_box_with_the_same_2d_box_at_another_depth(self) -> None:
+        """
+        Input: Two boxes with the same 2D box and centers 10 m apart along the line of sight.
+        Expected: The later box is dropped.
+        """
+        self.assertEqual(self._kept([AHEAD, AHEAD_HIDDEN], camera()[None]), [0])
+
+    def test_keeps_a_pair_that_differs_in_one_of_the_cameras_seeing_both(self) -> None:
+        """
+        Input: Two boxes the front camera clips to the whole image and a camera turned by
+          45 degrees sees apart.
+        Expected: The later box is dropped with the front camera alone and stays with both.
+        """
+        boxes = [FILLING, FILLING_ASIDE]
+        self.assertEqual(self._kept(boxes, camera()[None]), [0])
+        both_cameras = torch.stack([camera(), camera(yaw=torch.pi / 4)])
+        self.assertEqual(self._kept(boxes, both_cameras), [0, 1])
+
+    def test_leaves_a_sample_without_boxes_untouched(self) -> None:
+        """
+        Input: A sample with cameras and no box.
+        Expected: No box comes out.
+        """
+        self.assertEqual(self._kept([], camera()[None]), [])
+
+    def test_needs_the_images(self) -> None:
+        """
+        Input: A sample with a box and no camera.
+        Expected: A KeyError naming the camera images.
+        """
+        with self.assertRaisesRegex(KeyError, "camera_image_data"):
+            BBoxesImageOverlapFilter()(_camera_boxes_sample([AHEAD]))
+
+    def test_rejects_a_threshold_out_of_range(self) -> None:
+        """
+        Input: An overlap threshold of 1.
+        Expected: A ValueError naming the argument.
+        """
+        with self.assertRaisesRegex(ValueError, "overlap_threshold"):
+            BBoxesImageOverlapFilter(overlap_threshold=1.0)
 
 
 def test_camera_visible_filter_needs_the_images() -> None:

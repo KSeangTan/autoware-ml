@@ -32,7 +32,7 @@ from autoware_ml.transforms.base import BaseTransform
 from autoware_ml.types.geometry import Box2DFieldIndex
 
 
-def _project_camera(
+def project_boxes_onto_camera(
     corners: torch.Tensor,
     gravity_centers: torch.Tensor,
     gt_labels: torch.Tensor,
@@ -90,7 +90,7 @@ class LoadAnnotations2DFromBoxes3D(BaseTransform):
     """Project the 3D ground-truth boxes onto every camera as 2D annotations.
 
     The sample's Detection2DGTSample gets, for every camera, one Box2DFieldIndex row and one
-    label per box the camera sees, by the rule of ``_project_camera``. The center columns hold
+    label per box the camera sees, by the rule of ``project_boxes_onto_camera``. The center columns hold
     the projected gravity center, the only center the 3D boxes take.
     """
 
@@ -122,7 +122,7 @@ class LoadAnnotations2DFromBoxes3D(BaseTransform):
         corners, centers, labels = bboxes.corners, bboxes.center, bboxes.bbox_labels
         all_bboxes, all_labels = [], []
         for lidar2image in camera_image_data.lidar2images:
-            camera_bboxes, camera_labels = _project_camera(
+            camera_bboxes, camera_labels = project_boxes_onto_camera(
                 corners, centers, labels, lidar2image, image_size
             )
             all_bboxes.append(camera_bboxes)
