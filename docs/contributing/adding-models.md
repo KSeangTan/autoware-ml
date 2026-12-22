@@ -113,8 +113,10 @@ class MyModel(ModuleBaseModel):
    [Metrics](../framework/metrics.md).
 
 6. **Optimizer and scheduler** - Passed as factory functions to `ModuleBaseModel.__init__()`, marked
-   `_partial_: true` in the YAML config. Override `build_optimizer_groups()` to expose parameter
-   groups for `optimizer_group_overrides`.
+   `_partial_: true` in the YAML config. `optimizer_group_overrides` sets optimizer arguments per
+   module of the model, keyed by the path of the module, for example `backbone` or
+   `camera_network.img_backbone`. Override `build_optimizer_groups()` only for groups that are
+   not whole modules.
 
 7. **The data preprocessor comes from the builders** - `build_model()` instantiates the model
    with the `data_preprocessor` of the config as a keyword argument, so forward `**kwargs` to

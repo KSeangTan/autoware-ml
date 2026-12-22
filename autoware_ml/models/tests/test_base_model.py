@@ -38,10 +38,13 @@ from autoware_ml.types.dataset import SplitType
 class _PointSumModel(ModuleBaseModel):
     """Sum the points of the batch with one learned scale."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, optimizer_group_overrides: dict[str, dict[str, float]] | None = None
+    ) -> None:
         super().__init__(
             log_dict_configs=LogDictConfigs(prog_bar=False),
             data_preprocessor=DataPreprocessor(preprocessor_modules=[]),
+            optimizer_group_overrides=optimizer_group_overrides,
         )
         self.scale = torch.nn.Parameter(torch.ones(()))
 
@@ -59,6 +62,73 @@ class _PointSumModel(ModuleBaseModel):
     def decode_outputs(self, multi_task_batch_inputs: ModelBatchInputs, outputs: Any) -> Any:
         del multi_task_batch_inputs
         return outputs
+
+
+class _BackboneHeadModel(_PointSumModel):
+    """A model with a two-layer backbone and a head, for the optimizer groups."""
+
+    def __init__(
+        self, optimizer_group_overrides: dict[str, dict[str, float]] | None = None
+    ) -> None:
+        super().__init__(optimizer_group_overrides)
+        self.backbone = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.Linear(2, 2))
+        self.head = torch.nn.Linear(2, 1)
+        self.backbone[1].bias.requires_grad_(False)
+
+
+class TestBuildOptimizerGroups(unittest.TestCase):
+    """The optimizer groups follow the modules ``optimizer_group_overrides`` names."""
+
+    def test_a_named_module_is_a_group_and_the_rest_is_the_default_group(self) -> None:
+        """
+        Input: overrides naming the first backbone layer and the head.
+        Expected: a group per key in the order of the keys after ``default``, each holding the
+        parameters of its module, and ``default`` holding the others that train.
+        """
+        model = _BackboneHeadModel({"backbone.0": {"lr": 0.1}, "head": {"lr": 0.2}})
+
+        groups = model.build_optimizer_groups()
+
+        self.assertEqual(list(groups), ["default", "backbone.0", "head"])
+        self.assertEqual(
+            [id(p) for p in groups["backbone.0"]], [id(p) for p in model.backbone[0].parameters()]
+        )
+        self.assertEqual([id(p) for p in groups["head"]], [id(p) for p in model.head.parameters()])
+        # The scale and the weight of the second backbone layer, whose bias is frozen
+        self.assertEqual(
+            [id(p) for p in groups["default"]], [id(model.scale), id(model.backbone[1].weight)]
+        )
+
+    def test_a_model_without_named_modules_has_the_default_group_alone(self) -> None:
+        """
+        Input: a model without overrides and one that overrides ``default`` alone.
+        Expected: one group, ``default``, holding every parameter that trains.
+        """
+        for overrides in (None, {"default": {"weight_decay": 0.0}}):
+            with self.subTest(overrides=overrides):
+                model = _BackboneHeadModel(overrides)
+
+                groups = model.build_optimizer_groups()
+
+                self.assertEqual(list(groups), ["default"])
+                self.assertEqual(
+                    len(groups["default"]),
+                    len([p for p in model.parameters() if p.requires_grad]),
+                )
+
+    def test_an_unknown_or_an_overlapping_module_is_refused(self) -> None:
+        """
+        Input: overrides naming a module the model does not have, and overrides naming the
+        backbone together with one of its layers.
+        Expected: a ValueError naming the key for each.
+        """
+        unknown = _BackboneHeadModel({"neck": {"lr": 0.1}})
+        overlapping = _BackboneHeadModel({"backbone": {"lr": 0.1}, "backbone.0": {"lr": 0.2}})
+
+        with self.assertRaisesRegex(ValueError, "'neck', which is not a module"):
+            unknown.build_optimizer_groups()
+        with self.assertRaisesRegex(ValueError, "'backbone.0', whose parameters are already"):
+            overlapping.build_optimizer_groups()
 
 
 class _StreamingModel(_PointSumModel):

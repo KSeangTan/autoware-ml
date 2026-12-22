@@ -12,10 +12,11 @@ num_workers: 8
 experiment_group_name: sparse4d/${database.version}/t4dataset
 experiment_name: r50_fpn_480x640_b8_24e_t4dataset_122m
 
-# The pretrained image backbone trains at a tenth of the learning rate of the head
-image_backbone_lr_scale: 0.1
-
 model:
+  # The pretrained image backbone trains at a tenth of the learning rate of the head
+  optimizer_group_overrides:
+    camera_network.img_backbone:
+      lr_scale: 0.1
   bbox_head:
     image:
       # The cameras of a T4 frame fire some tens of milliseconds off its lidar sweep

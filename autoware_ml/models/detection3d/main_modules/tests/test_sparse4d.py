@@ -93,6 +93,7 @@ def _detector(
     auxiliary_2d_head: FocalHead2D | None = None,
     time_offset_embed: str | None = None,
     camera_network: Sparse4DCamera | None = None,
+    optimizer_group_overrides: dict[str, dict[str, float]] | None = None,
 ) -> Sparse4DDetectionModel:
     """A small camera detector over the two cameras of the image fixtures."""
     torch.manual_seed(0)
@@ -107,7 +108,7 @@ def _detector(
         log_dict_configs=LogDictConfigs(on_step=False, on_epoch=True, prog_bar=False),
         auxiliary_2d_head=auxiliary_2d_head,
         optimizer=partial(torch.optim.AdamW, lr=1.0e-3),
-        optimizer_group_overrides={"img_backbone": {"lr_scale": 0.1}},
+        optimizer_group_overrides=optimizer_group_overrides,
     )
     # Outside a trainer there is nothing to log to
     model.log_dict = Mock()
@@ -209,24 +210,32 @@ class TestSparse4DDetectionModel(unittest.TestCase):
 
         self.assertEqual(model.bbox_head.instance_bank.lane_continues.tolist(), [False])
 
-    def test_the_image_backbone_and_neck_have_optimizer_groups_of_their_own(self) -> None:
+    def test_optimizer_groups_follow_the_modules_the_overrides_name(self) -> None:
         """
-        Input: a detector whose image backbone trains at a tenth of the learning rate.
-        Expected: the groups default, img_backbone and img_neck cover every parameter once,
-          and the backbone group has a tenth of the learning rate.
+        Input: a detector whose overrides train the image backbone at a tenth of the learning
+          rate.
+        Expected: the groups default and camera_network.img_backbone cover every parameter
+          once, the backbone group holds the backbone alone and has a tenth of the learning
+          rate.
         """
-        model = _detector()
+        model = _detector(
+            optimizer_group_overrides={"camera_network.img_backbone": {"lr_scale": 0.1}}
+        )
 
         groups = model.build_optimizer_groups()
         optimizer = model.configure_optimizers()
         optimizer = optimizer["optimizer"] if isinstance(optimizer, dict) else optimizer
 
-        self.assertEqual(list(groups), ["default", "img_backbone", "img_neck"])
+        self.assertEqual(list(groups), ["default", "camera_network.img_backbone"])
+        backbone = list(model.camera_network.img_backbone.parameters())
+        self.assertEqual(
+            [id(p) for p in groups["camera_network.img_backbone"]], [id(p) for p in backbone]
+        )
         grouped = sum(len(parameters) for parameters in groups.values())
         self.assertEqual(grouped, len([p for p in model.parameters() if p.requires_grad]))
-        rates = sorted(group["lr"] for group in optimizer.param_groups)
-        self.assertAlmostEqual(rates[0], 1.0e-4)
-        self.assertAlmostEqual(rates[-1], 1.0e-3)
+        rates = [group["lr"] for group in optimizer.param_groups]
+        self.assertAlmostEqual(rates[0], 1.0e-3)
+        self.assertAlmostEqual(rates[1], 1.0e-4)
 
     def test_auxiliary_2d_head_trains_the_image_features(self) -> None:
         """

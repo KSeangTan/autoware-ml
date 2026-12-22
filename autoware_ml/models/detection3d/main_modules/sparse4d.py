@@ -93,9 +93,10 @@ class Sparse4DDetectionModel(ModuleBaseModel):
                 it. Its classes are those of ``bbox_head``, in the same order.
             optimizer: Optimizer factory.
             scheduler: Scheduler factory.
-            optimizer_group_overrides: Optimizer overrides keyed by optimizer group name, see
-                :meth:`build_optimizer_groups`. ``{"img_backbone": {"lr_scale": 0.1}}`` trains
-                the image backbone at a tenth of the learning rate of the optimizer.
+            optimizer_group_overrides: Optimizer overrides keyed by the path of a module of
+                the model, see ``ModuleBaseModel.build_optimizer_groups``.
+                ``{"camera_network.img_backbone": {"lr_scale": 0.1}}`` trains the image
+                backbone at a tenth of the learning rate of the optimizer.
             scheduler_config: Lightning scheduler metadata such as ``interval``.
             metric_suites: Detection metric suites accumulated during validation and test.
 
@@ -135,22 +136,6 @@ class Sparse4DDetectionModel(ModuleBaseModel):
         self.camera_network = camera_network
         self.bbox_head = bbox_head
         self.auxiliary_2d_head = auxiliary_2d_head
-
-    def build_optimizer_groups(self) -> dict[str, list[torch.nn.Parameter]]:
-        """Split the parameters into the image backbone, the image neck and the rest.
-
-        A pretrained image backbone and neck usually train slower than the head, so each has a
-        group of its own, ``img_backbone`` and ``img_neck``, for ``optimizer_group_overrides``
-        to slow down.
-
-        Returns:
-            The trainable parameters of every group, ``default`` holding the rest of the model.
-        """
-        img_backbone = [p for p in self.camera_network.img_backbone.parameters() if p.requires_grad]
-        img_neck = [p for p in self.camera_network.img_neck.parameters() if p.requires_grad]
-        grouped = {id(p) for p in img_backbone + img_neck}
-        default = [p for p in self.parameters() if p.requires_grad and id(p) not in grouped]
-        return {"default": default, "img_backbone": img_backbone, "img_neck": img_neck}
 
     def reset_streams(self) -> None:
         """Forget the temporal state of every lane, so the next frame of a lane starts a stream.

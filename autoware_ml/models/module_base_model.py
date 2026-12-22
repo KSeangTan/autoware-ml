@@ -115,8 +115,9 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
             data_preprocessor: Data preprocessor to preprocess input batches.
             optimizer: Callable that returns an optimizer when given model parameters.
             scheduler: Callable that returns a scheduler when given the optimizer.
-            optimizer_group_overrides: Optional optimizer overrides keyed by
-                model-defined optimizer group name.
+            optimizer_group_overrides: Optional optimizer overrides keyed by optimizer group
+                name, see :meth:`build_optimizer_groups`. The groups of a model that does not
+                override that hook are the modules the keys name by their path.
             scheduler_config: Optional Lightning scheduler metadata such as
                 ``interval`` or ``monitor``.
             metric_suites: Metric suites accumulated during validation and test. Empty
@@ -224,17 +225,44 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
         """
 
     def build_optimizer_groups(self) -> Mapping[str, Sequence[torch.nn.Parameter]]:
-        """Return structural optimizer groups for the model.
+        """Split the parameters into the modules ``optimizer_group_overrides`` names and the rest.
 
-        Models that do not need custom grouping use a single ``default`` group.
-        Models with optimizer-group-specific tuning can override this hook.
+        Every key of ``optimizer_group_overrides`` other than ``default`` is the path of a module
+        of the model, for example ``camera_network.img_backbone``, and becomes a group holding
+        the parameters of that module. A model without overrides has the ``default`` group
+        alone. Models whose groups are not whole modules override this hook.
 
         Returns:
-            Mapping from optimizer group names to parameter sequences.
+            The trainable parameters of every group, ``default`` holding those no override names.
+
+        Raises:
+            ValueError: If a key is not the path of a module of the model, or if two keys name
+                modules that share parameters.
         """
-        return {
-            "default": [parameter for parameter in self.parameters() if parameter.requires_grad]
-        }
+        groups: dict[str, list[torch.nn.Parameter]] = {"default": []}
+        grouped: set[int] = set()
+        for name in self.optimizer_group_overrides or {}:
+            if name == "default":
+                continue
+            try:
+                module = self.get_submodule(name)
+            except AttributeError as error:
+                raise ValueError(
+                    f"optimizer_group_overrides names '{name}', which is not a module of the "
+                    f"model. Name a module by its path, for example backbone or neck.fpn."
+                ) from error
+            parameters = [p for p in module.parameters() if p.requires_grad]
+            if any(id(p) in grouped for p in parameters):
+                raise ValueError(
+                    f"optimizer_group_overrides names '{name}', whose parameters are already in "
+                    f"another group. The modules of two groups must not overlap."
+                )
+            grouped.update(id(p) for p in parameters)
+            groups[name] = parameters
+        groups["default"] = [
+            p for p in self.parameters() if p.requires_grad and id(p) not in grouped
+        ]
+        return groups
 
     @abstractmethod
     def forward(self, multi_task_batch_inputs: ModelBatchInputs) -> ModelOutputs:

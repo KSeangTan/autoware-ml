@@ -26,12 +26,6 @@ min_observed_points: ???
 image_strides: [4, 8, 16, 32]
 image_channels: 256
 
-# Learning rate of the image backbone and of the image neck as a fraction of `optimizer.lr`.
-# Below 1.0 the pretrained image features train slower than the head, 1.0 trains them alike.
-# The scheduler warms up and decays every group from its own learning rate.
-image_backbone_lr_scale: 1.0
-image_neck_lr_scale: 1.0
-
 optimizer:
   _target_: torch.optim.AdamW
   _partial_: true
@@ -97,11 +91,11 @@ model:
     prog_bar: true
     sync_dist: true
 
-  optimizer_group_overrides:
-    img_backbone:
-      lr_scale: ${image_backbone_lr_scale}
-    img_neck:
-      lr_scale: ${image_neck_lr_scale}
+  # Optimizer settings per module of the model, keyed by the path of the module, for example
+  # `camera_network.img_backbone`. `default` is every parameter no key names. `lr_scale` trains
+  # a group at that fraction of `optimizer.lr` and `lr` at that learning rate. The scheduler
+  # warms up and decays every group from its own learning rate.
+  optimizer_group_overrides: {}
 
   camera_network:
     _target_: autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera.Sparse4DCamera
