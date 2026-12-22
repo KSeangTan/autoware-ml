@@ -162,16 +162,8 @@ class Sparse4DDecoderBlock(nn.Module):
             The updated instance features and the refinement of the anchors.
 
         Raises:
-            ValueError: If the block is not given exactly the sources it samples.
+            ValueError: If the block is not given the sources of a sampling it holds.
         """
-        if (self.bev_deformable is None) != (bev_sources is None):
-            raise ValueError(
-                "The block is given the lidar sources exactly when it samples the lidar features."
-            )
-        if (self.image_deformable is None) != (image_sources is None):
-            raise ValueError(
-                "The block is given the image sources exactly when it samples the camera images."
-            )
         # An attending block holds all four, a type checker narrows each on its own
         if (
             self.temp_gnn is not None
@@ -191,10 +183,14 @@ class Sparse4DDecoderBlock(nn.Module):
                 )
             )
         if self.bev_deformable is not None:
+            if bev_sources is None:
+                raise ValueError("The block samples the lidar features, it needs the bev_sources.")
             instance_feature = self.bev_deformable(
                 instance_feature, anchor, anchor_embed, bev_sources
             )
         if self.image_deformable is not None:
+            if image_sources is None:
+                raise ValueError("The block samples the camera images, it needs the image_sources.")
             instance_feature = self.image_deformable(
                 instance_feature, anchor, anchor_embed, image_sources
             )
