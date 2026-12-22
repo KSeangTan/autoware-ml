@@ -14,16 +14,20 @@
 
 """Image block of the Sparse4D decoder, the deformable aggregation over the camera pyramids.
 
-The block reads the image features of a frame and nothing of its lidar features, which the
-lidar block of the decoder reads. The two blocks share the instance features alone.
+The sampling of a decoder block of the Sparse4D head over the image pyramid of the cameras, in
+the place of the sparse voxel sampling of a lidar head.
 """
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
+from jaxtyping import Bool, Float
+from pydantic import BaseModel, ConfigDict, Field
 
-from autoware_ml.models.detection3d.heads.sparse4d.sampling_weights import keypoint_dropout
+from autoware_ml.models.detection3d.heads.sparse4d.deformable_aggregation import _keypoint_dropout
+from autoware_ml.models.detection3d.heads.sparse4d.keypoints import SparseBox3DKeyPointsGenerator
+from autoware_ml.models.detection3d.task_modules.bbox_coders import NormalizedBox3DChannel
 from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import (
     ImageFeatures,
     image_deformable_aggregation,
@@ -39,6 +43,30 @@ MAX_SCALED_TIME_OFFSET = 2.0
 # How the sampling weights read the time offset of a camera: an encoder of its own, or one more
 # input of the encoder of the projection
 TIME_OFFSET_EMBEDS = ("standalone", "mix")
+
+
+class Sparse4DImageConfig(BaseModel):
+    """Settings of the image sampling of a Sparse4D head, see :class:`ImageDeformableAggregation`.
+
+    Attributes:
+        strides: Strides of the image pyramid the blocks sample, from the finest.
+        channels: Feature dimension of the image pyramid.
+        camera_embed: Whether the weights of a camera read an embedding of its projection.
+        time_offset_embed: How the weights of a camera read the time of its image against the
+            time of the frame: ``standalone``, ``mix`` or None to leave the offset out.
+        time_offset_scale: Seconds the time offset is divided by before it is encoded.
+        time_offset_shift: Whether the keypoints of an anchor move in every camera by its
+            velocity times the time offset of the camera.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    strides: tuple[int, ...] = Field(min_length=1)
+    channels: int = Field(gt=0)
+    camera_embed: bool = True
+    time_offset_embed: str | None = None
+    time_offset_scale: float = Field(default=0.1, gt=0.0)
+    time_offset_shift: bool = False
 
 
 def _embedding_encoder(in_dims: int, embed_dims: int) -> nn.Sequential:
@@ -80,9 +108,9 @@ class ImageDeformableAggregation(nn.Module):
     of an anchor move in every camera by the velocity of the anchor times the offset of that
     camera, to where the object is when the camera takes its image. ``lidar2image`` holds the
     motion of the ego vehicle between the two times and not the motion of the object. The shift
-    is of this block alone: the anchor stays at the time of the lidar frame, where the lidar
-    block samples it and the boxes are labeled. The velocity is detached, the box loss trains
-    it and the samples of the images do not.
+    is of the sampling alone: the anchor stays at the time of the frame, where the boxes are
+    labeled. The velocity is detached, the box loss trains it and the samples of the images do
+    not.
 
     The samples are aggregated by :func:`image_deformable_aggregation`, on CUDA the kernel of
     Sparse4D over the flattened maps of every camera and stride.
@@ -100,7 +128,7 @@ class ImageDeformableAggregation(nn.Module):
         image_channels: int,
         num_groups: int,
         num_levels: int,
-        kps_generator: nn.Module,
+        kps_generator: SparseBox3DKeyPointsGenerator,
         proj_drop: float = 0.0,
         attn_drop: float = 0.0,
         camera_embed: bool = True,
@@ -115,8 +143,7 @@ class ImageDeformableAggregation(nn.Module):
             image_channels: Feature dimension of the image pyramid.
             num_groups: Number of feature groups sharing one weight.
             num_levels: Number of strides of the pyramid.
-            kps_generator: Keypoint generator of the block, its own and not the one of the
-                lidar block.
+            kps_generator: Keypoint generator of the block.
             proj_drop: Dropout on the output projection.
             attn_drop: Probability of dropping whole samples in training.
             camera_embed: Whether the weights of a camera read an embedding of its projection.
@@ -127,14 +154,12 @@ class ImageDeformableAggregation(nn.Module):
             time_offset_scale: Seconds the time offset is divided by before it is encoded, the
                 frame period puts the usual offsets within one.
             time_offset_shift: Whether the keypoints of an anchor move in every camera by its
-                velocity times the time offset of the camera. Needs a keypoint generator with
-                the ``velocity`` of the anchors.
+                velocity times the time offset of the camera.
 
         Raises:
             ValueError: If the image channels do not split into the groups, without a level,
                 if the time offset scale is not positive, for an unknown ``time_offset_embed``
-                for ``mix`` without the camera embedding it mixes into, or for
-                ``time_offset_shift`` with a keypoint generator that has no velocity.
+                or for ``mix`` without the camera embedding it mixes into.
         """
         super().__init__()
         if image_channels % num_groups != 0:
@@ -153,11 +178,6 @@ class ImageDeformableAggregation(nn.Module):
             raise ValueError(
                 "time_offset_embed mix appends the time offset to the camera embedding, set "
                 "camera_embed."
-            )
-        if time_offset_shift and not hasattr(kps_generator, "velocity"):
-            raise ValueError(
-                "time_offset_shift moves the keypoints by the velocity of the anchors, the "
-                f"keypoint generator {type(kps_generator).__name__} has none."
             )
         self.num_groups = num_groups
         self.num_levels = num_levels
@@ -181,11 +201,11 @@ class ImageDeformableAggregation(nn.Module):
 
     def forward(
         self,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        anchor_embed: torch.Tensor,
+        instance_feature: Float[torch.Tensor, "batch_size num_queries embed_dims"],
+        anchor: Float[torch.Tensor, "batch_size num_queries anchor_dim"],
+        anchor_embed: Float[torch.Tensor, "batch_size num_queries embed_dims"],
         image_features: ImageFeatures,
-    ) -> torch.Tensor:
+    ) -> Float[torch.Tensor, "batch_size num_queries embed_dims"]:
         """Aggregate the image features of the cameras into the instance features.
 
         Args:
@@ -228,7 +248,11 @@ class ImageDeformableAggregation(nn.Module):
         features = features.to(instance_feature.dtype)
         return instance_feature + self.proj_drop(self.output_proj(features))
 
-    def _camera_shifts(self, anchor: torch.Tensor, image_features: ImageFeatures) -> torch.Tensor:
+    def _camera_shifts(
+        self,
+        anchor: Float[torch.Tensor, "batch_size num_queries anchor_dim"],
+        image_features: ImageFeatures,
+    ) -> Float[torch.Tensor, "batch_size num_cams num_queries 3"]:
         """Displacement of every anchor between the lidar frame and the image of every camera.
 
         Args:
@@ -239,13 +263,20 @@ class ImageDeformableAggregation(nn.Module):
             The displacements ``(B, V, N, 3)`` in meters: the velocity of the anchor, detached,
             times the time offset of the camera, clamped as the embedding clamps it.
         """
-        velocity = self.kps_generator.velocity(anchor).detach()
+        # The anchors carry no vertical velocity
+        planar = anchor[
+            ..., NormalizedBox3DChannel.VELOCITY_X : NormalizedBox3DChannel.VELOCITY_Y + 1
+        ]
+        velocity = torch.cat([planar, torch.zeros_like(planar[..., :1])], dim=-1).float().detach()
         offsets = self._scaled_time_offsets(image_features) * self.time_offset_scale
         return velocity[:, None] * offsets[:, :, None].to(velocity.dtype)
 
     def _weights(
-        self, query: torch.Tensor, image_features: ImageFeatures, visible: torch.Tensor
-    ) -> torch.Tensor:
+        self,
+        query: Float[torch.Tensor, "batch_size num_queries embed_dims"],
+        image_features: ImageFeatures,
+        visible: Bool[torch.Tensor, "batch_size num_cams num_queries num_points"],
+    ) -> Float[torch.Tensor, "batch_size num_queries num_cams num_levels num_points num_groups"]:
         """Weights of every sample ``(B, N, V, L, P, G)``, normalized over the seen samples.
 
         Args:
@@ -278,10 +309,12 @@ class ImageDeformableAggregation(nn.Module):
         seen = visible.permute(0, 2, 1, 3)[:, :, :, None, :, None]
         logits = logits.masked_fill(~seen, torch.finfo(logits.dtype).min)
         weights = logits.flatten(2, 4).softmax(dim=2) * seen.expand_as(logits).flatten(2, 4)
-        weights = keypoint_dropout(weights, self.attn_drop, self.training)
+        weights = _keypoint_dropout(weights, self.attn_drop, self.training)
         return weights.reshape(logits.shape)
 
-    def _scaled_time_offsets(self, image_features: ImageFeatures) -> torch.Tensor:
+    def _scaled_time_offsets(
+        self, image_features: ImageFeatures
+    ) -> Float[torch.Tensor, "batch_size num_cams 1"]:
         """Time offset of every camera as the input of an encoder ``(B, V, 1)``, in float32.
 
         Args:

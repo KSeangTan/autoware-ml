@@ -1,27 +1,36 @@
 # @package _global_
-# Temporal Sparse4D detection on the BEV map of the BEVFusion lidar network.
+# Temporal camera Sparse4D detection. The image backbone and neck keep one map per stride, and
+# every decoder block of the head projects the keypoints of its anchors into every camera and
+# samples every stride there, the deformable aggregation of Sparse4D.
 defaults:
   - /tasks/default_task
   - _self_
 
 database: ???
 point_cloud_range: ???
-voxel_size: ???
-# BEV downsampling factor between the voxel grid and the map the head samples.
-out_size_factor: ???
-max_num_points: 32
-max_voxels: 120000
-eval_max_voxels: 160000
+# Network input size [height, width] every camera image is resized and cropped to.
+image_size: ???
+# Cameras in the order the model takes them, read by the datasets.
+camera_names: ???
 
-num_anchor: 900
-# Metric cell size of the neck map the head samples, voxel_size times out_size_factor.
-bev_cell_size: ???
+# Anchors and queries of the detection head.
+num_anchor: ???
+# Score from which a query keeps its instance in a temporal slot in training and starts a track
+# at inference.
+track_birth_score: ???
+# Points a box needs in one frame for the head to supervise it and the temporal suites to count
+# it.
+min_observed_points: ???
 
-# K-means settings of autoware_ml/scripts/generate_anchors.py
-anchors:
-  max_samples: 200000
-  iterations: 25
-  seed: 3407
+# Strides of the neck maps against the images, from the finest
+image_strides: [4, 8, 16, 32]
+image_channels: 256
+
+# Learning rate of the image backbone and of the image neck as a fraction of `optimizer.lr`.
+# Below 1.0 the pretrained image features train slower than the head, 1.0 trains them alike.
+# The scheduler warms up and decays every group from its own learning rate.
+image_backbone_lr_scale: 1.0
+image_neck_lr_scale: 1.0
 
 optimizer:
   _target_: torch.optim.AdamW
@@ -29,69 +38,57 @@ optimizer:
   lr: 1.0e-4
   weight_decay: 0.01
 
+# Preprocessing, not model: the images are served in [0, 1], these are the ImageNet statistics
+# in that range.
 data_preprocessor:
   preprocessor_modules:
-    - _target_: autoware_ml.preprocessing.detection3d.point_pillar_preprocessor.PointPillarPreprocessor
-      voxel_size: ${voxel_size}
-      point_cloud_range: ${point_cloud_range}
-      max_num_points: ${max_num_points}
-      max_voxels: ${max_voxels}
-      eval_max_voxels: ${eval_max_voxels}
+    - _target_: autoware_ml.preprocessing.camera.normalize.BatchNormalizeImages
+      mean: [0.485, 0.456, 0.406]
+      std: [0.229, 0.224, 0.225]
 
 trainer:
   max_epochs: ???
   precision: 32-true
   gradient_clip_val: 5.0
   gradient_clip_algorithm: norm
-  # Every rank streams the frames of a few scenes, the batch statistics of one rank follow
-  # those scenes. The lidar network normalizes over the frames of all ranks instead.
-  sync_batchnorm: true
 
-# A summary forward pass would feed one frame out of its stream to the instance bank, so the
-# model summary lists the modules without FLOPs.
 callbacks:
+  # A summary forward pass would feed the instance bank one frame outside its stream, so the
+  # summary lists the modules without FLOPs.
   model_summary_example_input: null
   model_checkpoint:
     monitor: val/det3d/mAP
     mode: max
-  early_stopping:
-    monitor: val/det3d/mAP
-    patience: 20
-    mode: max
+  # Trained for a fixed number of epochs.
+  early_stopping: null
+  # Anchors of the training data, built into the cache before the first training. Weights and
+  # a resumed checkpoint carry them.
+  anchor_filling:
+    _target_: autoware_ml.callbacks.anchor_filling.AnchorFilling
+    cache_path: ${cache_root_path}/anchors
+    resume_checkpoint: ${oc.select:resume_checkpoint,null}
+    builders:
+      # K-means anchors of the training boxes
+      bbox_head.instance_bank.anchor:
+        _target_: autoware_ml.anchors.boxes.KMeansBoxAnchorBuilder
+        taxonomy: ${taxonomy.detection3d}
+        num_anchors: ${num_anchor}
+        point_cloud_range: ${point_cloud_range}
+        max_samples: 200000
+        iterations: 25
+        seed: 3407
 
-# The graph takes the voxels of one frame like bevfusion_lidar, then the instance bank state of
-# the last frame, and returns the frame outputs with the state of the next one.
+# The export graph of the camera branch is not written yet
 deploy:
   onnx:
-    enabled: true
-    opset_version: 17
-    dynamo: false
-    do_constant_folding: false
-    modules:
-      sparse4d_lidar:
-        metainfo:
-          class_names: ${taxonomy.detection3d.class_names}
-          point_cloud_range: ${point_cloud_range}
-          voxel_size: ${voxel_size}
-          box_layout: [x, y, z, ln_l, ln_w, ln_h, sin_yaw, cos_yaw, vx, vy]
-          quality_layout: [centerness, yawness]
-          num_anchor: ${num_anchor}
-          embed_dims: ${model.bbox_head.embed_dims}
-          num_output: ${model.bbox_head.num_output}
-          num_temp_instances: ${model.bbox_head.num_temp_instances}
-          default_time_interval: ${model.bbox_head.default_time_interval}
-          min_time_interval: ${model.bbox_head.min_time_interval}
-          max_time_interval: ${model.bbox_head.max_time_interval}
-          confidence_decay: ${model.bbox_head.confidence_decay}
-          track_birth_score: ${model.bbox_head.track_birth_score}
-          nms_groups: ${model.bbox_head.nms_group_configs}
+    enabled: false
   tensorrt:
     enabled: false
 
 model:
   _target_: autoware_ml.models.detection3d.main_modules.sparse4d.Sparse4DDetectionModel
   _convert_: all
-  metrics: ${metrics}
+  metric_suites: ${metric_suites}
   log_dict_configs:
     _target_: autoware_ml.models.module_base_model.LogDictConfigs
     _convert_: all
@@ -100,48 +97,29 @@ model:
     prog_bar: true
     sync_dist: true
 
-  # Lidar branch: voxel encoder -> sparse middle encoder -> BEV backbone and neck, the BEVFusion
-  # lidar network reading single frames without a time lag.
-  lidar_network:
-    _target_: autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_lidar.Sparse4DLidar
-    pts_voxel_encoder:
-      _target_: autoware_ml.models.detection3d.encoders.voxel.HardSimpleVoxelSinCosEncoder
-      in_channels: 4
-      # Normalization ranges for (x, y, z, intensity), the loader scales the intensity to [0, 1].
-      min_norm_values:
-        - ${point_cloud_range.0}
-        - ${point_cloud_range.1}
-        - ${point_cloud_range.2}
-        - 0.0
-      max_norm_values:
-        - ${point_cloud_range.3}
-        - ${point_cloud_range.4}
-        - ${point_cloud_range.5}
-        - 1.0
-    pts_middle_encoder:
-      _target_: autoware_ml.models.detection3d.encoders.sparse.sparse_encoder.SparseEncoder
-      # The sin/cos encoder emits 2 * in_channels ** 2 features.
-      in_channels: 32
-      sparse_shape: ???
-      output_channels: 128
-      dense_output_shapes: ???
-    pts_backbone:
-      _target_: autoware_ml.models.detection3d.backbones.second.SECONDBackbone
-      in_channels: 256
-      out_channels: [128, 256]
-      layer_nums: [5, 5]
-      layer_strides: [1, 2]
-      activation_checkpointing: false
-    # The neck map carries the embed_dims of the head, which samples it as it is.
-    pts_neck:
-      _target_: autoware_ml.models.detection3d.necks.second_fpn.SECONDFPN
-      in_channels: [128, 256]
-      out_channels: [128, 128]
-      upsample_strides: [1, 2]
-      activation_checkpointing: false
+  optimizer_group_overrides:
+    img_backbone:
+      lr_scale: ${image_backbone_lr_scale}
+    img_neck:
+      lr_scale: ${image_neck_lr_scale}
 
-  # No camera branch by default, base_image.yaml adds one with the image blocks of the head.
-  camera_network: null
+  camera_network:
+    _target_: autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera.Sparse4DCamera
+    img_backbone:
+      _target_: autoware_ml.models.common.backbones.resnet.ResNet50MultiScale
+      in_channels: 3
+      out_indices: [0, 1, 2, 3]
+      weights: IMAGENET1K_V1
+    img_neck:
+      _target_: autoware_ml.models.common.necks.fpn.FPN
+      in_channels: [256, 512, 1024, 2048]
+      out_channels: ${image_channels}
+      num_outs: 4
+    feature_strides: ${image_strides}
+    # Checkpoint holding the image backbone and neck to start from, the camera branch of
+    # another detector. It replaces the weights the backbone loads on its own, null keeps them.
+    weights: null
+
   # The experiments that train the auxiliary 2D head of the camera branch compose
   # focal2d_head.yaml.
   auxiliary_2d_head: null
@@ -149,50 +127,80 @@ model:
   bbox_head:
     _target_: autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head.Sparse4DHead
     num_classes: ${class_count:${taxonomy.detection3d.class_names}}
-    class_names: ${taxonomy.detection3d.class_names}
     embed_dims: 256
-    anchor_file: ???
-    num_anchor: ${num_anchor}
-    point_cloud_range: ${point_cloud_range}
-    # The head samples no sparse voxels, the grid and the strides only size its voxel lookup.
-    grid_size: ${voxel_size.0}
-    feature_strides:
-      - ${out_size_factor}
-    # The keypoints sample the neck map, placed on the voxel grid with its cell size.
-    lidar_sampling: bev
-    bev_cell_size: ${bev_cell_size}
-    bev_channels: 256
-    # One 3x3 convolution, batch normalization and ReLU refine the neck map before the decoder
-    # blocks read it, the shared block of the TransFusion head.
-    use_shared_block: false
-    num_decoder: 6
-    num_heads: 8
-    num_groups: 8
-    feedforward_channels: 1024
-    dropout: 0.1
-    num_learnable_pts: 6
-    attn_drop: 0.15
-    reg_weights: [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
-    match_reg_weights: [2.0, 2.0, 2.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
-    cls_cost_weight: 2.0
-    box_cost_weight: 0.25
-    loss_cls_weight: 2.0
-    loss_box_weight: 0.25
-    loss_cns_weight: 1.0
-    loss_yns_weight: 1.0
-    cls_threshold_to_reg: 0.05
-    num_output: 300
-    nms_group_configs: null
-    num_temp_instances: 0
-    dn_query_budget: 0
+    instance_bank:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.banks.instance_bank.InstanceBank
+      num_anchor: ${num_anchor}
+      embed_dims: ${model.bbox_head.embed_dims}
+      # Anchors trained with the head, filled by the anchor_filling callback
+      anchor:
+        _target_: autoware_ml.models.common.anchors.Anchors
+        shape: ["${num_anchor}", 10]
+        trainable: true
+      num_temp_instances: ???
+      # Frame gaps in seconds: the gap assumed without history and the range that keeps the
+      # memory of the last frame, whose confidence decays per second
+      default_time_interval: 0.1
+      min_time_interval: 0.05
+      max_time_interval: 2.0
+      confidence_decay: 0.36
+    tracking:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head.Sparse4DTrackingConfig
+      track_birth_score: ${track_birth_score}
+      min_observed_points: ${min_observed_points}
+    assigner:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.assigner.Sparse4DAssigner
+      cls_cost_weight: 2.0
+      box_cost_weight: 0.25
+      match_reg_weights: [2.0, 2.0, 2.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+    criterion:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.criterion.Sparse4DCriterion
+      reg_weights: [2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+      loss_cls_weight: 2.0
+      loss_box_weight: 0.25
+      loss_cns_weight: 1.0
+      loss_yns_weight: 1.0
+      cls_threshold_to_reg: 0.05
+    decoder:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.decoders.decoder.Sparse4DDecoderConfig
+      num_decoder: 6
+      num_heads: 8
+      num_groups: 8
+      feedforward_channels: 1024
+      dropout: 0.1
+      num_learnable_pts: 6
+      attn_drop: 0.15
+    num_output: ???
+    denoising:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.ground_truth_encoders.denoising.DenoisingQueryGenerator
+      query_budget: ???
+    # The decoder blocks sample the image pyramid of the camera branch
+    image:
+      _target_: autoware_ml.models.detection3d.heads.sparse4d.image_aggregation.Sparse4DImageConfig
+      strides: ${image_strides}
+      channels: ${image_channels}
+      # The sampling weights of a camera read an embedding of its projection
+      camera_embed: true
+      # How the sampling weights of a camera read the time of its image against the frame:
+      #   standalone: an encoder of its own, like the one of the projection, added to its embedding
+      #   mix: the offset is appended to the projection, one encoder embeds the two together
+      #   null: the offset is not used
+      # The offset is divided by time_offset_scale seconds, the frame period, before it is
+      # encoded.
+      time_offset_embed: null
+      time_offset_scale: 0.1
+      # Whether the keypoints of an anchor move in every camera by its velocity times the time
+      # offset of the camera, to where the object is in that image. The anchor itself stays at
+      # the time of the frame.
+      time_offset_shift: false
 
   optimizer: ${optimizer}
   # Warmup and decay are spread over the optimizer steps of the run.
   scheduler:
     _target_: autoware_ml.utils.schedulers.cyclic_cosine_annealing.StepCyclicCosineAnnealingLR
     _partial_: true
+    max_epochs: ${trainer.max_epochs}
     warmup_epochs: ???
-    decay_epochs: ???
     max_lr_factor: 2.0
     min_lr_factor: 0.0001
   scheduler_config:

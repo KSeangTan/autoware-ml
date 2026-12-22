@@ -73,10 +73,15 @@ class MyModel(ModuleBaseModel):
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs
     ) -> ModelPredictions:
-        probs = torch.softmax(outputs.segmentation3d().logits, dim=1)
+        points = multi_task_batch_inputs.multi_task_gt_batch.point_cloud_gt_batch.points
+        # The metrics decode outside autocast, where the softmax would keep half precision.
+        probs = torch.softmax(outputs.segmentation3d().logits, dim=1, dtype=torch.float32)
         return ModelPredictions(
             segmentation3d_predictions=Segmentation3DPredictions(
-                pred_labels=probs.argmax(dim=1), pred_probs=probs
+                pred_labels=probs.argmax(dim=1),
+                pred_probs=probs,
+                # This model predicts for every point of the batch.
+                point_mask=torch.ones(points.shape[0], dtype=torch.bool, device=points.device),
             )
         )
 ```
@@ -101,8 +106,10 @@ class MyModel(ModuleBaseModel):
    the model predicts, and `decode_outputs()` returns a `ModelPredictions` for the predict
    step. A task the model does not predict stays unset.
 
-5. **Metrics read `build_eval_output()`** - At validation and test the mixin feeds the typed
-   `EvalOutput` it returns into every attached metric suite, see
+5. **Metrics read the predictions** - At validation and test `build_eval_output()` decodes the
+   outputs with `decode_outputs()` and pairs the predictions with the ground truth, and the
+   typed `EvalOutput` goes into every attached metric suite. The default pairs the 3D detection
+   and 3D segmentation predictions, so most models do not override it, see
    [Metrics](../framework/metrics.md).
 
 6. **Optimizer and scheduler** - Passed as factory functions to `ModuleBaseModel.__init__()`, marked
@@ -123,10 +130,28 @@ class MyModel(ModuleBaseModel):
    of every scene in time order to each batch position. The plain `DataModule` and bare
    dataloaders give no such order. The model config composes
    `/datamodule/streaming@datamodule: default_streaming_datamodule` after its database
-   datamodule to get one. Models that override an epoch-start hook
+   datamodule to get one. A model whose losses leave out the frames between key frames, which
+   carry no annotations, sets `skips_unsupervised_frames` to `True`, for example a segmentation
+   loss that honours the ignore index the dataset writes on their points. `_core_step` refuses a
+   batch holding such a frame for every other model outside of prediction. Models that override an epoch-start hook
    (`on_train_epoch_start`, `on_validation_epoch_start`, `on_test_epoch_start`,
    `on_predict_epoch_start`) call `super()` first; the validation and test hooks of the base
    model reset the metric suites.
+   A head that starts from anchors derived from the data, such as k-means anchors of the
+   training boxes, takes them as an `Anchors` submodule (`autoware_ml.models.common.anchors`)
+   and reads its `anchors` tensor:
+   - Trainable anchors are a parameter of the module and the others a buffer, so weights and
+     checkpoints carry them either way. The `ready` flag of the module tells whether they are
+     filled, and weights holding the anchors without their flag, or the reverse, fail to load.
+   - An `AnchorBuilder` (`autoware_ml.anchors.anchor_builder`) derives the anchors from bound
+     datasets through their dataset tasks. It knows no model and no trainer.
+   - The `AnchorFilling` callback (`autoware_ml.callbacks.anchor_filling`) maps the module path
+     of every `Anchors` of the model to its builder. Before training it builds the anchors still
+     empty from the training split into `anchors/` of the cache directory, keyed by the builder
+     settings, the split, the splitter and the data, and fills them on every rank, before a
+     weight averaging callback listed after it copies the model. Anchors filled by weights read
+     no data. A resumed run takes its anchors from the checkpoint, so the callback config passes
+     `resume_checkpoint: ${oc.select:resume_checkpoint,null}`.
 
 ## Step 2: Choose the Data
 
@@ -445,8 +470,7 @@ data_preprocessor:
     the data they change replaced.
 
 Output-side shaping (logits -> probabilities, decoder scatter, voxel-to-point mapping, etc.) belongs
-**inside the model** - in `forward()`, `compute_metrics()`, `build_eval_output()` or
-`decode_outputs()`.
+**inside the model** - in `forward()`, `compute_metrics()` or `decode_outputs()`.
 
 ## Step 6: Train and Deploy
 

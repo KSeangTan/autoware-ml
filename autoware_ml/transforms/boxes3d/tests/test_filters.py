@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
-import unittest
+import math
 
 import pytest
 import torch
@@ -25,16 +25,6 @@ import torch
 from autoware_ml.dataclasses.batch.sample_batch import ModelGTSample
 from autoware_ml.geometry.bbox_3d.lidar_bbox3d import LidarBBoxes3D
 from autoware_ml.geometry.points.lidar_points import LiDARPoints
-from autoware_ml.geometry.cameras.base_images import BaseImages
-from autoware_ml.geometry.tests.test_camera_visibility import (
-    AHEAD,
-    ALONGSIDE,
-    ASIDE,
-    BEHIND,
-    CROSSING,
-    IMAGE_SIZE,
-    camera,
-)
 from autoware_ml.transforms.boxes3d.filters import (
     BBoxesAttributeFilter,
     BBoxesCameraVisibleFilter,
@@ -42,9 +32,9 @@ from autoware_ml.transforms.boxes3d.filters import (
     BBoxesImageOverlapFilter,
     BBoxesMinPointsFilter,
     BBoxesPhysicalFilter,
-    BBoxesPointCount,
     BBoxesRangeFilter,
 )
+from autoware_ml.transforms.camera.tests.pinhole_camera_test_case import PinholeCameraTestCase
 
 from autoware_ml.types.geometry import Box3DCenterCoordinateType, Box3DFieldIndex, PointFeatureName
 
@@ -141,6 +131,10 @@ def exact_matmul() -> Iterator[None]:
 
 
 def test_point_count_matches_the_dense_inside_test(exact_matmul: None) -> None:
+    """
+    Input: six random boxes and random points.
+    Expected: every count equals the row sum of the dense inside mask.
+    """
     torch.manual_seed(0)
     boxes_sample = sample([f"box_{index}" for index in range(6)])
     boxes = boxes_sample.detection3d_gt_bboxes_3d
@@ -149,13 +143,15 @@ def test_point_count_matches_the_dense_inside_test(exact_matmul: None) -> None:
     points = torch.rand(20000, 3) * torch.tensor([12.0, 6.0, 4.0]) - torch.tensor([3.0, 3.0, 2.0])
     expected = boxes.compute_points_in_bboxes(points).sum(dim=1).int()
 
-    result = BBoxesPointCount()(_with_points(boxes_sample, points))
-
-    assert torch.equal(result.detection3d_gt_bboxes_3d.bbox_num_lidar_points, expected)
+    assert torch.equal(boxes.count_points_in_bboxes(points), expected)
     assert int(expected.sum()) > 0
 
 
 def test_min_points_filter_drops_the_boxes_below_the_count() -> None:
+    """
+    Input: a box holding two points and a box holding one, a minimum of two points.
+    Expected: only the box with two points stays.
+    """
     boxes_sample = sample(["near", "far"], centers=[[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]])
     points = torch.tensor([[0.1, 0.0, 0.0], [-0.1, 0.1, 0.0], [5.0, 0.0, 0.0]])
 
@@ -424,51 +420,142 @@ def test_physical_filter_zeroing_the_velocity_does_not_rescue_a_non_finite_geome
     assert result.detection3d_gt_bboxes_3d.bbox_labels.tolist() == [0]
 
 
-def _with_cameras(model_gt_sample: ModelGTSample, lidar2images: torch.Tensor) -> ModelGTSample:
-    """The sample with black images of IMAGE_SIZE the given matrices project into."""
-    num_cameras = lidar2images.shape[0]
-    identity = torch.eye(4).repeat(num_cameras, 1, 1)
-    images = BaseImages(
-        images=torch.zeros(num_cameras, 3, *IMAGE_SIZE),
-        timestamps=torch.zeros(num_cameras, dtype=torch.float64),
-        camera_intrinsics=torch.eye(3).repeat(num_cameras, 1, 1),
-        camera_names=[f"camera{index}" for index in range(num_cameras)],
-        lidar2images=lidar2images.float(),
-        lidar2cams=identity.clone(),
-        distortion_models=["plumb_bob"] * num_cameras,
-        distortion_coefficients=[torch.zeros(5) for _ in range(num_cameras)],
-        augmented_camera_intrinsics=torch.eye(3).repeat(num_cameras, 1, 1),
-        image_augmentation_matrices=identity.clone(),
-    )
-    return model_gt_sample._replace(camera_image_data=images)
+class TestBBoxesCameraVisibleFilter(PinholeCameraTestCase):
+    """Tests of the filter of the boxes no camera of the sample sees.
 
+    The cameras sit at the lidar origin with a focal length of 100 pixels and a 50 x 100
+    image, so a camera sees half the depth to either side and a quarter of it up and down.
+    """
 
-def _camera_boxes_sample(boxes: Sequence[Sequence[float]]) -> ModelGTSample:
-    """Sample carrying resting boxes given as [cx, cy, cz, dx, dy, dz, yaw]."""
-    return boxes_sample([[*box, 0.0, 0.0, 0.0] for box in boxes])
+    HEIGHT, WIDTH = 50, 100
 
+    def camera_sample(
+        self, rows: Sequence[Sequence[float]], lidar2cams: Sequence[torch.Tensor] | None = None
+    ) -> ModelGTSample:
+        """Sample of the boxes and the images of the cameras, the front camera by default."""
+        cameras = [self.LIDAR2CAM_FORWARD] if lidar2cams is None else lidar2cams
+        images = self.build_pinhole_images(cameras, width=self.WIDTH, height=self.HEIGHT)
+        boxes = self.build_boxes(rows, labels=list(range(len(rows))))
+        return self.build_sample(images)._replace(detection3d_gt_bboxes_3d=boxes)
 
-def test_camera_visible_filter_drops_the_boxes_no_camera_sees() -> None:
-    model_gt_sample = _with_cameras(
-        _camera_boxes_sample([AHEAD, BEHIND, ASIDE, CROSSING, ALONGSIDE]), camera()[None]
-    )
-    filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
-    # The boxes filling the image without a corner in it stay
-    assert filtered.detection3d_gt_bboxes_3d.bbox_labels.tolist() == [0, 3, 4]
+    def kept(self, model_gt_sample: ModelGTSample) -> list[int]:
+        """Labels of the boxes of the sample, the row of every box it was built from."""
+        return model_gt_sample.detection3d_gt_bboxes_3d.bbox_labels.tolist()
 
+    def test_drops_the_boxes_no_camera_sees(self) -> None:
+        """
+        Input: a front camera and five boxes: a car ahead, a car behind, a car 20 m to the
+        left, a wall crossing ahead and the same wall along the vehicle.
+        Expected: the car ahead and the two walls stay, which fill the image without a corner
+        in it, and the cars behind and to the left are dropped.
+        """
+        model_gt_sample = self.camera_sample(
+            [self.AHEAD, self.BEHIND, self.ASIDE, self.CROSSING, self.ALONGSIDE]
+        )
 
-def test_camera_visible_filter_keeps_a_box_any_camera_sees() -> None:
-    cameras = torch.stack([camera(), camera(yaw=torch.pi)])
-    model_gt_sample = _with_cameras(_camera_boxes_sample([AHEAD, BEHIND, ASIDE]), cameras)
-    filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
-    assert filtered.detection3d_gt_bboxes_3d.bbox_labels.tolist() == [0, 1]
+        filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
 
+        self.assertEqual(self.kept(filtered), [0, 3, 4])
 
-def test_camera_visible_filter_can_drop_every_box_and_leaves_no_box_untouched() -> None:
-    model_gt_sample = _with_cameras(_camera_boxes_sample([BEHIND]), camera()[None])
-    filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
-    assert len(filtered.detection3d_gt_bboxes_3d) == 0
-    assert len(BBoxesCameraVisibleFilter()(filtered).detection3d_gt_bboxes_3d) == 0
+    def test_keeps_a_box_any_camera_sees(self) -> None:
+        """
+        Input: a front and a rear camera and three cars: ahead, behind and 20 m to the left.
+        Expected: the cars ahead and behind stay, each seen by one camera, and the car to the
+        left is dropped.
+        """
+        model_gt_sample = self.camera_sample(
+            [self.AHEAD, self.BEHIND, self.ASIDE],
+            [self.LIDAR2CAM_FORWARD, self.LIDAR2CAM_BACKWARD],
+        )
+
+        filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
+
+        self.assertEqual(self.kept(filtered), [0, 1])
+
+    def test_reads_the_height_and_the_width_of_the_images_in_that_order(self) -> None:
+        """
+        Input: a front camera with a 50 x 100 image and a small box 10 m ahead and 4 m to the
+        right, at pixel column 90: inside the width of 100 and outside a width of 50.
+        Expected: the box stays.
+        """
+        model_gt_sample = self.camera_sample([[10.0, -4.0, 0.0, 0.2, 0.2, 0.2, 0.0]])
+
+        filtered = BBoxesCameraVisibleFilter()(model_gt_sample)
+
+        self.assertEqual(self.kept(filtered), [0])
+
+    def test_the_near_plane_of_the_filter_cuts_what_is_closer(self) -> None:
+        """
+        Input: a front camera, a small box 1 m ahead of it and a car 10 m ahead, filtered with
+        the default near plane and with the near plane at 2 m.
+        Expected: both boxes stay by default, and the box 1 m ahead is dropped with the near
+        plane at 2 m.
+        """
+        rows = [[1.0, 0.0, 0.0, 0.5, 0.2, 0.2, 0.0], self.AHEAD]
+
+        by_default = BBoxesCameraVisibleFilter()(self.camera_sample(rows))
+        with_far_near_plane = BBoxesCameraVisibleFilter(near=2.0)(self.camera_sample(rows))
+
+        self.assertEqual(self.kept(by_default), [0, 1])
+        self.assertEqual(self.kept(with_far_near_plane), [1])
+
+    def test_the_pixel_offset_of_the_filter_moves_the_image_span(self) -> None:
+        """
+        Input: a front camera, a car 10 m ahead and a small box 10 m ahead whose corners all
+        project less than half a pixel left of the ``[0, size]`` image, filtered with the
+        default span and with a pixel offset of 0.5.
+        Expected: the small box is dropped by default and stays with the offset, the car
+        stays in both.
+        """
+        rows = [self.AHEAD, [10.0, 5.025, 0.0, 0.01, 0.03, 0.2, 0.0]]
+
+        by_default = BBoxesCameraVisibleFilter()(self.camera_sample(rows))
+        with_offset = BBoxesCameraVisibleFilter(pixel_offset=0.5)(self.camera_sample(rows))
+
+        self.assertEqual(self.kept(by_default), [0])
+        self.assertEqual(self.kept(with_offset), [0, 1])
+
+    def test_can_drop_every_box_and_leaves_no_box_untouched(self) -> None:
+        """
+        Input: a front camera and a car behind it, filtered twice.
+        Expected: the first pass drops the only box, and the second pass returns the sample
+        without boxes as it is.
+        """
+        filtered = BBoxesCameraVisibleFilter()(self.camera_sample([self.BEHIND]))
+
+        self.assertEqual(len(filtered.detection3d_gt_bboxes_3d), 0)
+        self.assertEqual(len(BBoxesCameraVisibleFilter()(filtered).detection3d_gt_bboxes_3d), 0)
+
+    def test_needs_the_images(self) -> None:
+        """
+        Input: a sample with a box and no images.
+        Expected: a KeyError naming ``camera_image_data``.
+        """
+        model_gt_sample = self.camera_sample([self.AHEAD])._replace(camera_image_data=None)
+
+        with self.assertRaisesRegex(KeyError, "camera_image_data"):
+            BBoxesCameraVisibleFilter()(model_gt_sample)
+
+    def test_rejects_a_near_plane_that_is_not_in_front_of_the_camera(self) -> None:
+        """
+        Input: a near plane at the camera, one behind it, one that is not a number and one
+        infinitely far.
+        Expected: a ValueError naming ``near`` for each.
+        """
+        for near in (0.0, -0.1, float("nan"), float("inf")):
+            with self.subTest(near=near):
+                with self.assertRaisesRegex(ValueError, "near"):
+                    BBoxesCameraVisibleFilter(near=near)
+
+    def test_rejects_a_pixel_offset_that_is_not_finite(self) -> None:
+        """
+        Input: a pixel offset that is not a number, and an infinite one of either sign.
+        Expected: a ValueError naming ``pixel_offset`` for each.
+        """
+        for pixel_offset in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(pixel_offset=pixel_offset):
+                with self.assertRaisesRegex(ValueError, "pixel_offset"):
+                    BBoxesCameraVisibleFilter(pixel_offset=pixel_offset)
 
 
 # The same object labelled twice, the second label 1 cm aside
@@ -482,12 +569,36 @@ FILLING = [3.0, 0.0, 0.0, 2.0, 8.0, 6.0, 0.0]
 FILLING_ASIDE = [3.0, -2.5, 0.0, 2.0, 8.0, 6.0, 0.0]
 
 
-class TestBBoxesImageOverlapFilter(unittest.TestCase):
-    """Tests of the filter of the boxes that lie inside another box in the images."""
+class TestBBoxesImageOverlapFilter(PinholeCameraTestCase):
+    """Tests of the filter of the boxes that lie inside another box in the images.
 
-    def _kept(self, boxes: Sequence[Sequence[float]], cameras: torch.Tensor, **kwargs) -> list:
-        model_gt_sample = _with_cameras(_camera_boxes_sample(boxes), cameras)
-        filtered = BBoxesImageOverlapFilter(**kwargs)(model_gt_sample)
+    The cameras sit at the lidar origin with a focal length of 100 pixels and a 50 x 100 image.
+    """
+
+    HEIGHT, WIDTH = 50, 100
+
+    def yawed_camera(self, yaw: float) -> torch.Tensor:
+        """The front camera turned by ``yaw`` radians around the lidar z axis."""
+        cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+        lidar2yawed = torch.tensor(
+            [
+                [cos_yaw, sin_yaw, 0.0, 0.0],
+                [-sin_yaw, cos_yaw, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]
+        )
+        return self.LIDAR2CAM_FORWARD @ lidar2yawed
+
+    def _kept(
+        self, rows: Sequence[Sequence[float]], lidar2cams: Sequence[torch.Tensor] | None = None
+    ) -> list[int]:
+        """Labels of the boxes the filter keeps, the row of every box, in the front camera."""
+        cameras = [self.LIDAR2CAM_FORWARD] if lidar2cams is None else lidar2cams
+        images = self.build_pinhole_images(cameras, width=self.WIDTH, height=self.HEIGHT)
+        boxes = self.build_boxes(rows, labels=list(range(len(rows))))
+        model_gt_sample = self.build_sample(images)._replace(detection3d_gt_bboxes_3d=boxes)
+        filtered = BBoxesImageOverlapFilter()(model_gt_sample)
         return filtered.detection3d_gt_bboxes_3d.bbox_labels.tolist()
 
     def test_drops_the_later_box_of_a_repeated_label(self) -> None:
@@ -497,15 +608,15 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         Expected: The second box is dropped, the first and the third stay.
         """
         elsewhere = [20.0, 3.0, 0.0, 4.0, 2.0, 1.5, 0.0]
-        self.assertEqual(self._kept([AHEAD, AHEAD_AGAIN, elsewhere], camera()[None]), [0, 2])
+        self.assertEqual(self._kept([self.AHEAD, AHEAD_AGAIN, elsewhere]), [0, 2])
 
     def test_drops_the_box_inside_another_box_whatever_their_order(self) -> None:
         """
         Input: A box and a box around it at the same depth, in both orders.
         Expected: The inner box is dropped and the outer one stays.
         """
-        self.assertEqual(self._kept([AHEAD, AROUND_AHEAD], camera()[None]), [1])
-        self.assertEqual(self._kept([AROUND_AHEAD, AHEAD], camera()[None]), [0])
+        self.assertEqual(self._kept([self.AHEAD, AROUND_AHEAD]), [1])
+        self.assertEqual(self._kept([AROUND_AHEAD, self.AHEAD]), [0])
 
     def test_keeps_two_boxes_that_cover_half_of_each_other(self) -> None:
         """
@@ -513,14 +624,14 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         Expected: Both stay.
         """
         aside = [10.0, 1.0, 0.0, 4.0, 2.0, 1.5, 0.0]
-        self.assertEqual(self._kept([AHEAD, aside], camera()[None]), [0, 1])
+        self.assertEqual(self._kept([self.AHEAD, aside]), [0, 1])
 
     def test_drops_a_box_with_the_same_2d_box_at_another_depth(self) -> None:
         """
         Input: Two boxes with the same 2D box and centers 10 m apart along the line of sight.
         Expected: The later box is dropped.
         """
-        self.assertEqual(self._kept([AHEAD, AHEAD_HIDDEN], camera()[None]), [0])
+        self.assertEqual(self._kept([self.AHEAD, AHEAD_HIDDEN]), [0])
 
     def test_keeps_a_pair_that_differs_in_one_of_the_cameras_seeing_both(self) -> None:
         """
@@ -529,8 +640,8 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         Expected: The later box is dropped with the front camera alone and stays with both.
         """
         boxes = [FILLING, FILLING_ASIDE]
-        self.assertEqual(self._kept(boxes, camera()[None]), [0])
-        both_cameras = torch.stack([camera(), camera(yaw=torch.pi / 4)])
+        self.assertEqual(self._kept(boxes), [0])
+        both_cameras = [self.LIDAR2CAM_FORWARD, self.yawed_camera(math.pi / 4)]
         self.assertEqual(self._kept(boxes, both_cameras), [0, 1])
 
     def test_leaves_a_sample_without_boxes_untouched(self) -> None:
@@ -538,7 +649,7 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         Input: A sample with cameras and no box.
         Expected: No box comes out.
         """
-        self.assertEqual(self._kept([], camera()[None]), [])
+        self.assertEqual(self._kept([]), [])
 
     def test_needs_the_images(self) -> None:
         """
@@ -546,7 +657,11 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         Expected: A KeyError naming the camera images.
         """
         with self.assertRaisesRegex(KeyError, "camera_image_data"):
-            BBoxesImageOverlapFilter()(_camera_boxes_sample([AHEAD]))
+            BBoxesImageOverlapFilter()(
+                self.build_sample(None)._replace(
+                    detection3d_gt_bboxes_3d=self.build_boxes([self.AHEAD], labels=[0])
+                )
+            )
 
     def test_rejects_a_threshold_out_of_range(self) -> None:
         """
@@ -555,13 +670,3 @@ class TestBBoxesImageOverlapFilter(unittest.TestCase):
         """
         with self.assertRaisesRegex(ValueError, "overlap_threshold"):
             BBoxesImageOverlapFilter(overlap_threshold=1.0)
-
-
-def test_camera_visible_filter_needs_the_images() -> None:
-    with pytest.raises(KeyError, match="camera_image_data"):
-        BBoxesCameraVisibleFilter()(_camera_boxes_sample([AHEAD]))
-
-
-def test_camera_visible_filter_rejects_a_near_plane_at_the_camera() -> None:
-    with pytest.raises(ValueError, match="near"):
-        BBoxesCameraVisibleFilter(near=0.0)

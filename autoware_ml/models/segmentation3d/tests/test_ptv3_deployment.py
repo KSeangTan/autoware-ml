@@ -42,12 +42,51 @@ from autoware_ml.models.segmentation3d.ptv3_base import (
     SEG3D_HEAD_GRAPH,
     SEG3D_HEAD_OUTPUT_NAMES,
     encoder_graph_input_names,
+    voxel_count_axis_ranges,
 )
 from autoware_ml.ops.spconv.availability import IS_SPCONV_AVAILABLE
 
 REQUIRES_SPARSE_CUDA = unittest.skipUnless(
     IS_SPCONV_AVAILABLE and torch.cuda.is_available(), "PTv3 export needs spconv and CUDA"
 )
+
+
+class TestVoxelCountAxisRanges(unittest.TestCase):
+    """Unit tests for voxel_count_axis_ranges."""
+
+    def test_every_axis_takes_the_counts_of_its_level(self) -> None:
+        """Test that each axis name gets the counts of the level it refers to.
+
+        Input: the counts of three levels with attention windows of 512, 512 and 256.
+        Expected: the input axes hold level 0; a pooling's ``in_voxels`` the level above it
+            and its ``out_voxels`` the level it produces, one more for the CSR offsets;
+            a padded axis rounds up to whole windows of its level.
+        Check: the returned mapping.
+        """
+        ranges = voxel_count_axis_ranges(
+            {
+                "min": [1000, 125, 16],
+                "opt": [4000, 2000, 1000],
+                "max": [8000, 5000, 3000],
+            },
+            [512, 512, 256],
+        )
+
+        self.assertEqual(
+            ranges,
+            {
+                "num_voxels": (1000, 4000, 8000),
+                "padded_voxels": (1024, 4096, 8192),
+                "serialized_pooling_0_in_voxels": (1000, 4000, 8000),
+                "serialized_pooling_0_out_voxels": (125, 2000, 5000),
+                "serialized_pooling_0_out_voxels_plus_one": (126, 2001, 5001),
+                "serialized_pooling_0_padded_voxels": (512, 2048, 5120),
+                "serialized_pooling_1_in_voxels": (125, 2000, 5000),
+                "serialized_pooling_1_out_voxels": (16, 1000, 3000),
+                "serialized_pooling_1_out_voxels_plus_one": (17, 1001, 3001),
+                "serialized_pooling_1_padded_voxels": (256, 1024, 3072),
+            },
+        )
 
 
 class TestDeclarationKeepsTheModelMode(unittest.TestCase):
@@ -65,6 +104,30 @@ class TestDeclarationKeepsTheModelMode(unittest.TestCase):
             model.train()
             model.deployment_declaration()
             self.assertTrue(model.voxel_encoder.training, type(model).__name__)
+
+
+class TestSerializedGridCoords(unittest.TestCase):
+    """The grid coordinates the serialized points export for the stages a head can rebuild."""
+
+    def test_every_stage_exports_the_grid_coordinates_of_its_voxels(self) -> None:
+        """Test that point_grid_coord_i holds the voxel coordinates of encoder stage i.
+
+        Input: a segmentation model with three encoder stages and one serialized batch.
+        Expected: point_grid_coord_0 is the input level's voxel coordinates and
+            point_grid_coord_1 the coordinates of the level pooled once, both as exported for
+            the encoder's pooling.
+        Check: the two exported tensors against the input and the pooled coordinates.
+        """
+        model = build_seg3d_model(
+            patch_sizes=(4, 4, 4), enc_channels=(8, 16, 32), dec_depths=(1, 1)
+        ).eval()
+
+        tensors = model.serialize_points(build_inputs())
+
+        torch.testing.assert_close(tensors["point_grid_coord_0"], tensors["grid_coord"])
+        torch.testing.assert_close(
+            tensors["point_grid_coord_1"], tensors["serialized_pooling_0_grid_coord"]
+        )
 
 
 @REQUIRES_SPARSE_CUDA

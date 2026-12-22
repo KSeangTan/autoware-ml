@@ -28,14 +28,7 @@ from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.frame_count import FrameCount as Det3DFrameCount
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
-from autoware_ml.geometry.tests.test_camera_visibility import (
-    AHEAD,
-    ASIDE,
-    BEHIND,
-    CROSSING,
-    IMAGE_SIZE,
-    camera,
-)
+from autoware_ml.transforms.camera.tests.pinhole_camera_test_case import PinholeCameraTestCase
 from autoware_ml.metrics.detection3d.box_counts import BoxCounts
 from autoware_ml.metrics.filters import (
     CameraVisibleFilter,
@@ -742,10 +735,30 @@ def test_region_filter_eroded_margin_tests_the_surviving_region_part() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def _camera_frame_meta(lidar2images: torch.Tensor | None = None):
-    """Frame metadata with a camera looking along the x axis, or the given cameras."""
-    cameras = camera()[None] if lidar2images is None else lidar2images
-    return frame_meta(None)._replace(lidar2images=cameras.float(), image_size=IMAGE_SIZE)
+# Box rows around a camera at the lidar origin, and the size of its image
+AHEAD = PinholeCameraTestCase.AHEAD
+BEHIND = PinholeCameraTestCase.BEHIND
+ASIDE = PinholeCameraTestCase.ASIDE
+CROSSING = PinholeCameraTestCase.CROSSING
+IMAGE_SIZE = (50, 100)
+
+
+def _camera_frame_meta():
+    """Frame metadata with a camera at the lidar origin looking along the x axis.
+
+    The focal length is 100 pixels and the principal point the image center, so the camera sees
+    half the depth to either side and a quarter of it up and down.
+    """
+    intrinsic = torch.tensor(
+        [
+            [100.0, 0.0, 50.0, 0.0],
+            [0.0, 100.0, 25.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    )
+    lidar2image = intrinsic @ PinholeCameraTestCase.LIDAR2CAM_FORWARD
+    return frame_meta(None)._replace(lidar2images=lidar2image[None], image_size=IMAGE_SIZE)
 
 
 def test_camera_visible_filter_keeps_what_a_camera_sees() -> None:
@@ -764,7 +777,7 @@ def test_camera_visible_filter_keeps_what_a_camera_sees() -> None:
 
 def test_camera_visible_filter_reads_the_extra_box_columns_as_they_come() -> None:
     # The metric rows carry the velocity after the yaw
-    boxes = np.array([[*AHEAD, 3.0, -1.0], [*BEHIND, 3.0, -1.0]])
+    boxes = np.array([AHEAD + [3.0, -1.0], BEHIND + [3.0, -1.0]])
     assert CameraVisibleFilter().keep_boxes(boxes, _camera_frame_meta()).tolist() == [True, False]
 
 
@@ -803,9 +816,9 @@ def test_detection3d_suite_camera_visible_slice_leaves_out_what_no_camera_sees()
     )
     suite.bind_stage(EvalStage.VAL)
     ahead, behind, far_behind = (
-        [*AHEAD, 0.0, 0.0],
-        [*BEHIND, 0.0, 0.0],
-        [-40.0, *BEHIND[1:], 0.0, 0.0],
+        AHEAD + [0.0, 0.0],
+        BEHIND + [0.0, 0.0],
+        [-40.0] + BEHIND[1:] + [0.0, 0.0],
     )
     suite.update(
         detection_eval_output(
@@ -897,3 +910,48 @@ class TestCollisionFilterPoints(unittest.TestCase):
         self.assertFalse(expected[: len(grid)].all())
         self.assertGreater(len(on_boundary), 0)
         self.assertFalse(keep[len(grid) :].any())
+
+
+class TestRegionSliceOfAStream(unittest.TestCase):
+    """A stream puts unscored frames before the scored ones."""
+
+    def test_a_frame_between_key_frames_before_a_key_frame_keeps_the_slice_aligned(self) -> None:
+        """
+        Input: a frame between key frames with a car off the road, then a key frame with a car
+          on the road, both mapped.
+        Expected: the unscored frame takes its own empty region entries, so the key frame reads
+          its own region masks and its car counts in the road slice.
+        Check: the whole-scene and the road slice GT counts, the slice frames.
+        """
+        region = _region_filter(["road"], _road_map())
+        suite = Detection3DMetricSuite(
+            components=[MeanAP(stages=["test"]), MeanAP(stages=["test"], filter=region)],
+            class_names=("car",),
+            ranges=(),
+        )
+        suite.update(
+            detection_eval_output(
+                [
+                    detection_frame(
+                        predictions=_car_at(100.0),
+                        gt_boxes=torch.tensor([_box(100.0)]),
+                        gt_labels=torch.tensor([0]),
+                        meta=frame_meta(STUB_MAP_PATH),
+                        key_frame=False,
+                    ),
+                    detection_frame(
+                        predictions=_car_at(10.0),
+                        gt_boxes=torch.tensor([_box(10.0)]),
+                        gt_labels=torch.tensor([0]),
+                        meta=frame_meta(STUB_MAP_PATH),
+                    ),
+                ]
+            )
+        )
+        report = suite.result(EvalStage.TEST)
+
+        self.assertEqual(report.metric_value(MetricKey(name="gt_count_car")), 1.0)
+        self.assertEqual(
+            report.metric_value(MetricKey(name="gt_count_car", filter_name="region_road")), 1.0
+        )
+        self.assertEqual(len(suite.state_for(None, region).samples), 1)

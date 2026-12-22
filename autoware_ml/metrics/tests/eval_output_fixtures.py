@@ -48,15 +48,13 @@ def frame_meta(
         ego2global=torch.eye(4, dtype=torch.float32) if ego2global is None else ego2global,
         scene_token=scene_token,
         timestamp=0.0,
+        key_frame=True,
         lanelet_map_path=lanelet_map_path,
     )
 
 
 def prediction(
-    bboxes_3d: torch.Tensor,
-    scores_3d: torch.Tensor,
-    labels_3d: torch.Tensor,
-    instance_ids: torch.Tensor | None = None,
+    bboxes_3d: torch.Tensor, scores_3d: torch.Tensor, labels_3d: torch.Tensor
 ) -> Detection3DSamplePredictions:
     """Decoded predictions of one frame, cast to the dtypes the typed output takes.
 
@@ -64,7 +62,6 @@ def prediction(
         bboxes_3d: ``(N, 7+)`` boxes.
         scores_3d: ``(N,)`` scores.
         labels_3d: ``(N,)`` class indices.
-        instance_ids: ``(N,)`` track ids, or ``None`` for a model that keeps no track.
 
     Returns:
         The predictions of the frame.
@@ -73,7 +70,6 @@ def prediction(
         bboxes_3d=bboxes_3d.to(torch.float32),
         scores_3d=scores_3d.to(torch.float32),
         labels_3d=labels_3d.to(torch.long),
-        instance_ids=None if instance_ids is None else instance_ids.to(torch.long),
     )
 
 
@@ -98,9 +94,7 @@ def detection_frame(
     gt_num_points: torch.Tensor | None = None,
     is_padding: bool = False,
     meta: FrameMetaSample | None = None,
-    gt_instance_ids: torch.Tensor | None = None,
-    gt_observed: torch.Tensor | None = None,
-    stream_id: int | None = None,
+    key_frame: bool = True,
 ) -> Detection3DEvalFrame:
     """One detection frame, the ground truth cast to the dtypes the typed output takes.
 
@@ -111,9 +105,7 @@ def detection_frame(
         gt_num_points: ``(M,)`` lidar points per box, or ``None``.
         is_padding: Whether the frame only pads a streaming lane.
         meta: Metadata of the frame, or ``None``.
-        gt_instance_ids: ``(M,)`` object identity per box, or ``None``.
-        gt_observed: ``(M,)`` mask of the boxes a temporal model observed, or ``None``.
-        stream_id: Stream of the frame, or ``None``.
+        key_frame: Whether the frame is a key frame of its scene.
 
     Returns:
         The frame.
@@ -124,10 +116,8 @@ def detection_frame(
         gt_labels=gt_labels.to(torch.long),
         gt_num_points=gt_num_points,
         is_padding=is_padding,
+        key_frame=key_frame,
         frame_meta=meta,
-        gt_instance_ids=gt_instance_ids,
-        gt_observed=gt_observed,
-        stream_id=stream_id,
     )
 
 
@@ -151,6 +141,8 @@ def segmentation_frame(
     meta: FrameMetaSample | None = None,
     gt_boxes: torch.Tensor | None = None,
     gt_box_labels: torch.Tensor | None = None,
+    is_padding: bool = False,
+    key_frame: bool = True,
 ) -> Segmentation3DEvalFrame:
     """One segmentation frame.
 
@@ -162,6 +154,8 @@ def segmentation_frame(
         meta: Metadata of the frame, or ``None``.
         gt_boxes: ``(M, 7+)`` detection ground truth boxes, or ``None``.
         gt_box_labels: ``(M,)`` detection ground truth class indices, or ``None``.
+        is_padding: Whether the frame only pads a streaming lane.
+        key_frame: Whether the frame is a key frame of its scene.
 
     Returns:
         The frame.
@@ -171,6 +165,8 @@ def segmentation_frame(
         pred=pred,
         target=target,
         scores=scores,
+        is_padding=is_padding,
+        key_frame=key_frame,
         frame_meta=meta,
         gt_boxes=None if gt_boxes is None else gt_boxes.to(torch.float32),
         gt_box_labels=None if gt_box_labels is None else gt_box_labels.to(torch.long),

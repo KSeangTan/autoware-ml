@@ -17,12 +17,10 @@
 from __future__ import annotations
 
 import inspect
-from pathlib import Path
 
 import hydra
-import numpy as np
 import pytest
-from omegaconf import DictConfig, OmegaConf
+from omegaconf import OmegaConf
 
 from autoware_ml.utils.config.tests.config_roots import compose_task, task_config_names
 from autoware_ml.utils.deploy import validate_onnx_names_not_configured
@@ -34,6 +32,7 @@ _BLOCKS = (
     "bev_neck",
     "encoder",
     "seg3d_head",
+    "tensorrt",
     "focal2d_head",
     "voxel_encoder",
     "default_task",
@@ -43,20 +42,9 @@ EXPERIMENT_CONFIGS = [
 ]
 
 
-def write_placeholder_artifacts(cfg: DictConfig) -> None:
-    """Write the files a run prepares beforehand: the anchors of a Sparse4D head."""
-    anchor_file = OmegaConf.select(cfg, "model.bbox_head.anchor_file")
-    if anchor_file is not None:
-        Path(anchor_file).parent.mkdir(parents=True, exist_ok=True)
-        np.save(anchor_file, np.zeros((cfg.model.bbox_head.num_anchor, 10), dtype=np.float32))
-
-
 @pytest.mark.parametrize("config_name", EXPERIMENT_CONFIGS)
-def test_every_experiment_instantiates_its_model_and_pipelines(
-    config_name: str, tmp_path: Path
-) -> None:
-    cfg = compose_task(config_name, overrides=[f"cache_root_path={tmp_path}"])
-    write_placeholder_artifacts(cfg)
+def test_every_experiment_instantiates_its_model_and_pipelines(config_name: str) -> None:
+    cfg = compose_task(config_name)
 
     data_preprocessor = hydra.utils.instantiate(cfg.data_preprocessor)
     hydra.utils.instantiate(cfg.datasets.train.transforms)
@@ -67,8 +55,8 @@ def test_every_experiment_instantiates_its_model_and_pipelines(
 @pytest.mark.parametrize("config_name", EXPERIMENT_CONFIGS)
 def test_every_warmup_decay_schedule_spans_the_training_epochs(config_name: str) -> None:
     # The scheduler is a partial, so a `???` epoch count only surfaces when training starts, and
-    # a schedule shorter than the run keeps evaluating the cosine past its end and climbs back
-    # towards the peak learning rate. Every leaf therefore sets both counts to add up to
+    # a schedule shorter than the run holds the minimum learning rate past its end, so the extra
+    # epochs would train at it. Every leaf therefore sets both counts to add up to
     # trainer.max_epochs. A top-level `scheduler` key is read by nothing and is a misplaced one.
     cfg = compose_task(config_name)
     scheduler = cfg.model.get("scheduler")

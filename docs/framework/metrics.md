@@ -53,6 +53,10 @@ and test, while the heavier reporting runs only in test, so validation epochs st
 is cloned only for the stages where at least one of its components reports, so a heavy test-only
 suite does not exist at validation time at all.
 
+The frames between the key frames of a stream (a dataset with `non_key_frames: true`) carry no
+annotations: the model runs on them and every metric skips them, like the padding slots. Their eval
+frames carry `key_frame: false`, and `scored` combines both flags.
+
 ## Lifecycle
 
 A suite runs the standard `torchmetrics` contract across an epoch.
@@ -103,6 +107,7 @@ function torchmetrics uses to combine that state across GPUs.
 | `Detection3DMetricSuite`                   | `det3d`    | `EvalOutput.detection3d` frames         | per-frame box tensors as list states (`None`)             |
 | `Segmentation3DConfusionMatrixMetricSuite` | `seg3d`    | `EvalOutput.segmentation3d` frames      | one confusion tensor over (filter, range) buckets (`sum`) |
 | `Segmentation3DPointCloudMetricSuite`      | `seg3d_pt` | `EvalOutput.segmentation3d` with scores | per-frame point tensors (`None`)                          |
+| `TrackingMetricSuite`                      | `track`    | `EvalOutput.detection3d` with track ids | per-frame box and track id tensors (`None`)               |
 
 - **Confusion counts `sum`.** A confusion matrix is a bounded sufficient statistic, so adding the
   per-rank tensors is exact.
@@ -115,42 +120,46 @@ function torchmetrics uses to combine that state across GPUs.
 The eval output is the typed `EvalOutput` of `autoware_ml/metrics/eval_output.py`. Its parts are
 optional, so a model fills the one(s) its task produces.
 
-| Type                       | Holds                                                        | One per |
-| -------------------------- | ------------------------------------------------------------ | ------- |
-| `EvalOutput`               | `detection3d` and `segmentation3d`, each optional            | batch   |
-| `Detection3DEvalOutput`    | `frames: Sequence[Detection3DEvalFrame]`                     | batch   |
-| `Detection3DEvalFrame`     | the fields below                                             | sample  |
-| `Segmentation3DEvalOutput` | `frames: Sequence[Segmentation3DEvalFrame]`                  | batch   |
-| `Segmentation3DEvalFrame`  | the fields below                                             | sample  |
-| `FrameMetaSample`          | `ego2global`, `scene_token`, `timestamp`, `lanelet_map_path` | frame   |
+| Type                       | Holds                                                                     | One per |
+| -------------------------- | ------------------------------------------------------------------------- | ------- |
+| `EvalOutput`               | `detection3d` and `segmentation3d`, each optional                         | batch   |
+| `Detection3DEvalOutput`    | `frames: Sequence[Detection3DEvalFrame]`                                  | batch   |
+| `Detection3DEvalFrame`     | the fields below                                                          | sample  |
+| `Segmentation3DEvalOutput` | `frames: Sequence[Segmentation3DEvalFrame]`                               | batch   |
+| `Segmentation3DEvalFrame`  | the fields below                                                          | sample  |
+| `FrameMetaSample`          | `ego2global`, `scene_token`, `timestamp`, `key_frame`, `lanelet_map_path` | frame   |
 
 `Detection3DEvalFrame`:
 
-| Field           | Content                                       | Required when                                  |
-| --------------- | --------------------------------------------- | ---------------------------------------------- |
-| `predictions`   | decoded boxes with their scores and labels    | always                                         |
-| `gt_boxes`      | ground truth boxes, 7 or more parameters each | always                                         |
-| `gt_labels`     | class index of every ground truth box         | always                                         |
-| `gt_num_points` | lidar points inside every ground truth box    | a ground-truth point filter or occlusion split |
-| `is_padding`    | the frame only pads a streaming lane          | always (defaults to `False`)                   |
-| `frame_meta`    | the frame's `FrameMetaSample`                 | a region filter or a collision provider        |
+| Field             | Content                                                                                                                                               | Required when                                                                                |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `predictions`     | decoded boxes with their scores and labels, and the track id of every box (`instance_ids`, negative for a box the model does not track) for a tracker | always                                                                                       |
+| `gt_boxes`        | ground truth boxes, 7 or more parameters each                                                                                                         | always                                                                                       |
+| `gt_labels`       | class index of every ground truth box                                                                                                                 | always                                                                                       |
+| `gt_num_points`   | lidar points inside every ground truth box                                                                                                            | a ground-truth point filter, an occlusion split, `min_observed_points` or the tracking suite |
+| `gt_instance_ids` | object identity of every ground truth box, equal across the frames of a scene                                                                         | `min_observed_points` or the tracking suite                                                  |
+| `is_padding`      | the frame only pads a streaming lane                                                                                                                  | always (defaults to `False`)                                                                 |
+| `key_frame`       | the frame is a key frame of its scene, a frame between key frames carries no annotations                                                              | always                                                                                       |
+| `frame_meta`      | the frame's `FrameMetaSample`                                                                                                                         | a region filter, a collision provider, `min_observed_points` or the tracking suite           |
 
 `Segmentation3DEvalFrame`:
 
-| Field           | Content                                                  | Required when                                     |
-| --------------- | -------------------------------------------------------- | ------------------------------------------------- |
-| `coord`         | point coordinates                                        | always                                            |
-| `pred`          | predicted class of every point                           | always                                            |
-| `target`        | ground truth class of every point, ignore index included | always                                            |
-| `scores`        | softmax probability of every class per point             | `Segmentation3DPointCloudMetricSuite` is attached |
-| `frame_meta`    | the frame's `FrameMetaSample`                            | a region filter                                   |
-| `gt_boxes`      | detection ground truth boxes                             | the partial-detection score                       |
-| `gt_box_labels` | class index of every detection ground truth box          | the partial-detection score                       |
+| Field           | Content                                                                                  | Required when                                     |
+| --------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `coord`         | point coordinates                                                                        | always                                            |
+| `pred`          | predicted class of every point                                                           | always                                            |
+| `target`        | ground truth class of every point, ignore index included                                 | always                                            |
+| `scores`        | softmax probability of every class per point, float32                                    | `Segmentation3DPointCloudMetricSuite` is attached |
+| `is_padding`    | the frame only pads a streaming lane                                                     | always (defaults to `False`)                      |
+| `key_frame`     | the frame is a key frame of its scene, a frame between key frames carries no annotations | always                                            |
+| `frame_meta`    | the frame's `FrameMetaSample`                                                            | a region filter                                   |
+| `gt_boxes`      | detection ground truth boxes                                                             | the partial-detection score                       |
+| `gt_box_labels` | class index of every detection ground truth box                                          | the partial-detection score                       |
 
 The "Required when" column is what `requirements()` encodes: each suite folds the flags of its
 active components and filters into one `MetricRequirements`, and the first batch fails loud on a
-missing part. A padding frame is kept so every rank holds as many frames as the others for the
-gather, and the metrics leave it out.
+missing part. A padding frame and a frame between key frames are kept so every rank holds as many
+frames as the others for the gather, and the metrics leave them out.
 
 A metric records its values under bare names such as `mAP_car` in a `MetricReport`. Every
 value travels with a typed `MetricKey` that names the suite `prefix`, the taxonomy `view`, the
@@ -213,6 +222,10 @@ detection boxes of a frame, and reads what it needs off the frame's `FrameMetaSa
 that reads it sets `needs_frame_meta`, which makes its suite require the frame metadata, and may
 override `available` to leave out the frames it cannot cover.
 
+A filter that sets `accepts_tensors` gets the points of the segmentation suites as the tensor the
+model produced, on its device, so it can mask them there instead of on a copy in host memory. The
+built-in filters all set it; a filter that leaves it unset keeps getting a NumPy array.
+
 ## Data requirements
 
 The baseline metrics need nothing beyond the model's predictions and the ground truth. Each
@@ -222,6 +235,7 @@ optional capability adds a concrete requirement, checked loud at the first batch
 | ------------------------------------------------ | ----------------------------------------------------- | -------------------------- |
 | detection metrics                                | `detection3d` frames                                  | none                       |
 | segmentation metrics                             | `segmentation3d` frames, point metrics their `scores` | none                       |
+| tracking metrics, `min_observed_points`          | `gt_instance_ids`, `gt_num_points`, `frame_meta`      | none                       |
 | ground-truth point filter, occlusion split       | `gt_num_points` on the detection frames               | none                       |
 | corridor filter (straight strip)                 | none                                                  | none                       |
 | region filters and collision filter              | `frame_meta` (ego pose, lanelet map path) per frame   | one lanelet2 map per scene |
@@ -1019,41 +1033,6 @@ and per class. The ground truth is already filtered by the minimum point count a
 of the suite, and both sides are clipped to the evaluated range, so a change of the eval filters
 shows up in the counts next to the scores.
 
-### Ignored low-point boxes
-
-A ground-truth box below `min_num_points` cannot be demanded from the model, but a prediction on
-it is not wrong either: a temporal model keeps an object through an occlusion, and a camera model
-sees objects the lidar does not hit. `low_point_policy` on `Detection3DMetricSuite` decides what
-the suite does with these boxes.
-
-| `low_point_policy` | Box below `min_num_points` | Prediction on it | Box nobody predicts |
-| --- | --- | --- | --- |
-| `drop` (default) | removed before matching | false positive | not counted |
-| `ignore` | kept as an ignored box | neither true nor false positive | not counted |
-
-Under `ignore` a prediction first looks for a counted box of its class within the match threshold,
-and takes an ignored box only when none is left, one prediction per ignored box. The ignored boxes
-therefore never change which predictions are true positives, they only take predictions out of
-the false positives, and every AP of the suite is at least the AP under `drop`. The AP family, the
-confident-error rate, the critical false positives and the collision-weighted mAP all leave the
-predictions on ignored boxes out. The T4Dataset per-class and grouped suites keep `drop`, as the
-nuScenes suite does to match the official evaluation, and T4Dataset adds the per-class suite once
-more under the `det3d_ignored` prefix with `ignore`, so both numbers are logged side by side.
-
-`IgnoredBoxes` reports what the AP no longer shows about these boxes, read at `match_threshold`
-(2 m by default). It reports nothing in a suite that drops the boxes.
-
-| Key | Meaning |
-| --- | --- |
-| `num_ignored_gts` | ignored ground-truth boxes |
-| `num_ignored_preds` | predictions the ignored boxes took out of the false positives |
-| `ignored_recall` | share of the ignored boxes a prediction matched, at any score |
-| `ignored_recall_conf<score>` | the same share over the predictions at or above each of `score_thresholds` |
-| `num_ignored_gts_<class>`, `ignored_recall_<class>` | per class, test stage only |
-
-There is no precision or AP over the ignored boxes: a prediction that matches nothing belongs to
-neither set of boxes.
-
 ### Occlusion-aware recall split
 
 Not a component but a suite pattern: with per-box point counts (`gt_num_points`) in the eval
@@ -1083,6 +1062,30 @@ and one keeping everything, differ exactly by the occlusion effect on recall.
   <text x="330" y="228" class="svg-label small" text-anchor="middle">hits -&gt; visible</text>
 </svg>
 </div>
+
+### Boxes below the point filter
+
+A suite with `min_num_points` ignores the ground truth boxes in range with fewer lidar points. An ignored box counts neither as a true positive nor as a missed box, and a prediction that claims it counts neither as a true nor as a false positive, so a temporal model that keeps an occluded object it saw before is not penalised. Every matching runs in score order at its own threshold and in the match cost of the suite: a prediction first claims its nearest unclaimed counted box of its class, or of its group in a grouped suite. Only a prediction left without one claims its nearest unclaimed ignored box within the same threshold, one prediction per box, so a duplicate on an occluded box stays a false positive and a prediction a counted box can match is never left out. `num_preds` counts every prediction, the ignored ones included. A suite without `min_num_points` ignores no box.
+
+### Boxes a stream has not observed
+
+A temporal model only knows the objects it has seen in its stream, so a detection suite with `min_observed_points` and the tracking metrics count an object only from the first frame of its stream in which its box holds that many lidar points, and ignore it before, the same way as the boxes below the point filter. A batch position of the streaming datamodule serves the frames of one scene after the other in time order, and the sampler can split a scene between two positions, where the model starts a new stream with a fresh memory. A stream is therefore the run of frames one position serves of one scene: the suite follows every batch position and starts over when its scene changes. It reads the instance id and the point count of every ground truth box and the scene of every frame. The setting matches the `min_observed_points` of a Sparse4D head, which supervises its queries from the same frame on.
+
+### Tracking metrics
+
+`TrackingMetricSuite` scores the tracks of a temporal detector. A tracked box is a prediction with a track id in `instance_ids`, and the ground truth boxes carry the object identity in `gt_instance_ids`. A box with a negative track id is one the model does not track, it leaves the evaluation. The suite groups the scored frames by stream, as above, so a scene split between two batch positions is two streams, orders every stream by the timestamp of its frames, refuses a stream that holds two frames of one timestamp, and matches the tracked boxes from `score_threshold` on to the observed ground truth boxes of their class by BEV center distance up to `match_distance`. The pair of an object in the previous frame of its stream carries over while it stays within that distance, the remaining boxes are matched one to one by the smallest total distance (CLEAR MOT). `TrackingMatcher` gates the boxes of a class in a frame, runs this pairing and decides the ignored box claims below. A tracked box left unmatched that claims an ignored ground truth box of its class, one the stream has not observed yet or one beyond the distance of its class, nearest first and in score order as the detection suites claim, counts as neither a match nor a false positive. A tracked box beyond the distance of its class leaves. A query decodes into one box of its best class, so a track has at most one box per frame, and the suite refuses a frame that gives a track two. A label outside the class list is refused, and so are a component with a filter and range windows, since the suite matches every stream whole and reports no filtered or range slices.
+
+Its `Mota` component reports `mota`, one minus the misses, false positives and ID switches over the ground truth boxes, with `motp`, `recall`, `precision`, `id_switches`, `fragmentations`, `id_switches_per_gt_track` and `num_gt`, and `mota_<class>`, `motp_<class>` and `id_switches_<class>` for every class with ground truth. `motp` is the mean BEV center distance of the matches in meters, so lower is better, unlike `mota`. It averages over every match, so a class with many matches weighs more than one with few, and it is NaN without a match, which a class with ground truth can be. An ID switch is a match whose track differs from the last track of its object, a fragmentation is a match of an object that was matched before but not in its previous frame. `mota_best` is the best MOTA over `score_threshold` and the `sweep_score_thresholds`, with its threshold in `mota_best_score_threshold` (NaN without ground truth), so it does not depend on the score calibration.
+
+Its `Idf1` component reports `idf1`, `idp` and `idr`, and `idf1_<class>` for every class with ground truth. Where CLEAR MOT pairs the boxes frame by frame, IDF1 pairs the objects and the tracks of a class one to one over a whole stream, with the largest number of frames in which a box of the object and a box of the track lie within `match_distance`. Those boxes are the identity matches. `idr` is their share of the ground truth boxes, `idp` their share of the tracked boxes and `idf1` the harmonic mean of both, twice the matches over the ground truth boxes plus the tracked boxes. A track that follows one object from its first frame to its last scores 1, and an object split between two tracks keeps the longer one, so IDF1 falls with the time an object spends on a wrong track, where an ID switch counts once however long the wrong track lasts. A tracked box that is no identity match is a false positive, unless `Mota` leaves it out: the CLEAR MOT match of its frame gives it no ground truth box and it claims an ignored box, as above. A box on a counted object under another track than the paired one therefore stays a false positive next to an ignored box. The metrics read the tracked boxes from `score_threshold` on and are NaN where the count they divide by is zero, so `idf1` is 0 for tracks without ground truth and NaN without any box.
+
+<!-- cspell:ignore Luiten -->
+
+Its `Hota` component reports `hota`, `deta`, `assa`, `detre`, `detpr`, `assre`, `asspr` and `loca`, and `hota_<class>` for every class with ground truth, after HOTA, the higher order tracking accuracy (Luiten, Jonathon, et al. ["HOTA: A Higher Order Metric for Evaluating Multi-Object Tracking."](https://arxiv.org/abs/2009.07736) International Journal of Computer Vision, 2021). The similarity of a ground truth and a tracked box is one minus their BEV center distance over `match_distance`, 1 at no distance and 0 from `match_distance` on. At a localization threshold a pair of boxes matches from that similarity on, where a similarity up to 1e-4 below a threshold reaches it, and every metric but `loca` is the mean over the thresholds 0.05 to 0.95 in steps of 0.05, so with a `match_distance` of 2 m the matches reach from 1.9 m down to 0.1 m. `deta` is the matches over the ground truth boxes plus the tracked boxes less the matches, `detre` their share of the ground truth boxes and `detpr` their share of the tracked boxes. The association accuracy of a match is the matches of its object and its track over the boxes of either in the stream, `assa` is its mean over the matches, and `assre` and `asspr` take the boxes of the object and of the track alone. `hota` is the geometric mean of `deta` and `assa` at every threshold. `loca` is the mean similarity of the matches, averaged over the thresholds with a match. The overall values sum the counts of every class and stream at a threshold, as `Mota` and `Idf1` do, so `hota` is not the mean of `hota_<class>`. The metrics read the tracked boxes from `score_threshold` on and are NaN where the count they divide by is zero. The association metrics are 0 at a threshold without a match.
+
+`deta` and `assa` weigh alike in `hota`, where MOTA is led by detection and IDF1 by association. A miss lowers both, a box on a wrong track lowers `assa` alone. MOTA counts an ID switch once however long the wrong track lasts, the association accuracy falls with the time an object spends off its main track. MOTA also matches at `match_distance` alone and leaves the localization to `motp`, where `hota` itself falls with the distance of a track from its object: a track 1 m off at a `match_distance` of 2 m keeps a `mota` of 1 with a `motp` of 1.0 and has a `hota` of 0.526.
+
+A frame pairs the boxes of a class one to one with the largest total similarity, each weighed by the share of their frames in which the object and the track lie near each other over the stream, so a track keeps its object where another box lies nearer. A tracked box `Mota` leaves out, as above, is paired as any other box, so the pairing is that of the stream without its ignored boxes: it can give a left out box the object that CLEAR MOT carried over to another track. At a threshold where the box has no match it counts as neither a false positive nor a box of its track. A frame has one pairing for every threshold, so where a left out box gets the object, the object is a miss at the thresholds above the similarity of the two and the box CLEAR MOT paired with it is a false positive there, where `Mota` counts a match.
 
 ## Segmentation metrics
 
@@ -1408,17 +1411,15 @@ The same component listed once more with a filter is one more reported slice.
 
 ## What a model provides
 
-One method. It maps the typed forward outputs and model inputs to the `EvalOutput` the suites
-read. Model-specific work like box decoding happens here, and the per-frame metadata the dataset
-supplies (ego pose, scene token, lanelet map path) is passed through by the shared builders.
+Its predictions. At validation and test `build_eval_output()` decodes the forward outputs with
+the model's `decode_outputs()`, the method the predict step uses, and pairs the predictions with
+the ground truth of the batch into the `EvalOutput` the suites read. The default pairs the 3D
+detection and the 3D segmentation predictions, each with the ground truth of its task, and the
+shared builders pass through the per-frame metadata the dataset supplies (ego pose, scene token,
+lanelet map path). A model that decodes its outputs needs nothing else.
 
-```python
-class ModelA(ModuleBaseModel):
-    def build_eval_output(self, batch, outputs):
-        return EvalOutput(
-            detection3d=detection3d_eval_output(self.decode_outputs(batch, outputs), batch)
-        )
-```
+A model overrides `build_eval_output()` only when its evaluation differs from its predictions.
+`PTv3Det3DSeg3DModel` does, to score the boxes on the frames with detection annotations only.
 
 The mixin feeds this output into every attached suite. The model never calls `update`, `compute`,
 or `result`.

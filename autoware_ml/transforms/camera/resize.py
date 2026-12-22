@@ -33,6 +33,7 @@ the transformed one. They reject camera image data that already carries depth ma
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from enum import StrEnum
 from functools import partial
 from typing import NamedTuple
 
@@ -467,6 +468,10 @@ class PadMultiViewImage(ImageSpaceTransform):
         )
 
 
+# TODO(KSeangTan): Replace the ``training`` flag with a deterministic class and a ``Random...``
+# subclass that only overrides ``sample_augmentation``, as torchvision pairs ``CenterCrop`` with
+# ``RandomCrop``, so the pipeline of every split names its class instead of passing a mode.
+# CoverResizeCropFlipRotImage has a TODO of its own.
 class ResizeCropFlipRotImage(ImageSpaceTransform):
     """Resize, crop, flip, and rotate every camera image to the target size.
 
@@ -745,6 +750,42 @@ class ResizeCropFlipRotImage(ImageSpaceTransform):
         return augmented.to(image.dtype), image_transform
 
 
+class ValidationVerticalCropPosition(StrEnum):
+    """Part of the resized image the crop keeps along the height in validation.
+
+    Attributes:
+        CENTER: The middle of the resized image, as many rows dropped above as below.
+        TOP: The top of the resized image, every dropped row at its bottom.
+        BOTTOM: The bottom of the resized image, every dropped row at its top.
+    """
+
+    CENTER = "center"
+    TOP = "top"
+    BOTTOM = "bottom"
+
+
+class ValidationHorizontalCropPosition(StrEnum):
+    """Part of the resized image the crop keeps along the width in validation.
+
+    Attributes:
+        CENTER: The middle of the resized image, as many columns dropped left as right.
+        LEFT: The left of the resized image, every dropped column at its right.
+        RIGHT: The right of the resized image, every dropped column at its left.
+    """
+
+    CENTER = "center"
+    LEFT = "left"
+    RIGHT = "right"
+
+
+# TODO(KSeangTan): Split this class into pipeline steps instead of subclassing
+# ResizeCropFlipRotImage, since the cover resize draws nothing:
+#
+# - ``CoverResize(target_size)`` in the pipeline of every split.
+# - ``RandomCrop(target_size)`` in training and ``Crop(target_size, vertical_position,
+#   horizontal_position)`` in validation and test.
+# - ``RandomHorizontalFlipImage(probability)`` then ``RandomRotateImage(rotation_range)`` after
+#   the crop, in training only. Validation and test list neither.
 class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
     """Resize every camera image to just cover the target size, then crop, flip, and rotate.
 
@@ -752,7 +793,10 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
     spans the target size, so one side of the resized image is as long as the target and the
     other is at least as long. The crop box sized as the target therefore always lies inside
     the resized image and no border is zero-filled by the crop. It is placed at random in
-    training and centered in validation, where neither flip nor rotation is applied.
+    training. In validation, where neither flip nor rotation is applied, it keeps the center,
+    the top or the bottom of the resized image along the height and the center, the left or
+    the right along the width, as `validation_vertical_crop_position` and
+    `validation_horizontal_crop_position` ask.
 
     The cameras and the frames sharing a draw are decided as in
     :class:`ResizeCropFlipRotImage`.
@@ -762,6 +806,8 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
         self,
         target_size: Sequence[int],
         training: bool,
+        validation_vertical_crop_position: ValidationVerticalCropPosition,
+        validation_horizontal_crop_position: ValidationHorizontalCropPosition,
         random_horizontal_flip: bool = False,
         rotation_range: Sequence[float] | None = None,
         per_camera_augmentation: bool = True,
@@ -771,14 +817,33 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
         Args:
             target_size: Output image size ``[height, width]``.
             training: Whether to sample stochastic augmentation parameters.
+            validation_vertical_crop_position: Part of the resized image the crop keeps
+                along the height in validation. Training ignores it.
+            validation_horizontal_crop_position: Part of the resized image the crop keeps
+                along the width in validation. Training ignores it.
             random_horizontal_flip: Whether the images can be flipped along their width.
             rotation_range: Minimum and maximum in-plane rotation in degrees, None to
                 never rotate.
             per_camera_augmentation: Whether every camera of a frame draws its own
                 augmentation, False to apply one draw to all the cameras of a frame. It holds
                 inside a stream and outside of one.
+
+        Raises:
+            TypeError: If a crop position is not a member of its enum. A plain string is
+                rejected too, so a config has to build the member.
         """
-        # The resize covers the target exactly and nothing is dropped at the bottom
+        if not isinstance(validation_vertical_crop_position, ValidationVerticalCropPosition):
+            raise TypeError(
+                "validation_vertical_crop_position must be a ValidationVerticalCropPosition, "
+                f"got {validation_vertical_crop_position!r}."
+            )
+        if not isinstance(validation_horizontal_crop_position, ValidationHorizontalCropPosition):
+            raise TypeError(
+                "validation_horizontal_crop_position must be a "
+                f"ValidationHorizontalCropPosition, got {validation_horizontal_crop_position!r}."
+            )
+        # `resize_range` and `bottom_crop_ratio_range` are not read by this class, which
+        # overrides `sample_augmentation` in full. The TODO above the class removes them.
         super().__init__(
             target_size=target_size,
             resize_range=0.0,
@@ -788,6 +853,8 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
             rotation_range=rotation_range,
             per_camera_augmentation=per_camera_augmentation,
         )
+        self.validation_vertical_crop_position = validation_vertical_crop_position
+        self.validation_horizontal_crop_position = validation_horizontal_crop_position
 
     def sample_augmentation(
         self,
@@ -798,7 +865,9 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
         """Sample the augmentation applied to a single camera image.
 
         The flip, the rotation and the crop position along the height then the width are
-        drawn in this order. Validation draws nothing and centers the crop.
+        drawn in this order. Validation draws nothing: it places the crop along the height
+        and the width as `validation_vertical_crop_position` and
+        `validation_horizontal_crop_position` ask.
 
         Args:
             source_height: Height of the image before the augmentation.
@@ -831,8 +900,18 @@ class CoverResizeCropFlipRotImage(ResizeCropFlipRotImage):
         else:
             horizontal_flip = False
             rotation = 0.0
-            crop_top = max_crop_top // 2
-            crop_left = max_crop_left // 2
+            if self.validation_vertical_crop_position is ValidationVerticalCropPosition.TOP:
+                crop_top = 0
+            elif self.validation_vertical_crop_position is ValidationVerticalCropPosition.BOTTOM:
+                crop_top = max_crop_top
+            else:
+                crop_top = max_crop_top // 2
+            if self.validation_horizontal_crop_position is ValidationHorizontalCropPosition.LEFT:
+                crop_left = 0
+            elif self.validation_horizontal_crop_position is ValidationHorizontalCropPosition.RIGHT:
+                crop_left = max_crop_left
+            else:
+                crop_left = max_crop_left // 2
 
         return ImageAugmentationParameters(
             resized_height=resized_height,

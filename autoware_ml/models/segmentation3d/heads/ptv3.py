@@ -37,8 +37,6 @@ from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.segmentation3d.predictions import Segmentation3DPredictions
 from autoware_ml.databases.taxonomy import LabelTaxonomy
 from autoware_ml.losses.segmentation3d.lovasz import LovaszLoss
-from autoware_ml.metrics.eval_output import Segmentation3DEvalOutput
-from autoware_ml.metrics.segmentation3d.eval_output import segmentation3d_frames_eval_output
 from autoware_ml.models.segmentation3d.encoders.ptv3 import (
     Block,
     PointSequential,
@@ -591,8 +589,8 @@ def segmentation3d_point_loss(
     """Compute the segmentation losses with one term per voxel.
 
     Every voxel adds one cross entropy term, so dense areas near the sensor do not dominate
-    the loss. Voxels whose points disagree weigh more. Samples that only pad a streaming lane
-    take no part.
+    the loss. Voxels whose points disagree weigh more. Samples that pad a streaming lane take
+    no part.
 
     Args:
         head: Segmentation head owning the losses.
@@ -604,9 +602,9 @@ def segmentation3d_point_loss(
     """
     point_batch, voxels_data, label_batch = voxelized_points(batch_inputs)
     point_labels = _point_labels(label_batch)
-    padding_mask = batch_inputs.multi_task_gt_batch.padding_mask.to(point_labels.device)
+    supervised = batch_inputs.multi_task_gt_batch.supervised_mask().to(point_labels.device)
     point_labels = point_labels.masked_fill(
-        padding_mask[point_batch.batch_indices.long()], head.ignore_index
+        ~supervised[point_batch.batch_indices.long()], head.ignore_index
     )
     labels, weights = voxel_supervision(
         voxels_data.point_voxel_indices,
@@ -620,42 +618,6 @@ def segmentation3d_point_loss(
     return head.loss(seg3d_logits, labels, weights)
 
 
-def segmentation3d_eval_output(
-    seg3d_logits: torch.Tensor, batch_inputs: ModelBatchInputs
-) -> Segmentation3DEvalOutput:
-    """Gather the voxel predictions of the current frame points, per frame.
-
-    Produces the segmentation frames both segmentation suites read: one frame per
-    sample with the coordinates, predicted and target labels and per class softmax
-    scores of the current frame points inside the voxel grid. Sweep points only
-    shape the voxel features. They are found by their time lag and left out.
-
-    Args:
-        seg3d_logits: Voxel-level segmentation logits.
-        batch_inputs: Model inputs with the points, the voxels and the point labels. Per
-            frame metadata (ego pose, scene token) is passed through when the dataset supplies
-            it.
-
-    Returns:
-        The segmentation frames of the batch.
-    """
-    point_batch, voxels_data, label_batch = voxelized_points(batch_inputs)
-    points = point_batch.points
-    point_voxel_indices = voxels_data.point_voxel_indices
-    current = current_frame_mask(points, point_batch.timestamp_difference_dim)
-    scored = current & assigned_point_mask(point_voxel_indices)
-    point_logits = gather_point_logits(seg3d_logits, point_voxel_indices, scored)
-    return segmentation3d_frames_eval_output(
-        coord=points[scored, :3],
-        pred_labels=point_logits.argmax(dim=1),
-        target_labels=_point_labels(label_batch).long()[scored],
-        scores=torch.softmax(point_logits, dim=1),
-        frame_ids=point_batch.batch_indices.long()[scored],
-        num_frames=point_batch.batch_size,
-        batch_inputs=batch_inputs,
-    )
-
-
 def segmentation3d_predict_outputs(
     seg3d_logits: torch.Tensor, batch_inputs: ModelBatchInputs
 ) -> Segmentation3DPredictions:
@@ -667,13 +629,16 @@ def segmentation3d_predict_outputs(
 
     Returns:
         The predicted label and the class probabilities of every current-frame point inside
-        the voxel grid, in batch order.
+        the voxel grid, in batch order, and the mask of those points.
     """
     point_batch, voxels_data, _ = voxelized_points(batch_inputs)
     point_voxel_indices = voxels_data.point_voxel_indices
     current = current_frame_mask(point_batch.points, point_batch.timestamp_difference_dim)
     scored = current & assigned_point_mask(point_voxel_indices)
-    point_probs = torch.softmax(
-        gather_point_logits(seg3d_logits, point_voxel_indices, scored), dim=1
+    point_logits = gather_point_logits(seg3d_logits, point_voxel_indices, scored)
+    # The metrics decode outside autocast, where the softmax would keep half precision,
+    # whose rows miss a sum of one by more than the point cloud suite accepts.
+    point_probs = torch.softmax(point_logits, dim=1, dtype=torch.float32)
+    return Segmentation3DPredictions(
+        pred_labels=point_probs.argmax(dim=1), pred_probs=point_probs, point_mask=scored
     )
-    return Segmentation3DPredictions(pred_labels=point_probs.argmax(dim=1), pred_probs=point_probs)

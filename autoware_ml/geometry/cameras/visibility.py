@@ -12,19 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Which points and boxes the cameras of a frame see.
-
-A camera sees the volume bounded by five planes: the near plane in front of it and the four
-planes through its center and the edges of the image. A lidar to image matrix maps a point to
-``(u, v, depth)`` with the pixel at ``(u / depth, v / depth)``, so the pixel bound
-``u / depth <= width`` is the plane ``u <= width * depth``. The tests here read the planes and
-never divide by the depth, so a point beside or behind a camera is on a definite side of every
-plane where its pixel would be far off or mirrored.
-
-The image bounds are those of the image sampling
-(:func:`autoware_ml.ops.deformable_aggregation.image_deformable_aggregation.project_key_points`):
-a pixel center sits on the integer pixel coordinate, so the image spans ``[-0.5, size - 0.5]``.
-"""
+"""Which boxes the cameras of a frame see."""
 
 from __future__ import annotations
 
@@ -34,7 +22,6 @@ from torch import Tensor
 
 # Distance in meters of the near plane from the camera center
 DEFAULT_NEAR = 0.1
-NUM_PLANES = 5
 
 
 def outside_camera_planes(
@@ -42,33 +29,90 @@ def outside_camera_planes(
     lidar2images: Float[Tensor, "num_cameras 4 4"],
     image_size: tuple[int, int],
     near: float = DEFAULT_NEAR,
+    pixel_offset: float = 0.0,
 ) -> Bool[Tensor, "num_cameras *shape 5"]:
     """Tell on which side of the five planes of every camera the points lie.
+
+    A camera sees the volume bounded by five planes: the near plane in front of it and the four
+    planes through its center and the edges of the image. A lidar to image matrix maps a point to
+    ``(u, v, depth)`` with the pixel at ``(u / depth, v / depth)``, so the pixel bound
+    ``u / depth <= width`` is the plane ``u <= width * depth``. The tests here read the planes and
+    never divide by the depth, so a point beside or behind a camera is on a definite side of every
+    plane where its pixel would be far off or mirrored.
+
+    The image spans ``[0, size]`` in pixels by default, as it does for the 2D boxes projected from
+    the 3D boxes (:mod:`autoware_ml.transforms.camera.annotations2d`). A ``pixel_offset`` moves the
+    span to ``[-pixel_offset, size - pixel_offset]``: 0.5 is the span of an image whose pixel
+    centers sit on the integer pixel coordinates. The projection is a pinhole projection that
+    ignores the distortion coefficients, so the images must be undistorted.
+
+    The two spans along the width of an image 4 pixels wide, and five boxes in front of the
+    camera, each drawn as the extent of its eight corners along ``u``.
+    :func:`boxes_in_camera_views` filters out a box whose eight corners are all outside the same
+    plane. The height behaves the same way::
+
+        u in pixels             -0.5 0         1         2         3    3.5  4
+                                :    |         |         |         |    :    |
+        pixel_offset 0               [---------------------------------------]
+        pixel_offset 0.5        [---------------------------------------]
+
+        box A              AAAA :    |                                  :    |
+        box B                   :BBBB|                                  :    |
+        box C                   :  CCCCCCC                              :    |
+        box D                   :    |                                  :DDDD|
+        box E                   :    |                                  :    | EEEE
+
+    ==== ================================== ================== ====================
+    Box  Extent                             ``pixel_offset=0`` ``pixel_offset=0.5``
+    ==== ================================== ================== ====================
+    A    left of both spans                 filtered out       filtered out
+    B    between pixel -0.5 and pixel 0     filtered out       kept
+    C    across pixel 0                     kept               kept
+    D    between pixel 3.5 and pixel 4      kept               filtered out
+    E    right of both spans                filtered out       filtered out
+    ==== ================================== ================== ====================
 
     Args:
         points: Points in the lidar frame.
         lidar2images: Lidar frame to pixel matrices of the cameras.
         image_size: ``(height, width)`` of the images.
         near: Distance in meters of the near plane from the camera center.
+        pixel_offset: Offset in pixels of the image span, which is
+            ``[-pixel_offset, size - pixel_offset]``.
 
     Returns:
         Whether every point is on the outer side of the near, left, right, top and bottom
         plane of every camera, in that order.
     """
     height, width = image_size
+    # In double precision, so that a point at a plane falls on the same side whatever the
+    # precision of the caller: the product of single precision values rounds some onto the plane
     points = points.to(torch.float64)
-    homogeneous = torch.cat([points, torch.ones_like(points[..., :1])], dim=-1)
-    projected = torch.einsum(
-        "vij,...j->v...i", lidar2images.to(points)[:, :3], homogeneous
-    )  # (V, *shape, 3)
+    lidar2images = lidar2images.to(points)
+    num_cameras = lidar2images.shape[0]
+    rotations = lidar2images[:, :3, :3]  # (num_cameras, 3, 3)
+    translations = lidar2images[:, :3, 3]  # (num_cameras, 3)
+
+    # Every camera maps every point: rotation @ point + translation
+    flat_points = points.reshape(-1, 3)  # (num_points, 3)
+    projected = flat_points @ rotations.transpose(1, 2) + translations[:, None, :]
+    projected = projected.reshape((num_cameras,) + points.shape)  # (num_cameras, *shape, 3)
     u, v, depth = projected.unbind(dim=-1)
+
+    # The pixel of a point is (u / depth, v / depth) and the image spans [low, high] pixels
+    # along an axis. Each pixel bound is multiplied by the depth instead of dividing u and v by
+    # it: "u / depth < low" becomes "u < low * depth".
+    # The two agree in front of the camera. Behind it the division would mirror the point back
+    # into the image, and on the camera plane it would divide by zero.
+    low = -pixel_offset
+    right, bottom = width - pixel_offset, height - pixel_offset
     return torch.stack(
         [
-            depth < near,
-            u < -0.5 * depth,
-            u > (width - 0.5) * depth,
-            v < -0.5 * depth,
-            v > (height - 0.5) * depth,
+            depth < near,  # nearer than the near plane, or behind the camera
+            u < low * depth,  # left of the image
+            u > right * depth,  # right of the image
+            v < low * depth,  # above the image
+            v > bottom * depth,  # below the image
         ],
         dim=-1,
     )
@@ -100,6 +144,7 @@ def boxes_in_camera_views(
     lidar2images: Float[Tensor, "num_cameras 4 4"],
     image_size: tuple[int, int],
     near: float = DEFAULT_NEAR,
+    pixel_offset: float = 0.0,
 ) -> Bool[Tensor, " num_boxes"]:
     """Mark the boxes at least one camera can see a part of.
 
@@ -111,15 +156,23 @@ def boxes_in_camera_views(
     other way: a box past a corner of the viewing volume, outside two planes at once without
     being wholly outside either, counts as seen too.
 
+    The test is a pinhole test that ignores the distortion coefficients, so it holds for
+    undistorted images: near the border of a distorted image a visible box can lie outside a
+    side plane.
+
     Args:
         corners: The eight corners of every box in the lidar frame.
         lidar2images: Lidar frame to pixel matrices of the cameras.
         image_size: ``(height, width)`` of the images.
         near: Distance in meters of the near plane from the camera center.
+        pixel_offset: Offset in pixels of the image span, which is
+            ``[-pixel_offset, size - pixel_offset]``.
 
     Returns:
         Whether a camera sees every box, false for every box when there is no camera.
     """
-    outside = outside_camera_planes(corners, lidar2images, image_size, near)  # (V, N, 8, 5)
+    outside = outside_camera_planes(
+        corners, lidar2images, image_size, near, pixel_offset
+    )  # (V, N, 8, 5)
     rejected = outside.all(dim=2).any(dim=-1)  # (V, N)
     return (~rejected).any(dim=0)

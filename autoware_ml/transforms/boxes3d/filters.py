@@ -14,12 +14,13 @@
 
 """
 Filters of the 3D bounding boxes of a sample, by class, attribute, range, point count,
-camera view and overlap in the images.
+camera coverage and overlap in the images.
 The code is modified based on
 https://github.com/open-mmlab/mmdetection3d/blob/main/mmdet3d/datasets/transforms/transforms_3d.py.
 """
 
 from collections.abc import Sequence
+import math
 
 from jaxtyping import Bool, Float
 import torch
@@ -203,37 +204,7 @@ class BBoxesMinPointsFilter(BaseTransform):
         point_cloud_data: BasePoints = (
             model_gt_sample.point_cloud_data  # type: ignore[reportOptionalMemberAccess]
         )
-        points_in_bboxes = detection3d_gt_bboxes_3d.compute_points_in_bboxes(
-            points=point_cloud_data.coords,
-        )
-        return points_in_bboxes.sum(dim=1)
-
-
-class BBoxesPointCount(BaseTransform):
-    """Store the number of points inside every 3D bounding box of the sample's point cloud.
-
-    It runs after the point augmentations, so the count matches the points the model sees.
-    """
-
-    _required_keys = ["detection3d_gt_bboxes_3d", "point_cloud_data"]
-
-    def __init__(self) -> None:
-        """Initialize the BBoxesPointCount transform."""
-        super().__init__(probability=None)
-
-    def transform(self, model_gt_sample: ModelGTSample) -> ModelGTSample:
-        """Replace the stored point count of every box with its count in the current points."""
-        # This is checked in the _validate_required_keys()
-        detection3d_gt_bboxes_3d: BaseBBoxes3D = (
-            model_gt_sample.detection3d_gt_bboxes_3d  # type: ignore[reportOptionalMemberAccess]
-        )
-        point_cloud_data: BasePoints = (
-            model_gt_sample.point_cloud_data  # type: ignore[reportOptionalMemberAccess]
-        )
-        detection3d_gt_bboxes_3d.bbox_num_lidar_points = (
-            detection3d_gt_bboxes_3d.count_points_in_bboxes(points=point_cloud_data.coords)
-        )
-        return model_gt_sample
+        return detection3d_gt_bboxes_3d.count_points_in_bboxes(points=point_cloud_data.coords)
 
 
 class BBoxesRangeFilter(BaseTransform):
@@ -277,28 +248,42 @@ class BBoxesCameraVisibleFilter(BaseTransform):
     camera model nothing to detect an object there with. A box is kept when a part of it is
     inside the viewing volume of a camera, see
     :func:`~autoware_ml.geometry.cameras.visibility.boxes_in_camera_views`: a box in view is
-    never dropped, however close or long it is, and the test knows nothing of occlusion. The
-    metrics report the same selection through
-    :class:`~autoware_ml.metrics.filters.CameraVisibleFilter`.
+    never dropped, however close or long it is, and the test knows nothing of occlusion.
+
+    The test is a pinhole test through ``lidar2images`` that ignores the distortion
+    coefficients, so the images must be undistorted.
 
     The filter reads the projection and the size of the images as they are when it runs, so it
-    belongs after every transform that changes either: the resize, crop and flip of the images
-    and the rotation, scaling and translation of the scene.
+    belongs after every transform that changes either: the resize, crop, flip, rotation and
+    padding of the images, the rotation, scaling and translation of the scene, and a
+    perturbation of the calibration. A box that projects only onto the padding of an image
+    counts as seen.
     """
 
     _required_keys = ["detection3d_gt_bboxes_3d", "camera_image_data"]
 
-    def __init__(self, near: float = DEFAULT_NEAR) -> None:
+    def __init__(self, near: float = DEFAULT_NEAR, pixel_offset: float = 0.0) -> None:
         """Initialize the BBoxesCameraVisibleFilter transform.
 
         Args:
             near: Distance in meters of the near plane from the camera center. A part of a box
                 nearer to the camera than this is not seen.
+            pixel_offset: Offset of the image span, which is
+                ``[-pixel_offset, size - pixel_offset]``, in pixels of the images as they are
+                when the filter runs. Pick the convention of what reads the images. The
+                default 0.0 puts the pixel centers at the half pixel coordinates, the span of
+                the 2D boxes of ``LoadAnnotations2DFromBoxes3D``. 0.5 puts them at the integer
+                pixel coordinates, the convention of ``DepthLSSTransform``, whose frustum
+                samples run from pixel 0 to pixel ``size - 1``.
         """
         super().__init__(probability=None)
-        if near <= 0.0:
-            raise ValueError("near must be > 0.")
+        # A NaN would switch the planes off, and an infinite value would drop every box
+        if not (math.isfinite(near) and near > 0.0):
+            raise ValueError("near must be finite and > 0.")
+        if not math.isfinite(pixel_offset):
+            raise ValueError("pixel_offset must be finite.")
         self.near = float(near)
+        self.pixel_offset = float(pixel_offset)
 
     def transform(self, model_gt_sample: ModelGTSample) -> ModelGTSample:
         """Drop the boxes outside the viewing volume of every camera."""
@@ -318,6 +303,7 @@ class BBoxesCameraVisibleFilter(BaseTransform):
             camera_image_data.lidar2images,
             (int(height), int(width)),
             self.near,
+            self.pixel_offset,
         )
         detection3d_gt_bboxes_3d.remove_bboxes(visible_masks)
         return model_gt_sample
@@ -513,14 +499,14 @@ class BBoxesPhysicalFilter(BaseTransform):
             velocity = detection3d_gt_bboxes_3d.bbox_params[:, Box3DFieldIndex.VELOCITY_X :]
             velocity[~torch.isfinite(velocity)] = 0.0
 
-        is_finite_mask = torch.isfinite(detection3d_gt_bboxes_3d.bbox_params).all(dim=1)
-        has_positive_dims_mask = (detection3d_gt_bboxes_3d.dims > 0.0).all(dim=1)
+        params = detection3d_gt_bboxes_3d.bbox_params
+        velocity = params[:, Box3DFieldIndex.VELOCITY_X :]
         # Only the ground-plane velocity is bounded.
-        is_speed_physical_mask = (
+        is_speed_physical_mask = torch.isfinite(velocity).all(dim=1) & (
             torch.linalg.norm(detection3d_gt_bboxes_3d.velocity[:, :2], dim=1)
             <= self.max_absolute_speed
         )
 
-        keep_bboxes_mask = is_finite_mask & has_positive_dims_mask & is_speed_physical_mask
+        keep_bboxes_mask = detection3d_gt_bboxes_3d.valid_physical_masks & is_speed_physical_mask
         detection3d_gt_bboxes_3d.remove_bboxes(keep_bboxes_mask)
         return model_gt_sample

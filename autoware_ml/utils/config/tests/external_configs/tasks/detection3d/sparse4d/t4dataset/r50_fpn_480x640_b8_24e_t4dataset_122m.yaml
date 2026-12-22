@@ -1,0 +1,36 @@
+# @package _global_
+# Temporal camera Sparse4D detection on the 10 Hz streams of the test database.
+defaults:
+  - base_122m
+  - /database@database: t4dataset/t4dataset_base
+  - override /database/t4dataset/taxonomy/detection3d@taxonomy.detection3d: default_dynamic
+  - override /ego@ego: default_t4dataset
+  - _self_
+
+batch_size: 8
+num_workers: 8
+experiment_group_name: sparse4d/${database.version}/t4dataset
+experiment_name: r50_fpn_480x640_b8_24e_t4dataset_122m
+
+# The pretrained image backbone trains at a tenth of the learning rate of the head
+image_backbone_lr_scale: 0.1
+
+model:
+  bbox_head:
+    image:
+      # The cameras of a T4 frame fire some tens of milliseconds off its lidar sweep
+      time_offset_embed: standalone
+  # Peaks of 2e-4, sized for 8 GPUs x 8 lanes
+  scheduler:
+    warmup_epochs: 2
+    max_lr_factor: 5.0
+
+optimizer:
+  lr: 0.00004
+
+trainer:
+  max_epochs: 24
+
+callbacks:
+  dynamic_validation:
+    epoch_intervals: [[0, 1]]

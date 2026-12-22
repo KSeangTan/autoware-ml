@@ -13,24 +13,6 @@ PointTransformerV3 is a LiDAR encoder for LiDAR 3D semantic segmentation and
 - Detection: `PTv3Det3DBEVNeck` fuses the two coarsest encoder stages
   (`PTv3Det3DFeatureFusion`), scatters them onto a dense BEV canvas at the
   detection-head resolution, and feeds a `TransFusionHead`.
-- Temporal detection (experimental): `PTv3Det3DSeg3DSparse4DModel` runs a
-  feature pyramid that fuses the deepest encoder stage top-down into finer ones
-  (`PTv3Det3DFeaturePyramid`) next to the segmentation head, and feeds a
-  `Sparse4DHead`, whose queries sample the sparse voxels at keypoints around
-  their anchors with no BEV canvas, and carry the most confident instances from
-  one frame of a scenario to the next. The keypoints sample the sparse voxels,
-  dense BEV maps of the stages, or both, or the queries attend to every cell of
-  the BEV maps with the shared positional embedding of CMT in place of the
-  keypoint sampling. `Sparse4DDetectionModel` runs the same
-  head on the BEVFusion lidar network instead: its lidar branch `Sparse4DLidar`
-  holds the sin/cos voxel encoder, the sparse encoder, the SECOND backbone and
-  FPN of `BEVFusionLidar`, reading single frames without a time lag, and the
-  queries sample the BEV map of the neck, placed on the voxel grid with its
-  cell size. The detector has a camera branch slot that is not supported yet. With
-  a camera branch, the add-on `detection3d/sparse4d/focal2d_head` trains the
-  image features with `FocalHead2D`, the auxiliary 2D head of StreamPETR, on
-  the 2D boxes `LoadAnnotations2DFromBoxes3D` projects into every camera. The
-  head reads one map of the image neck and never runs in inference.
 
 The models read single lidar frames, every point as `(x, y, z, intensity)`. The voxel feature
 encoder turns each voxel into the mean x, y, z and intensity of its points, 4 features per voxel,
@@ -62,52 +44,19 @@ implementation so ONNX export remains supported.
 
 ## Available Configurations
 
-| Config Name                                                  | Task                         | Dataset   | Head        | Range | Purpose                                                  |
-| ------------------------------------------------------------ | ---------------------------- | --------- | ----------- | ----- | -------------------------------------------------------- |
-| `segmentation3d/ptv3/nuscenes/voxel005_b16_50e_nuscenes_51m` | segmentation3d               | nuScenes  | Seg decoder | 51 m  | nuScenes segmentation                                    |
-| `segmentation3d/ptv3/t4dataset/base_voxel012_122m`           | segmentation3d               | T4Dataset | Seg decoder | 122 m | T4Dataset segmentation                                   |
-| `detection3d/ptv3/nuscenes/voxel005_b16_30e_nuscenes_51m`    | detection3d                  | nuScenes  | TransFusion | 51 m  | nuScenes detection                                       |
-| `detection3d/ptv3/t4dataset/base_voxel012_122m`              | detection3d                  | T4Dataset | TransFusion | 122 m | T4Dataset detection                                      |
-| `multi/ptv3/nuscenes/voxel005_b16_100e_nuscenes_51m`         | segmentation3d + detection3d | nuScenes  | TransFusion | 51 m  | Joint segmentation + detection                           |
-| `multi/ptv3/t4dataset/base_voxel012_122m`                    | segmentation3d + detection3d | T4Dataset | TransFusion | 122 m | Joint segmentation + detection                           |
-| `detection3d/sparse4d/t4dataset/base_voxel0170_122m`         | detection3d                  | T4Dataset | Sparse4D    | 122 m | Temporal detection on the BEVFusion lidar network        |
-| `multi/ptv3_sparse4d/t4dataset/base_voxel012_122m`           | segmentation3d + detection3d | T4Dataset | Sparse4D    | 122 m | Joint segmentation + temporal detection on 10 Hz streams |
+| Config Name                                                  | Task                         | Dataset   | Head        | Range | Purpose                        |
+| ------------------------------------------------------------ | ---------------------------- | --------- | ----------- | ----- | ------------------------------ |
+| `segmentation3d/ptv3/nuscenes/voxel005_b16_50e_nuscenes_51m` | segmentation3d               | nuScenes  | Seg decoder | 51 m  | nuScenes segmentation          |
+| `segmentation3d/ptv3/t4dataset/base_voxel012_122m`           | segmentation3d               | T4Dataset | Seg decoder | 122 m | T4Dataset segmentation         |
+| `detection3d/ptv3/nuscenes/voxel005_b16_30e_nuscenes_51m`    | detection3d                  | nuScenes  | TransFusion | 51 m  | nuScenes detection             |
+| `detection3d/ptv3/t4dataset/base_voxel012_122m`              | detection3d                  | T4Dataset | TransFusion | 122 m | T4Dataset detection            |
+| `multi/ptv3/nuscenes/voxel005_b16_100e_nuscenes_51m`         | segmentation3d + detection3d | nuScenes  | TransFusion | 51 m  | Joint segmentation + detection |
+| `multi/ptv3/t4dataset/base_voxel012_122m`                    | segmentation3d + detection3d | T4Dataset | TransFusion | 122 m | Joint segmentation + detection |
 
 The T4Dataset rows are bases. They declare the classes the model trains and require the taxonomy
 that folds the labels of the database onto them, so a T4Dataset experiment that binds one lives in
 an external config root, see
 [Configuration](../user-guide/configuration.md#external-configs-and-scenario-lists).
-
-### Sparse4D configurations
-
-Every joint Sparse4D experiment binds the base `multi/ptv3_sparse4d/t4dataset/base_voxel012_122m`
-and adds features with these configs under its `t4dataset/` directory:
-
-| Add-on                       | Adds                                                              |
-| ---------------------------- | ----------------------------------------------------------------- |
-| `base_bev_level`             | One dense BEV level (0.96 m) sampled next to the sparse voxels    |
-| `base_sparse_bev_multiscale` | A three scale BEV pyramid (0.48, 0.96, 1.92 m) next to the voxels |
-| `base_bev_multiscale`        | The three scale BEV pyramid in place of the sparse voxels         |
-| `base_bev_attention`         | Cross attention over every cell of the pyramid, no keypoints      |
-
-Every joint lidar experiment comes in four samplings, named by the suffix of its config: none
-for the sparse voxels, `_sparse_bev`, `_sparse_bev_multiscale` and `_bev`. The experiment and its
-three variants live in the external config root, each variant binds the experiment and one add-on:
-
-```yaml title="/path/to/configs/tasks/multi/ptv3_sparse4d/t4dataset/my_experiment_bev.yaml"
-# @package _global_
-defaults:
-  - my_experiment
-  - base_bev_multiscale
-  - _self_
-
-experiment_name: my_experiment_bev
-```
-
-The detection only experiments bind `detection3d/sparse4d/t4dataset/base_voxel0170_122m`, the
-dynamic classes of BEVFusion on its lidar network, and take no add-on: the head samples the BEV
-map of the neck as it is. The add-on `detection3d/sparse4d/base_bev_attention` replaces the
-keypoint sampling with cross attention over every cell of the map.
 
 ## Training
 
@@ -115,15 +64,6 @@ keypoint sampling with cross attention over every cell of the map.
 autoware-ml train --config-name segmentation3d/ptv3/nuscenes/voxel005_b16_50e_nuscenes_51m
 autoware-ml train --config-name detection3d/ptv3/nuscenes/voxel005_b16_30e_nuscenes_51m
 autoware-ml train --config-name multi/ptv3/nuscenes/voxel005_b16_100e_nuscenes_51m
-```
-
-The Sparse4D head reads k-means anchors of the training boxes. Generate them once per experiment,
-they land in the anchor file of the config under the cache directory. The script takes the config
-name like the CLI, from the bundled or the external config root:
-
-```bash
-python -m autoware_ml.scripts.generate_anchors \
-    --config-name multi/ptv3_sparse4d/t4dataset/<experiment>
 ```
 
 For a pipeline validation run:
@@ -177,11 +117,39 @@ autoware-ml test \
 ## Deployment
 
 PointTransformerV3 ONNX export is available. The PTv3 configs keep
-`deploy.tensorrt.enabled=false`: the engines need the sparse convolution and
-`SegmentCSR` plugins (`autoware::GetIndicePairsImplicitGemm`, `ImplicitGemm`,
-`SegmentCSR`), which a deploy loads from `deploy.tensorrt.plugin_libraries` (see
-[TensorRT Settings](../user-guide/deployment.md#tensorrt-settings)), and the
-configs do not set the TensorRT shapes of the graphs' dynamic inputs yet.
+`deploy.tensorrt.enabled=false`: the `ptv3_encoder` and `ptv3_seg3d_head` engines
+need the sparse convolution and `SegmentCSR` plugins
+(`autoware::GetIndicePairsImplicitGemm`, `ImplicitGemm`, `SegmentCSR`) of
+`autoware_tensorrt_plugins`, which the image does not include. A deploy lists the
+libraries that hold them (see
+[TensorRT Settings](../user-guide/deployment.md#tensorrt-settings)).
+
+The T4 bases on the 12 cm grid (`segmentation3d`, `detection3d` and `multi`) carry
+the TensorRT profile of every graph in `tensorrt_voxel012_122m.yaml`: one table of
+voxel counts, the input first and then the output of each pooling, from which
+`voxel_count_axis_ranges` gives every dynamic axis of the graphs its range. With the
+libraries built, a deploy of one of their experiments builds the engines as well:
+
+```bash
+autoware-ml deploy \
+    --config-name <T4 experiment on a base_voxel012_122m> \
+    --weights <checkpoint> \
+    deploy.tensorrt.enabled=true \
+    'deploy.tensorrt.plugin_libraries=[/path/to/libautoware_tensorrt_plugins.so,/path/to/libautoware_tensorrt_plugins_spconv.so]'
+```
+
+The counts are those of a single sweep: 16,000 to 202,000 voxels, with 128,000 as
+the optimum. The preprocessing keeps up to `max_voxels` (524,288) voxels, so a
+frame can exceed a range: the engine runner then stops with an error naming the
+input and the range, where the `autoware_ptv3` node clips the frame. No frame is
+truncated or skipped here.
+
+The LitePT configs built on these bases take the same table. Their encoder exports
+fewer inputs than it declares (see the export contract in [LitePT](litept.md)); the
+ranges go by axis, so the inputs the export keeps get theirs.
+
+The nuScenes configs have no TensorRT profile, so they export the ONNX graphs
+only:
 
 ```bash
 autoware-ml deploy \
@@ -324,55 +292,27 @@ by the model's `deployment_graphs()`:
   detection head tensors under the names `TransFusionHead.export_output_names`
   declares: `dense_heatmap`, `query_heatmap_score`, `query_labels`, `heatmap`,
   `center`, `height`, `dim`, `rot`, and `vel` when the head regresses velocity.
-  The temporal Sparse4D graph instead consumes the stage features from the finest pyramid stage to the deepest one with the
-  pooling clusters and voxel coordinates in between, plus the deepest voxel
-  coordinates when the pyramid keeps that stage as a level, and takes the instance
-  memory of the last frame (`temp_instance_feature`, `temp_anchor`,
-  `temp_confidence`) with the continuity gate `temp_valid`, the frame gap
-  `time_interval` and the transform `prev2current` from the last frame into
-  the current one. The runtime opens the gate only for a frame gap within the
-  `min_time_interval` and `max_time_interval` of the artifact metadata and
-  passes `default_time_interval` otherwise. Besides the last decoder layer of
-  every query (`classification`, `prediction`, `quality`) it returns the memory of the
-  next frame (`temp_*_out`) and `temp_query_index_out`, the query every
-  memory slot was selected from, which lets the runtime carry the track of a
-  query into its slot. Every decoder layer samples the stages with one
-  `autoware::SparseDeformableAggregation` node, which reads the keypoints, the
-  sampling weights and the padded features and dense voxel lookups of every
-  stage, and is served by the TensorRT plugin of the same name.
-- `sparse4d_lidar` - the detection only Sparse4D model exports one graph
-  instead: the single-sample voxel inputs of `bevfusion_lidar` (`voxels`,
-  `coors`, `num_points_per_voxel`) followed by the instance memory inputs
-  above, returning the frame outputs and the memory of the next frame. The BEV
-  maps are sampled with plain `GridSample` nodes.
 
 ## Implementation
 
-| Path                                                                      | Description                                        |
-| ------------------------------------------------------------------------- | -------------------------------------------------- |
-| `autoware_ml/models/segmentation3d/ptv3.py`                               | PTv3 Lightning model wrapper                       |
-| `autoware_ml/models/segmentation3d/heads/ptv3.py`                         | PTv3 segmentation decoder head                     |
-| `autoware_ml/models/detection3d/ptv3.py`                                  | PTv3 BEV neck and detection model wrapper          |
-| `autoware_ml/models/detection3d/heads/transfusions/transfusion_head.py`   | TransFusion detection head                         |
-| `autoware_ml/models/detection3d/heads/sparse4d/sparse4d_head.py`          | Sparse4D temporal query detection head             |
-| `autoware_ml/models/detection3d/heads/sparse4d/cmt_position_embedding.py` | CMT positional embedding of the BEV attention      |
-| `autoware_ml/models/detection3d/main_modules/sparse4d.py`                 | Sparse4D detector wrapper                          |
-| `autoware_ml/models/detection3d/main_modules/sparse4ds/`                  | Sparse4D lidar branch and export wrapper           |
-| `autoware_ml/models/multi/ptv3_det3d_seg3d_sparse4d.py`                   | PTv3 segmentation and Sparse4D model wrapper       |
-| `autoware_ml/scripts/generate_anchors.py`                                 | Sparse4D anchors from the training boxes           |
-| `autoware_ml/models/segmentation3d/encoders/ptv3.py`                      | Reusable PTv3 encoder components                   |
-| `autoware_ml/models/segmentation3d/encoders/voxel.py`                     | Voxel feature encoders of single frames and sweeps |
-| `autoware_ml/utils/point_cloud/`                                          | Shared point-cloud utilities and serialization     |
-| `autoware_ml/ops/segment/segment_csr.py`                                  | Segment reduction export operator                  |
-| `autoware_ml/ops/deformable_aggregation/`                                 | Sparse4D keypoint sampling export operators        |
-| `autoware_ml/losses/segmentation3d/`                                      | Segmentation losses used by PTv3                   |
-| `autoware_ml/datamodule/t4dataset/dataset.py`                             | T4Dataset records as a dataset                     |
-| `autoware_ml/datamodule/nuscenes/dataset.py`                              | nuScenes dataset                                   |
-| `autoware_ml/datamodule/t4dataset/segmentation3d.py`                      | Semantic masks of a T4Dataset record               |
-| `autoware_ml/datamodule/common/detection3d.py`                            | 3D boxes of a record                               |
-| `autoware_ml/transforms/point_cloud/`                                     | Shared point-cloud transforms used by PTv3         |
-| `autoware_ml/configs/tasks/segmentation3d/ptv3/`                          | Segmentation experiment configurations             |
-| `autoware_ml/configs/tasks/detection3d/ptv3/`                             | Detection experiment configurations                |
+| Path                                                                    | Description                                        |
+| ----------------------------------------------------------------------- | -------------------------------------------------- |
+| `autoware_ml/models/segmentation3d/ptv3.py`                             | PTv3 Lightning model wrapper                       |
+| `autoware_ml/models/segmentation3d/heads/ptv3.py`                       | PTv3 segmentation decoder head                     |
+| `autoware_ml/models/detection3d/ptv3.py`                                | PTv3 BEV neck and detection model wrapper          |
+| `autoware_ml/models/detection3d/heads/transfusions/transfusion_head.py` | TransFusion detection head                         |
+| `autoware_ml/models/segmentation3d/encoders/ptv3.py`                    | Reusable PTv3 encoder components                   |
+| `autoware_ml/models/segmentation3d/encoders/voxel.py`                   | Voxel feature encoders of single frames and sweeps |
+| `autoware_ml/utils/point_cloud/`                                        | Shared point-cloud utilities and serialization     |
+| `autoware_ml/ops/segment/segment_csr.py`                                | Segment reduction export operator                  |
+| `autoware_ml/losses/segmentation3d/`                                    | Segmentation losses used by PTv3                   |
+| `autoware_ml/datamodule/t4dataset/dataset.py`                           | T4Dataset records as a dataset                     |
+| `autoware_ml/datamodule/nuscenes/dataset.py`                            | nuScenes dataset                                   |
+| `autoware_ml/datamodule/t4dataset/segmentation3d.py`                    | Semantic masks of a T4Dataset record               |
+| `autoware_ml/datamodule/common/detection3d.py`                          | 3D boxes of a record                               |
+| `autoware_ml/transforms/point_cloud/`                                   | Shared point-cloud transforms used by PTv3         |
+| `autoware_ml/configs/tasks/segmentation3d/ptv3/`                        | Segmentation experiment configurations             |
+| `autoware_ml/configs/tasks/detection3d/ptv3/`                           | Detection experiment configurations                |
 
 ## Acknowledgment
 

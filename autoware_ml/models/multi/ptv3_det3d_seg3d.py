@@ -34,9 +34,7 @@ import torch.nn as nn
 from torch.optim import Optimizer
 from torch.optim.lr_scheduler import LRScheduler
 
-from autoware_ml.dataclasses.batch.detection3d import Detection3DGTBatch
 from autoware_ml.dataclasses.models.detection3d.head_outputs import Detection3DHeadOutputs
-from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
@@ -44,13 +42,18 @@ from autoware_ml.dataclasses.models.segmentation3d.head_outputs import Segmentat
 from autoware_ml.deployment.graphs import DeploymentGraph
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
+from autoware_ml.metrics.segmentation3d.eval_output import segmentation3d_eval_output
 from autoware_ml.models.detection3d.task_modules.partial_annotations import PartialAnnotations
 from autoware_ml.models.detection3d.ptv3 import PTv3Det3DBEVNeck, PTv3Det3DHeadExportModule
+from autoware_ml.models.multi.detection3d_frames import (
+    detection3d_frame_mask,
+    detection3d_gt_batch,
+    empty_unsupervised_predictions,
+)
 from autoware_ml.models.segmentation3d.encoders.ptv3 import PointTransformerV3Encoder
 from autoware_ml.models.segmentation3d.encoders.voxel import VoxelFeatureEncoder
 from autoware_ml.models.segmentation3d.heads.ptv3 import (
     PTv3Seg3DDecoderHead,
-    segmentation3d_eval_output,
     segmentation3d_point_loss,
     segmentation3d_predict_outputs,
 )
@@ -61,70 +64,6 @@ from autoware_ml.models.segmentation3d.ptv3_base import (
     PTv3Seg3DHeadExportModule,
     split_block_parameters,
 )
-
-
-def detection3d_gt_batch(batch_inputs: ModelBatchInputs) -> Detection3DGTBatch:
-    """Read the detection ground truth of the batch.
-
-    Args:
-        batch_inputs: Model inputs of the batch.
-
-    Returns:
-        The detection ground truth.
-
-    Raises:
-        ValueError: If the batch carries no detection ground truth.
-    """
-    gt_detections = batch_inputs.multi_task_gt_batch.detection3d_gt_batch
-    if gt_detections is None:
-        raise ValueError("PTv3 det3d seg3d needs the 3D detection ground truth of the batch.")
-    return gt_detections
-
-
-def detection3d_frame_mask(gt_detections: Detection3DGTBatch) -> torch.Tensor:
-    """Return the per-frame detection supervision mask.
-
-    Supervision is carried by the annotations themselves: a frame with no ground-truth box
-    contributes no detection supervision. This includes genuinely empty scenes, which therefore
-    provide no pure-background signal - the deliberate price of not carrying a separate flag.
-
-    Args:
-        gt_detections: Detection ground truth of the batch.
-
-    Returns:
-        Boolean tensor of shape ``(batch_size,)``.
-    """
-    return gt_detections.gt_valid_bboxes > 0
-
-
-def empty_unsupervised_predictions(
-    predictions: Sequence[Detection3DSamplePredictions], det3d_mask: torch.Tensor
-) -> list[Detection3DSamplePredictions]:
-    """Empty the predictions of the frames without detection supervision.
-
-    Such frames still contribute one (empty) entry: the detection metric state must grow by
-    exactly one entry per frame on every rank, or torchmetrics' per-element list-state
-    ``all_gather`` deadlocks under DDP when ranks see different seg/det frame mixes. Empty
-    prediction + empty ground truth is metric-neutral.
-
-    Args:
-        predictions: Decoded predictions, one per frame.
-        det3d_mask: Per-frame detection supervision mask.
-
-    Returns:
-        The predictions with the unsupervised frames emptied.
-    """
-    return [
-        prediction
-        if flagged
-        else Detection3DSamplePredictions(
-            bboxes_3d=prediction.bboxes_3d[:0],
-            scores_3d=prediction.scores_3d[:0],
-            labels_3d=prediction.labels_3d[:0],
-            instance_ids=None if prediction.instance_ids is None else prediction.instance_ids[:0],
-        )
-        for prediction, flagged in zip(predictions, det3d_mask.tolist(), strict=True)
-    ]
 
 
 class PTv3Det3DSeg3DModel(PTv3BaseModel):
@@ -314,16 +253,16 @@ class PTv3Det3DSeg3DModel(PTv3BaseModel):
         deadlocks under DDP when ranks see different seg/det frame mixes.
         Empty prediction + empty ground truth is metric-neutral.
         """
+        predictions = self.decode_outputs(batch, outputs)
         det3d_mask = detection3d_frame_mask(detection3d_gt_batch(batch))
-        predictions = empty_unsupervised_predictions(
-            self.bbox_head.decode_outputs(outputs=outputs.detection3d()).detection3d_predictions,
-            det3d_mask,
+        scored_detection3d = empty_unsupervised_predictions(
+            predictions.detection3d_predictions, det3d_mask
         )
         return EvalOutput(
             detection3d=detection3d_eval_output(
-                ModelPredictions(detection3d_predictions=predictions), batch
+                ModelPredictions(detection3d_predictions=scored_detection3d), batch
             ),
-            segmentation3d=segmentation3d_eval_output(outputs.segmentation3d().logits, batch),
+            segmentation3d=segmentation3d_eval_output(predictions, batch),
         )
 
     def decode_outputs(
@@ -337,7 +276,8 @@ class PTv3Det3DSeg3DModel(PTv3BaseModel):
             outputs: Raw outputs returned by :meth:`forward`.
 
         Returns:
-            The decoded boxes of every sample and the label of every original point.
+            The decoded boxes of every sample and the label of every current-frame point
+            inside the voxel grid.
         """
         detection3d_predictions = self.bbox_head.decode_outputs(outputs=outputs.detection3d())
         return ModelPredictions(

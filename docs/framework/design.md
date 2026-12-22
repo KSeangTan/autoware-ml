@@ -105,7 +105,6 @@ class DataModule(L.LightningDataModule):
         test_dataloader: DataLoaderConfig | None,
         predict_dataloader: DataLoaderConfig | None,
         train_frame_sampling: FrameSamplingConfig | None,
-        streaming: bool = False,
     ) -> None:
         ...
 ```
@@ -129,16 +128,33 @@ joins the scenes, the training split reshuffling them every epoch from `seed`, a
 frames, each scene in time order, into one lane per batch position of every rank. The lanes differ
 by at most one frame, and a shorter lane ends with a padding slot that repeats its last frame, so
 every rank runs the same number of batches and every split serves every frame exactly once as a real
-sample. The `stream_max_frames` of a dataloader cuts longer scenes into consecutive streams first.
-The batch flags the padding slots in `ModelGTBatch.padding_mask`: a model leaves them out of
-its loss, and the logged batch size (`num_real_samples()`) and the detection metrics leave them
-out; the detection eval output still lists them, flagged, so every GPU gathers as many frames. A
-prediction writer drops them by the mask it gets with the batch. Anything that would reorder the
-frames is refused: frame sampling, a shuffling dataloader and `trainer.overfit_batches` (shorten a
-run with `limit_train_batches` / `limit_val_batches` instead). A model config switches to it by
-composing `/datamodule/streaming@datamodule: default_streaming_datamodule` after its database
-datamodule. A dataloader of it can augment every frame of a scene alike, see
-[Stream-consistent augmentation](#stream-consistent-augmentation).
+sample. Its dataloaders take a `StreamingDataLoaderConfig`, which the streaming config composes, and
+the `scene_split_num` of one first splits every scene into that many consecutive streams whose
+lengths differ by at most one. The batch flags the padding slots in `ModelGTBatch.padding_mask`: a
+model leaves them out of its loss, and the logged batch size (`num_supervised_samples()`) and every
+metric suite leave them out. Their frames stay in the eval output, flagged by `is_padding`, so every
+GPU gathers as many frames. A prediction writer drops them by the mask it gets with the batch.
+Anything that would reorder the frames is refused: frame sampling, a shuffling dataloader and
+`trainer.overfit_batches` (shorten a run with `limit_train_batches` / `limit_val_batches` instead).
+A model config switches to it by composing `/datamodule/streaming@datamodule:
+default_streaming_datamodule` after its database datamodule. A dataloader of it can augment every
+frame of a scene alike, see [Stream-consistent augmentation](#stream-consistent-augmentation).
+
+A scene annotated only at its key frames streams at the full lidar rate when its dataset sets
+`non_key_frames: true`, which only T4Dataset serves. The records then also hold the frames between
+the key frames, with their sweeps but no camera frames, no boxes and no masks, and
+`FrameMetaSample.key_frame` tells them apart. With `sample_steps` above 1 only every
+`sample_steps`-th key frame keeps its annotations, the other key frames stream like the frames
+between them, so a fully annotated scene can stream at its lidar rate and be scored at a lower one.
+The dataset writes the ignore index on the points of these frames, so a segmentation loss that
+honours it learns nothing from them. `ModelGTBatch.supervised_mask()` flags the key frames that pad
+no lane. It sets the logged batch size (`num_supervised_samples()`), and the point loss of the PTv3
+segmentation heads ignores the other samples. The metrics score the key frames only. Such a dataset
+serves the test and predict splits only: models train and validate on annotated frames, so the
+datamodule refuses a training or validation split that holds one, and no dataset naming cameras
+reads a split that holds one. The other datasets of the database are not affected. A model whose
+losses leave these frames out sets `skips_unsupervised_frames`. Every other model refuses a test run
+on such frames when it is set up, and a batch that holds one outside of prediction.
 
 ### Dataset
 
@@ -265,16 +281,35 @@ These draw for every frame on its own, with the flag on as well:
 
 Every other transform draws nothing. `CalibrationMisalignment` therefore gives every frame of a
 scene another miscalibration, which a real drive does not have. `ShuffleCameraOrder` has to run
-after a per-camera `ResizeCropFlipRotImage` in a consistent stream: the image augmentation of a
-camera belongs to its position in the camera order, which the shuffle changes from frame to frame.
+after a per-camera `ResizeCropFlipRotImage` or `CoverResizeCropFlipRotImage` in a consistent
+stream: the image augmentation of a camera belongs to its position in the camera order, which the
+shuffle changes from frame to frame.
 
-`ResizeCropFlipRotImage` has `per_camera_augmentation`, true by default, to choose whether the
-cameras of one frame draw their own augmentation or share one. It holds with and without the flag:
+`ResizeCropFlipRotImage` and `CoverResizeCropFlipRotImage` have `per_camera_augmentation`, true by
+default, to choose whether the cameras of one frame draw their own augmentation or share one. It
+holds with and without the flag:
 
 |                       | `per_camera_augmentation: true`                        | `per_camera_augmentation: false`           |
 | --------------------- | ------------------------------------------------------ | ------------------------------------------ |
 | **No stream**         | every camera of every frame draws its own              | one draw per frame, shared by its cameras  |
 | **Consistent stream** | every camera has its own draw, alike over the scene    | one draw for all cameras of the scene      |
+
+`CoverResizeCropFlipRotImage` places its crop in validation as `validation_vertical_crop_position`
+(`center`, `top` or `bottom`) and `validation_horizontal_crop_position` (`center`, `left` or
+`right`) ask. Both take a member of their enum and reject a plain string, so a config builds the
+member:
+
+```yaml
+- _target_: autoware_ml.transforms.camera.resize.CoverResizeCropFlipRotImage
+  target_size: [256, 704]
+  training: false
+  validation_vertical_crop_position:
+    _target_: autoware_ml.transforms.camera.resize.ValidationVerticalCropPosition
+    _args_: [top]
+  validation_horizontal_crop_position:
+    _target_: autoware_ml.transforms.camera.resize.ValidationHorizontalCropPosition
+    _args_: [center]
+```
 
 A transform supports it by setting `stream_consistent` and implementing `transform_in_stream`,
 which draws from the random state it is given instead of the global one of NumPy:
@@ -326,7 +361,7 @@ changes replaced. The model inputs are a typed `ModelBatchInputs`. It holds the 
 `ModuleBaseModel.on_after_batch_transfer()` applies the preprocessor. Output-side
 shaping (e.g., logits -> probabilities, voxel-to-point scatter) lives
 **inside the model**, not in a framework pipeline: each model handles it in
-its own `forward()`, `compute_metrics()`, `build_eval_output()` and `decode_outputs()`.
+its own `forward()`, `compute_metrics()` and `decode_outputs()`.
 Keeping this logic in the model class avoids invisible load-bearing dependencies
 between config composition and metric correctness.
 
@@ -359,8 +394,8 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
     ) -> MappingProxyType[str, Float32[torch.Tensor, " num_losses"]]:
         ...  # abstract, returns at least "loss"
 
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: Any) -> EvalOutput:
-        ...  # the typed eval output the metric suites read, empty by default
+    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
+        ...  # decodes the outputs and pairs them with the ground truth for the metric suites
 
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs
@@ -383,6 +418,9 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
         device: torch.device,
     ) -> Mapping[str, Shaped[torch.Tensor, "*shape"]]:
         ...  # the deployed inference: the PyTorch code between the graphs
+
+    def deployment_reset(self) -> None:
+        ...  # forget what deployment_forward() keeps, so the next run starts a sequence
 
     def build_export_specs(self, multi_task_batch_inputs: ModelBatchInputs) -> dict[str, ExportSpec]:
         ...  # one spec per declared graph; hand-written specs for the models without graphs

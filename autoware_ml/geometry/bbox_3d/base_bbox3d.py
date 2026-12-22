@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import copy
+import hashlib
 from collections.abc import Sequence
 
 from jaxtyping import Float32, Int32, Int64, Bool
@@ -67,8 +68,8 @@ class BaseBBoxes3D(ABC):
             bbox_labels (Int32[Tensor, "num_bboxes"]): The labels of the 3D bounding boxes.
             bbox_label_names (Sequence[str]): The label names of the 3D bounding boxes.
             bbox_num_lidar_points (Int32[Tensor, "num_bboxes"]): The number of LiDAR points in each 3D bounding box.
-            bbox_instance_ids (Int64[Tensor, "num_bboxes"]): Object identity of every box, equal across
-                the frames of a scene.
+            bbox_instance_ids (Int64[Tensor, "num_bboxes"]): Object identity of every box,
+                equal across the frames of a scene.
             bbox_center_coordinate_type (Box3DCenterCoordinateType): The center coordinate type of the 3D bounding boxes.
                 It only support "gravity_center (center of z is in the middle)" for now.
                 We specify this to make sure users are aware of the center coordinate type being used.
@@ -127,6 +128,7 @@ class BaseBBoxes3D(ABC):
         return (
             torch.equal(self.bbox_params, other.bbox_params)
             and torch.equal(self.bbox_labels, other.bbox_labels)
+            and torch.equal(self.bbox_instance_ids, other.bbox_instance_ids)
             and self.bbox_label_names == other.bbox_label_names
             and self.bbox_center_coordinate_type == other.bbox_center_coordinate_type
             and self.bbox_attributes == other.bbox_attributes
@@ -209,21 +211,6 @@ class BaseBBoxes3D(ABC):
             (num_bboxes,): The number of points in each 3D bounding box.
         """
         return self._bbox_num_lidar_points
-
-    @bbox_num_lidar_points.setter
-    def bbox_num_lidar_points(self, num_lidar_points: Int32[Tensor, " num_bboxes"]) -> None:
-        """
-        Set the number of points in each 3D bounding box.
-
-        Args:
-            num_lidar_points: Number of points in each 3D bounding box.
-        """
-        if num_lidar_points.shape != self._bbox_num_lidar_points.shape:
-            raise ValueError(
-                f"Expected {tuple(self._bbox_num_lidar_points.shape)} point counts, got "
-                f"{tuple(num_lidar_points.shape)}."
-            )
-        self._bbox_num_lidar_points = num_lidar_points.to(dtype=torch.int32)
 
     @property
     def bbox_instance_ids(self) -> Int64[Tensor, " num_bboxes"]:
@@ -354,6 +341,20 @@ class BaseBBoxes3D(ABC):
                 Box3DFieldIndex.VELOCITY_Z,
             ],
         ]
+
+    @property
+    def valid_physical_masks(self) -> Bool[Tensor, " num_bboxes"]:
+        """
+        Mark the boxes whose center, size and yaw are finite and whose sizes are positive.
+
+        The box size targets are log-encoded, so a zero or negative extent is not representable.
+        The velocity is not checked.
+
+        Returns:
+            (N, ): Whether every box has a physical shape.
+        """
+        shape = self._bbox_params[:, : Box3DFieldIndex.YAW + 1]
+        return torch.isfinite(shape).all(dim=1) & (self.dims > 0.0).all(dim=1)
 
     @property
     def bbox_labels(self) -> Int32[Tensor, " num_bboxes"]:
@@ -604,6 +605,8 @@ class BaseBBoxes3D(ABC):
         """
         self._bbox_params = self._bbox_params.to(device)
         self._bbox_labels = self._bbox_labels.to(device)
+        self._bbox_num_lidar_points = self._bbox_num_lidar_points.to(device)
+        self._bbox_instance_ids = self._bbox_instance_ids.to(device)
 
     def detach(self) -> BaseBBoxes3D:
         """
@@ -635,6 +638,27 @@ class BaseBBoxes3D(ABC):
         """
         return copy.deepcopy(self)
 
+    @staticmethod
+    def hash_instance_ids(instance_tokens: Sequence[str]) -> Int64[np.ndarray, " num_ids"]:
+        """
+        Map annotation instance tokens to stable non-negative integers.
+
+        Args:
+            instance_tokens (Sequence[str]): Instance token of every box.
+
+        Returns:
+            Int64[np.ndarray, (num_ids,)]: One 63-bit hash per token, equal for equal tokens in
+                every process.
+        """
+        return np.asarray(
+            [
+                int.from_bytes(hashlib.blake2b(token.encode(), digest_size=8).digest(), "little")
+                & 0x7FFF_FFFF_FFFF_FFFF
+                for token in instance_tokens
+            ],
+            dtype=np.int64,
+        )
+
     @classmethod
     def from_numpy(
         cls,
@@ -642,7 +666,7 @@ class BaseBBoxes3D(ABC):
         bbox_labels: npt.NDArray[np.int32],
         bbox_label_names: Sequence[str],
         bbox_num_lidar_points: npt.NDArray[np.int32],
-        bbox_instance_ids: npt.NDArray[np.int64],
+        bbox_instance_ids: Int64[np.ndarray, " num_bboxes"],
         bbox_center_coordinate_type: Box3DCenterCoordinateType,
         bbox_attributes: Sequence[Sequence[str]] | None = None,
     ) -> BaseBBoxes3D:
@@ -661,7 +685,7 @@ class BaseBBoxes3D(ABC):
             bbox_label_names (Sequence[str]): The label names of the 3D bounding boxes.
             bbox_num_lidar_points (npt.NDArray[np.int32], (num_bboxes,)): A NumPy array representation of the
                 number of lidar points in each 3D bounding box.
-            bbox_instance_ids (npt.NDArray[np.int64], (num_bboxes,)): Object identity of every box.
+            bbox_instance_ids (Int64[np.ndarray, (num_bboxes,)]): Object identity of every box.
             bbox_center_coordinate_type (Box3DCenterCoordinateType): The center coordinate type of
                 the 3D bounding boxes.
             bbox_attributes (Sequence[Sequence[str]] | None): The attributes of every 3D bounding box.

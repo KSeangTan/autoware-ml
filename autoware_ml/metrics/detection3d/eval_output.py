@@ -20,31 +20,20 @@ sample, one :class:`~autoware_ml.metrics.eval_output.Detection3DEvalFrame` per s
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-
-import torch
-
-from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
+from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame, Detection3DEvalOutput
 
 
 def detection3d_eval_output(
-    predictions: ModelPredictions,
-    batch_inputs: ModelBatchInputs,
-    gt_observed: Sequence[torch.Tensor] | None = None,
-    stream_ids: torch.Tensor | None = None,
+    predictions: ModelPredictions, batch_inputs: ModelBatchInputs
 ) -> Detection3DEvalOutput:
     """Pair the predictions of a batch with its ground truth for the detection suite.
 
     Args:
         predictions: Decoded predictions of the batch.
         batch_inputs: Batch inputs holding the ground truth boxes and labels.
-        gt_observed: Mask per sample of the ground truth boxes a temporal model observed in
-            the stream so far. None for a model that keeps no stream.
-        stream_ids: Stream of every sample, as a temporal model numbers its streams. None for
-            a model that keeps no stream.
 
     Returns:
         One frame per sample of the batch, padding samples flagged.
@@ -60,7 +49,6 @@ def detection3d_eval_output(
     gt_boxes = gt_detections.valid_bboxes_3d()
     gt_labels = gt_detections.valid_labels_3d()
     gt_num_points = gt_detections.valid_bboxes_num_points()
-    gt_instance_ids = gt_detections.valid_bboxes_instance_ids()
     num_frames = len(gt_boxes)
     if len(predictions.detection3d_predictions) != num_frames:
         raise ValueError(
@@ -74,9 +62,6 @@ def detection3d_eval_output(
             f"The frame metadata carries {frame_meta_batch.ego2globals.shape[0]} ego2global "
             f"entries for {num_frames} samples, per-frame metadata must align one-to-one."
         )
-    for name, per_frame in (("gt_observed", gt_observed), ("stream_ids", stream_ids)):
-        if per_frame is not None and len(per_frame) != num_frames:
-            raise ValueError(f"{name} holds {len(per_frame)} entries for {num_frames} samples.")
     # The projection of the cameras, as the model got it, for the camera filters.
     image_batch = batch_inputs.image_data
     if image_batch is None:
@@ -99,9 +84,11 @@ def detection3d_eval_output(
             lidar2images=image_batch.lidar2images[index], image_size=(int(height), int(width))
         )
 
-    # A sample padding a streaming lane keeps its frame, since the metrics gather the frames
-    # across the GPUs entry by entry; the suite leaves it out.
+    # A sample padding a streaming lane or lying between key frames keeps its frame, since the
+    # metrics gather the frames across the GPUs entry by entry; the suite leaves it out.
     padding = gt_batch.padding_mask.tolist()
+    gt_instance_ids = gt_detections.valid_bboxes_instance_ids()
+    key_frames = gt_batch.key_frame_mask().tolist()
     return Detection3DEvalOutput(
         frames=tuple(
             Detection3DEvalFrame(
@@ -109,11 +96,10 @@ def detection3d_eval_output(
                 gt_boxes=gt_boxes[index],
                 gt_labels=gt_labels[index],
                 gt_num_points=gt_num_points[index],
-                is_padding=bool(padding[index]),
-                frame_meta=frame_meta(index),
                 gt_instance_ids=gt_instance_ids[index],
-                gt_observed=None if gt_observed is None else gt_observed[index].bool(),
-                stream_id=None if stream_ids is None else int(stream_ids[index]),
+                is_padding=bool(padding[index]),
+                key_frame=bool(key_frames[index]),
+                frame_meta=frame_meta(index),
             )
             for index, prediction in enumerate(predictions.detection3d_predictions)
         )

@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from jaxtyping import Bool, Float32, Float64, Int, Int64
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from autoware_ml.metrics.eval_output import MIN_BOX_PARAMS
 
@@ -52,6 +52,10 @@ class Detection3DSample(BaseModel):
       pred_labels: Class index of every predicted box.
       gt_boxes: Ground truth boxes kept by the ground truth filters, laid out as the predictions.
       gt_labels: Class index of every ground truth box.
+      ignored_gt_boxes: Ground truth boxes the evaluation leaves out, the boxes below the
+        point filter of the suite. A prediction that claims one counts neither as a true nor
+        as a false positive.
+      ignored_gt_labels: Class index of every ignored ground truth box.
       gt_ttc: Reachability time-to-collision to ego of every ground truth box in seconds,
         ``inf`` when unreachable. Present only when the suite is built with a collision
         provider, and read by the criticality metrics.
@@ -60,12 +64,6 @@ class Detection3DSample(BaseModel):
       ttc_covered: False for a frame whose scene has no lanelet map, so its time-to-collision
         is all ``inf`` by construction. The criticality metrics leave such frames out of their
         denominators, mirroring the region filter coverage rule.
-      ignore_boxes: Ground truth boxes a suite with ``low_point_policy: ignore`` holds too few
-        lidar points to demand. They are no part of ``gt_boxes``: a prediction matching one is
-        left out of every count, and one nobody matches is no miss. ``None`` when the suite
-        drops those boxes instead.
-      ignore_labels: Class index of every ignored box. Set together with ``ignore_boxes`` or
-        not at all.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -75,11 +73,11 @@ class Detection3DSample(BaseModel):
     pred_labels: Int64[torch.Tensor, " num_predictions"]
     gt_boxes: Float32[torch.Tensor, "num_gt_boxes num_gt_box_params"]
     gt_labels: Int64[torch.Tensor, " num_gt_boxes"]
+    ignored_gt_boxes: Float32[torch.Tensor, "num_ignored_boxes num_ignored_box_params"]
+    ignored_gt_labels: Int64[torch.Tensor, " num_ignored_boxes"]
     gt_ttc: Float32[torch.Tensor, " num_gt_boxes"] | None = None
     pred_ttc: Float32[torch.Tensor, " num_predictions"] | None = None
     ttc_covered: bool = True
-    ignore_boxes: Float32[torch.Tensor, "num_ignored_boxes num_gt_box_params"] | None = None
-    ignore_labels: Int64[torch.Tensor, " num_ignored_boxes"] | None = None
 
     @model_validator(mode="after")
     def _check_rows(self) -> Detection3DSample:
@@ -95,6 +93,11 @@ class Detection3DSample(BaseModel):
                 ),
             ),
             ("gt", self.gt_boxes, (("gt_labels", self.gt_labels), ("gt_ttc", self.gt_ttc))),
+            (
+                "ignored_gt",
+                self.ignored_gt_boxes,
+                (("ignored_gt_labels", self.ignored_gt_labels),),
+            ),
         ):
             if boxes.shape[1] < MIN_BOX_PARAMS:
                 raise ValueError(
@@ -106,21 +109,6 @@ class Detection3DSample(BaseModel):
                     raise ValueError(
                         f"{name} describes {column.shape[0]} boxes, {side}_boxes {boxes.shape[0]}."
                     )
-        if (self.ignore_boxes is None) != (self.ignore_labels is None):
-            raise ValueError(
-                "ignore_boxes and ignore_labels come together or not at all, one of them is None."
-            )
-        if self.ignore_boxes is not None:
-            if self.ignore_boxes.shape[1] < MIN_BOX_PARAMS:
-                raise ValueError(
-                    f"ignore_boxes need at least {MIN_BOX_PARAMS} parameters per box, got "
-                    f"{self.ignore_boxes.shape[1]}."
-                )
-            if self.ignore_labels.shape[0] != self.ignore_boxes.shape[0]:
-                raise ValueError(
-                    f"ignore_labels describes {self.ignore_labels.shape[0]} boxes, ignore_boxes "
-                    f"{self.ignore_boxes.shape[0]}."
-                )
         if (self.gt_ttc is None) != (self.pred_ttc is None):
             given, missing = (
                 ("pred_ttc", "gt_ttc") if self.gt_ttc is None else ("gt_ttc", "pred_ttc")
@@ -154,10 +142,6 @@ class MatchCurve(BaseModel):
       corner_error: Mean BEV corner distance of a match in meters, filled alongside the
         nuScenes channels so the driving-aware components read it without matching again.
       nearest_surface_error: Signed near-face error of a match in meters, filled likewise.
-      total_ignored_gt: Number of ignored ground truth boxes of the class.
-      ignored_scores: Confidence of every prediction that matched an ignored ground truth box,
-        one per matched ignored box. Those predictions are no part of the other arrays, they
-        are neither true nor false positives.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -174,10 +158,6 @@ class MatchCurve(BaseModel):
     attribute_error: Float64[np.ndarray, " num_predictions"]
     corner_error: Float64[np.ndarray, " num_predictions"]
     nearest_surface_error: Float64[np.ndarray, " num_predictions"]
-    total_ignored_gt: int = 0
-    ignored_scores: Float64[np.ndarray, " num_ignored_matches"] = Field(
-        default_factory=lambda: np.zeros(0, dtype=np.float64)
-    )
 
     @model_validator(mode="after")
     def _check_rows(self) -> MatchCurve:

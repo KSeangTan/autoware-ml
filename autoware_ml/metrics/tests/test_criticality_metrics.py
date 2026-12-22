@@ -26,9 +26,9 @@ import torch
 
 from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.collision_weighted_map import CollisionWeightedMeanAP
-from autoware_ml.metrics.detection3d.criticality import greedy_match, weighted_average_precision
+from autoware_ml.metrics.detection3d.criticality import weighted_average_precision
 from autoware_ml.metrics.detection3d.critical_fp_fn import CriticalFPFN
-from autoware_ml.metrics.detection3d.matching import Detection3DState
+from autoware_ml.metrics.detection3d.matching import Detection3DState, GreedyMatcher
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.tests.conftest import collision_box
 from autoware_ml.metrics.report import MetricKey
@@ -51,13 +51,17 @@ def _sample(preds, pred_scores, pred_labels, gts, gt_labels, pred_ttc=None, gt_t
         gt_labels=torch.tensor(gt_labels, dtype=torch.long)
         if gt_labels
         else torch.zeros(0, dtype=torch.long),
+        ignored_gt_boxes=torch.zeros((0, 9)),
+        ignored_gt_labels=torch.zeros(0, dtype=torch.long),
         pred_ttc=torch.tensor(pred_ttc, dtype=torch.float32) if n_pred else torch.zeros(0),
         gt_ttc=torch.tensor(gt_ttc, dtype=torch.float32) if n_gt else torch.zeros(0),
     )
 
 
-def test_greedy_match_basic() -> None:
-    tp, matched = greedy_match(np.array([[0.0, 0.0]]), np.array([[0.5, 0.0]]), np.array([0.9]), 2.0)
+def test_greedy_matcher_basic() -> None:
+    tp, matched, _ = GreedyMatcher.from_centers(
+        np.array([[0.0, 0.0]]), np.zeros((0, 2)), np.array([[0.5, 0.0]]), np.array([0.9])
+    ).match(2.0)
     assert tp.tolist() == [True]
     assert matched.tolist() == [0]
 
@@ -195,49 +199,3 @@ def test_collision_weighted_map_unreachable_gt_has_no_weight() -> None:
 def test_criticality_metrics_reject_unusable_parameters(build) -> None:
     with pytest.raises(ValueError):
         build()
-
-
-def _with_ignored(sample: Detection3DSample, boxes: list) -> Detection3DSample:
-    """The frame with the given class 0 boxes as its ignored ground truth."""
-    return sample.model_copy(
-        update={
-            "ignore_boxes": torch.tensor(boxes, dtype=torch.float32).reshape(-1, 9),
-            "ignore_labels": torch.zeros(len(boxes), dtype=torch.long),
-        }
-    )
-
-
-def _phantom_frame() -> Detection3DSample:
-    """A matched prediction and, scored above it, a prediction where no counted box is."""
-    return _sample(
-        [collision_box(10.0), collision_box(30.0)],
-        [0.8, 0.9],
-        [0, 0],
-        [collision_box(10.0)],
-        [0],
-    )
-
-
-def test_critical_fp_skips_predictions_on_ignored_boxes() -> None:
-    dropped = Detection3DState(samples=[_phantom_frame()], class_names=("car",))
-    ignored = Detection3DState(
-        samples=[_with_ignored(_phantom_frame(), [collision_box(30.0)])], class_names=("car",)
-    )
-    metric = CriticalFPFN(confidences=(0.5,), match_threshold=2.0)
-    fp_key = MetricKey(name="critical_fp_conf0p5")
-    assert metric.evaluate(dropped, EvalStage.TEST).metric_value(fp_key) == pytest.approx(1.0)
-    out = metric.evaluate(ignored, EvalStage.TEST)
-    assert out.metric_value(fp_key) == pytest.approx(0.0)
-    # An ignored box nobody matches is never a miss
-    assert out.metric_value(MetricKey(name="critical_fn_conf0p5")) == pytest.approx(0.0)
-
-
-def test_collision_weighted_map_skips_predictions_on_ignored_boxes() -> None:
-    dropped = Detection3DState(samples=[_phantom_frame()], class_names=("car",))
-    ignored = Detection3DState(
-        samples=[_with_ignored(_phantom_frame(), [collision_box(30.0)])], class_names=("car",)
-    )
-    metric = CollisionWeightedMeanAP(thresholds=(2.0,), decay=0.5)
-    key = MetricKey(name="cw_mAP")
-    assert metric.evaluate(dropped, EvalStage.TEST).metric_value(key) < 1.0
-    assert metric.evaluate(ignored, EvalStage.TEST).metric_value(key) == pytest.approx(1.0)

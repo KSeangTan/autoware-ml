@@ -1,8 +1,8 @@
 # @package model.auxiliary_2d_head
-# Auxiliary 2D head of the camera branch of Sparse4D, composed after base_image.yaml or
-# base_camera.yaml. It trains the image features on the 2D boxes of every camera and never runs
-# in inference. The head reads one map of the image neck, the one at `stride`, which must be one
-# of `image_strides`, and the images must be a multiple of it.
+# Auxiliary 2D head of the camera branch of Sparse4D, composed after base.yaml. It trains the
+# image features on the 2D boxes of every camera and never runs in inference. The head reads one
+# map of the image neck, the one at `stride`, which must be one of `image_strides`, and the
+# images must be a multiple of it.
 #
 # The training transforms of the experiment have to project the 3D boxes into the cameras with
 # autoware_ml.transforms.camera.annotations2d.LoadAnnotations2DFromBoxes3D, after the image and

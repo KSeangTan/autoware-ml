@@ -86,7 +86,7 @@ def test_build_lightning_optimizer_config_scales_a_group_through_the_schedule() 
         _ToyModule(),
         optimizer_factory=partial(torch.optim.AdamW, lr=1e-3),
         scheduler_factory=partial(
-            StepCyclicCosineAnnealingLR, warmup_epochs=1, decay_epochs=1, max_lr_factor=2.0
+            StepCyclicCosineAnnealingLR, max_epochs=2, warmup_epochs=1, max_lr_factor=2.0
         ),
         optimizer_group_overrides=OmegaConf.create({"block": {"lr_scale": 0.1}}),
         estimated_stepping_batches=8,

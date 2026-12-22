@@ -1,3 +1,4 @@
+# Copyright (c) Horizon Robotics. All rights reserved.
 # Copyright 2026 TIER IV, Inc.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,22 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sparse4D v3 query detection head (arXiv 2311.11722) sampling a sparse voxel stage."""
+"""Sparse4D v3 query detection head (arXiv 2311.11722) sampling sparse voxels or images."""
 
 from __future__ import annotations
 
-import math
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
-from pathlib import Path
-from typing import Any
+from collections.abc import Sequence
+from typing import NamedTuple
 
-import numpy as np
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from scipy.optimize import linear_sum_assignment
+from jaxtyping import Bool, Float, Int64, Integer
+from pydantic import BaseModel, ConfigDict, Field
 
+from autoware_ml.dataclasses.batch.detection3d import Detection3DGTBatch
 from autoware_ml.dataclasses.models.detection3d.head_outputs import (
     Detection3DHeadOutputs,
     Sparse4DDenoisingOutputs,
@@ -35,1294 +33,115 @@ from autoware_ml.dataclasses.models.detection3d.head_outputs import (
 )
 from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
-from autoware_ml.losses.detection3d.focal import SigmoidFocalLoss
-from autoware_ml.losses.detection3d.gaussian_focal import GaussianFocalLoss
-from autoware_ml.models.detection3d.heads.sparse4d.cmt_position_embedding import (
-    CMTPositionEmbedding,
+from autoware_ml.models.sparse4d.lidar_stages import SparseStage
+from autoware_ml.models.detection3d.task_modules.bbox_coders import (
+    NORMALIZED_BOX3D_DIM,
+    denormalize_boxes3d,
+)
+from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import ImageFeatures
+from autoware_ml.ops.deformable_aggregation.sparse_deformable_aggregation import SparseLevel
+from autoware_ml.models.detection3d.heads.sparse4d.anchor_encoder import SparseBox3DEncoder
+from autoware_ml.models.detection3d.heads.sparse4d.assigner import Sparse4DAssigner, Sparse4DTargets
+from autoware_ml.models.detection3d.heads.sparse4d.banks.bank_state import BankState
+from autoware_ml.models.detection3d.heads.sparse4d.banks.instance_bank import InstanceBank
+from autoware_ml.models.detection3d.heads.sparse4d.criterion import (
+    Sparse4DCriterion,
+    Sparse4DLosses,
+)
+from autoware_ml.models.detection3d.heads.sparse4d.decoders.decoder import (
+    Sparse4DDecoderBlock,
+    Sparse4DDecoderConfig,
+)
+from autoware_ml.models.detection3d.heads.sparse4d.deformable_aggregation import (
+    SparseDeformableAggregation,
+)
+from autoware_ml.models.detection3d.heads.sparse4d.ground_truth_encoders.denoising import (
+    DenoisingQueryGenerator,
+    Sparse4DDenoisingQueries,
+)
+from autoware_ml.models.detection3d.heads.sparse4d.ground_truth_encoders.ground_truth_encoder import (
+    encode_ground_truth,
+    pad_ground_truth,
+)
+from autoware_ml.models.detection3d.heads.sparse4d.trackers.instance_tracker import (
+    SlotLayout,
+    TargetFollower,
+    TrackIdAssigner,
 )
 from autoware_ml.models.detection3d.heads.sparse4d.image_aggregation import (
     ImageDeformableAggregation,
+    Sparse4DImageConfig,
 )
-from autoware_ml.models.detection3d.heads.sparse4d.lidar_aggregation import (
-    BEVDeformableAggregation,
-    LidarFeatures,
-    SparseDeformableAggregation,
+from autoware_ml.models.detection3d.heads.sparse4d.keypoints import SparseBox3DKeyPointsGenerator
+from autoware_ml.models.detection3d.heads.sparse4d.refinement import (
+    QualityChannel,
+    SparseBox3DRefinementModule,
 )
-from autoware_ml.models.detection3d.heads.sparse4d.sparse_query_head import SparseQueryHead
-from autoware_ml.models.detection3d.task_modules.nms_groups import (
-    NMSGroupConfig,
-    filter_nms_groups,
-    resolve_nms_groups,
+from autoware_ml.models.detection3d.heads.sparse4d.trackers.temporal_state import (
+    Sparse4DFrameOutputs,
+    TemporalStateInputs,
 )
-from autoware_ml.ops.deformable_aggregation.bev_deformable_aggregation import (
-    BEVLevel,
-)
-from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import ImageFeatures
-from autoware_ml.ops.deformable_aggregation.sparse_deformable_aggregation import (
-    SparseLevel,
-)
-
-ANCHOR_DIM = 10
-_X, _Y, _Z, _LN_L, _LN_W, _LN_H, _SIN_YAW, _COS_YAW, _VX, _VY = range(ANCHOR_DIM)
-# Columns of the quality estimate
-_CNS, _YNS = range(2)
+from autoware_ml.models.detection3d.heads.sparse4d.voxel_aggregation import SparseLevelGrid
 
 
-def _det3x3(matrix: torch.Tensor) -> torch.Tensor:
-    """Batched 3x3 determinant from elementary ops, which ONNX and TensorRT support."""
-    a, b, c = matrix[..., 0, 0], matrix[..., 0, 1], matrix[..., 0, 2]
-    d, e, f = matrix[..., 1, 0], matrix[..., 1, 1], matrix[..., 1, 2]
-    g, h, i = matrix[..., 2, 0], matrix[..., 2, 1], matrix[..., 2, 2]
-    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
-
-
-def encode_boxes_to_anchor_space(boxes: torch.Tensor) -> torch.Tensor:
-    """Encode repository layout boxes into the anchor state layout.
-
-    Args:
-        boxes: Boxes ``(N, >=9)`` led by ``[cx, cy, cz, l, w, h, yaw, vx, vy]``.
-
-    Returns:
-        Anchor states ``(N, 10)`` as
-        ``[cx, cy, cz, ln l, ln w, ln h, sin yaw, cos yaw, vx, vy]``.
-    """
-    encoded = boxes.new_zeros((boxes.shape[0], ANCHOR_DIM))
-    encoded[:, _X : _Z + 1] = boxes[:, 0:3]
-    encoded[:, _LN_L : _LN_H + 1] = boxes[:, 3:6].log()
-    encoded[:, _SIN_YAW] = torch.sin(boxes[:, 6])
-    encoded[:, _COS_YAW] = torch.cos(boxes[:, 6])
-    encoded[:, _VX : _VY + 1] = boxes[:, 7:9]
-    return encoded
-
-
-def decode_anchor_space_to_boxes(anchor: torch.Tensor) -> torch.Tensor:
-    """Decode anchor states back into repository layout boxes.
-
-    Args:
-        anchor: Anchor states ``(..., 10)``.
-
-    Returns:
-        Boxes ``(..., 9)`` as ``[cx, cy, cz, l, w, h, yaw, vx, vy]``.
-    """
-    dims = anchor[..., _LN_L : _LN_H + 1].exp()
-    yaw = torch.atan2(anchor[..., _SIN_YAW : _SIN_YAW + 1], anchor[..., _COS_YAW : _COS_YAW + 1])
-    return torch.cat(
-        [anchor[..., _X : _Z + 1], dims, yaw, anchor[..., _VX : _VY + 1]],
-        dim=-1,
-    )
-
-
-@dataclass
-class EncodedGroundTruth:
-    """Ground truth of one sample in anchor space.
+class Sparse4DTrackingConfig(BaseModel):
+    """Settings of the instances the temporal slots follow and of the track ids.
 
     Attributes:
-        anchor: Anchor state targets ``(M, 10)``, unknown velocities set to zero.
-        labels: Class indices ``(M,)``.
-        channel_valid: Whether every anchor state channel of every box is known ``(M, 10)``.
+        min_observed_points: Points an instance needs in one frame of a stream to become a
+            target for the rest of the stream.
+        track_birth_score: Score from which a query takes the instance it was assigned to in
+            training and starts a new track in inference.
     """
 
-    anchor: torch.Tensor
-    labels: torch.Tensor
-    channel_valid: torch.Tensor
+    model_config = ConfigDict(frozen=True, extra="forbid")
 
+    min_observed_points: int = Field(ge=0)
+    track_birth_score: float
 
-def encode_ground_truth(
-    boxes: torch.Tensor, labels: torch.Tensor, device: torch.device, dtype: torch.dtype
-) -> EncodedGroundTruth:
-    """Encode the ground truth of one sample into anchor space.
 
-    A missing velocity masks its channels out of the regression.
-
-    Args:
-        boxes: Ground truth boxes ``(M, >=9)`` in the repository layout.
-        labels: Ground truth class indices ``(M,)``.
-        device: Device of the encoded tensors.
-        dtype: Floating point type of the encoded tensors.
-
-    Returns:
-        The encoded ground truth.
-
-    Raises:
-        ValueError: If a box has an unknown center, size or yaw.
-    """
-    boxes = boxes.to(device=device, dtype=dtype)
-    if not bool(torch.isfinite(boxes[:, :7]).all()):
-        raise ValueError("Every ground truth box needs a finite center, size and yaw.")
-    channel_valid = torch.ones((boxes.shape[0], ANCHOR_DIM), dtype=torch.bool, device=device)
-    channel_valid[:, _VX : _VY + 1] = torch.isfinite(boxes[:, 7:9])
-    anchor = torch.nan_to_num(encode_boxes_to_anchor_space(boxes), nan=0.0)
-    return EncodedGroundTruth(
-        anchor=anchor,
-        labels=labels.to(device=device, dtype=torch.long),
-        channel_valid=channel_valid,
-    )
-
-
-def _linear_relu_ln(
-    embed_dims: int, in_loops: int, out_loops: int, input_dims: int
-) -> list[nn.Module]:
-    """Stack ``Linear + ReLU`` blocks terminated by LayerNorm per outer loop."""
-    layers: list[nn.Module] = []
-    current_dims = input_dims
-    for _ in range(out_loops):
-        for _ in range(in_loops):
-            layers.append(nn.Linear(current_dims, embed_dims))
-            layers.append(nn.ReLU(inplace=True))
-            current_dims = embed_dims
-        layers.append(nn.LayerNorm(embed_dims))
-    return layers
-
-
-class InstanceBank(nn.Module):
-    """Hold the anchors and propagate confident instances across frames.
-
-    Temporal mode needs scene continuous batch slots, see ``DataModule(streaming=True)``.
-    """
-
-    def __init__(
-        self,
-        *,
-        num_anchor: int,
-        embed_dims: int,
-        anchor_file: str,
-        num_temp_instances: int = 0,
-        default_time_interval: float = 0.1,
-        min_time_interval: float = 0.05,
-        max_time_interval: float = 2.0,
-        confidence_decay: float = 0.36,
-        anchor_dim: int = ANCHOR_DIM,
-    ) -> None:
-        """Initialize the instance bank.
-
-        Args:
-            num_anchor: Total number of instances per frame.
-            embed_dims: Instance feature dimension.
-            anchor_file: ``.npy`` file with the initial anchors ``(num_anchor, anchor_dim)``.
-            num_temp_instances: Number of instances propagated across frames.
-            default_time_interval: Time interval in seconds used without
-                temporal history.
-            min_time_interval: Smallest frame gap in seconds that keeps the
-                cached state of a slot. A shorter gap is not a frame interval,
-                the velocity refinement divides by it.
-            max_time_interval: Largest frame gap in seconds that keeps the
-                cached state of a slot.
-            confidence_decay: Decay of the cached instance confidence per
-                second, applied as ``confidence_decay ** dt``, so the memory
-                horizon does not depend on the frame rate. Sparse4D decays by
-                0.6 per frame at 2 Hz, about 0.36 per second.
-            anchor_dim: Width of an anchor, the 3D box layout by default.
-        """
-        super().__init__()
-        if not 0 <= num_temp_instances < num_anchor:
-            raise ValueError(
-                f"num_temp_instances must be in [0, num_anchor), got {num_temp_instances} "
-                f"with num_anchor={num_anchor}."
-            )
-        if not 0 < min_time_interval < max_time_interval:
-            raise ValueError(
-                "The time gate needs 0 < min_time_interval < max_time_interval, got "
-                f"{min_time_interval} and {max_time_interval}."
-            )
-        if not Path(anchor_file).is_file():
-            raise FileNotFoundError(
-                f"Anchor file not found: {anchor_file}. Generate it with "
-                "`python -m autoware_ml.scripts.generate_anchors --config-name <task config>`."
-            )
-        anchor = np.load(anchor_file)
-        if anchor.ndim != 2 or anchor.shape[1] != anchor_dim:
-            raise ValueError(
-                f"Anchor file {anchor_file} must contain an (N, {anchor_dim}) array, "
-                f"got {anchor.shape}."
-            )
-        if anchor.shape[0] != num_anchor:
-            raise ValueError(
-                f"Anchor file {anchor_file} holds {anchor.shape[0]} anchors, "
-                f"config expects num_anchor={num_anchor}."
-            )
-        self.num_anchor = num_anchor
-        self.anchor_dim = anchor_dim
-        self.embed_dims = embed_dims
-        self.num_temp_instances = num_temp_instances
-        self.default_time_interval = default_time_interval
-        self.min_time_interval = min_time_interval
-        self.max_time_interval = max_time_interval
-        self.confidence_decay = confidence_decay
-        self.anchor = nn.Parameter(torch.tensor(anchor, dtype=torch.float32))
-        self.instance_feature = nn.Parameter(
-            torch.zeros(num_anchor, embed_dims), requires_grad=False
-        )
-        self.reset()
-
-    def reset(self) -> None:
-        """Drop the cached temporal state of every slot."""
-        self._cached_feature: torch.Tensor | None = None
-        self._cached_anchor: torch.Tensor | None = None
-        self._cached_confidence: torch.Tensor | None = None
-        self._cached_timestamp: torch.Tensor | None = None
-        self._cached_pose: torch.Tensor | None = None
-        self._cached_scene_tokens: list[str] | None = None
-        self._slot_valid: torch.Tensor | None = None
-        self._temp_time_interval: torch.Tensor | None = None
-        self._temp_prev_confidence: torch.Tensor | None = None
-        self.cached_query_index: torch.Tensor | None = None
-
-    @property
-    def lane_continues(self) -> torch.Tensor:
-        """Whether every batch lane continues the stream of its previous frame ``(B,)``."""
-        if self._slot_valid is None:
-            raise RuntimeError("The lane continuity is known only after get() of a temporal bank.")
-        return self._slot_valid
-
-    @staticmethod
-    def _project_anchor(
-        anchor: torch.Tensor, time_interval: torch.Tensor, transform: torch.Tensor
-    ) -> torch.Tensor:
-        """Warp cached anchors into the current frame.
-
-        The warp computes in float32 whatever the autocast of the caller. Autocast runs a matrix
-        product in half precision, which holds a center 100 m out only to 6 cm, so every frame
-        would shift the cached anchors of far objects by centimeters.
-
-        Args:
-            anchor: Cached anchors ``(B, K, 10)``.
-            time_interval: Frame gaps ``(B,)`` in seconds.
-            transform: Frame to frame transforms ``(B, 4, 4)``.
-
-        Returns:
-            Warped anchors ``(B, K, 10)``.
-        """
-        with torch.autocast(device_type=anchor.device.type, enabled=False):
-            anchor = anchor.float()
-            time_interval = time_interval.float()
-            linear = transform[:, :3, :3].float()
-            translation = transform[:, :3, 3].float()
-
-            velocity = anchor[..., _VX : _VY + 1]
-            advanced_xy = anchor[..., _X : _Y + 1] + velocity * time_interval[:, None, None]
-            center = torch.cat([advanced_xy, anchor[..., _Z : _Z + 1]], dim=-1)
-            center = center @ linear.transpose(-1, -2) + translation[:, None, :]
-
-            heading = torch.stack([anchor[..., _COS_YAW], anchor[..., _SIN_YAW]], dim=-1)
-            heading = heading @ linear[:, :2, :2].transpose(-1, -2)
-            heading = F.normalize(heading, dim=-1, eps=1e-6)
-
-            velocity = velocity @ linear[:, :2, :2].transpose(-1, -2)
-
-            scale = _det3x3(linear).abs().clamp(min=1e-6) ** (1.0 / 3.0)
-            sizes = anchor[..., _LN_L : _LN_H + 1] + scale.log()[:, None, None]
-
-            return torch.cat(
-                [center, sizes, heading[..., 1:2], heading[..., 0:1], velocity], dim=-1
-            )
-
-    def get(
-        self,
-        batch_size: int,
-        timestamps_seconds: torch.Tensor | None = None,
-        lidar2global: torch.Tensor | None = None,
-        scene_tokens: Sequence[str] | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-        """Return the fresh instances and the warped temporal instances.
-
-        Args:
-            batch_size: Number of samples in the batch.
-            timestamps_seconds: Frame timestamps ``(B,)`` in seconds, temporal
-                mode only.
-            lidar2global: Poses ``(B, 4, 4)`` with the augmentations folded in,
-                temporal mode only.
-            scene_tokens: Scene identifiers of the frames, temporal mode only.
-
-        Returns:
-            Tuple of instance features ``(B, N, C)``, anchors ``(B, N, 10)``,
-            time intervals ``(B,)`` and, in temporal mode, the warped cached
-            features ``(B, K, C)`` and anchors ``(B, K, 10)``, zeroed for the
-            slots without valid history, otherwise ``None`` twice.
-
-        Raises:
-            ValueError: If a temporal bank misses the frame metadata.
-        """
-        instance_feature = self.instance_feature[None].expand(batch_size, -1, -1)
-        anchor = self.anchor[None].expand(batch_size, -1, -1)
-        if self.num_temp_instances == 0:
-            time_interval = self.anchor.new_full((batch_size,), self.default_time_interval)
-            return instance_feature, anchor, time_interval, None, None
-
-        if timestamps_seconds is None or lidar2global is None or scene_tokens is None:
-            raise ValueError(
-                "Temporal instance propagation needs the timestamp, the pose and the scene "
-                "token of every frame."
-            )
-        device = self.anchor.device
-        timestamp = timestamps_seconds.to(device=device, dtype=torch.float64)
-        lidar2global = lidar2global.to(device=device, dtype=torch.float64)
-
-        if self._cached_feature is None or self._cached_feature.shape[0] != batch_size:
-            self._cached_feature = self.anchor.new_zeros(
-                (batch_size, self.num_temp_instances, self.embed_dims)
-            )
-            self._cached_anchor = self.anchor.new_zeros(
-                (batch_size, self.num_temp_instances, self.anchor_dim)
-            )
-            self._cached_confidence = self.anchor.new_zeros((batch_size, self.num_temp_instances))
-            self._cached_timestamp = timestamp.clone()
-            self._cached_pose = lidar2global.clone()
-            self._cached_scene_tokens = [""] * batch_size
-
-        time_gap = timestamp - self._cached_timestamp
-        same_scene = torch.tensor(
-            [
-                bool(previous) and previous == current
-                for previous, current in zip(self._cached_scene_tokens, scene_tokens)
-            ],
-            device=device,
-        )
-        valid = (
-            same_scene & (time_gap >= self.min_time_interval) & (time_gap <= self.max_time_interval)
-        )
-        time_interval = torch.where(
-            valid, time_gap, torch.full_like(time_gap, self.default_time_interval)
-        ).to(dtype=torch.float32)
-
-        # The poses hold global coordinates of kilometers, so the transform from the last frame
-        # to this one is solved in float64 and only that relative transform is cast down.
-        transform = torch.linalg.solve(lidar2global, self._cached_pose).to(dtype=torch.float32)
-        warped_anchor = self._project_anchor(self._cached_anchor, time_interval, transform)
-
-        gate = valid[:, None, None].to(dtype=torch.float32)
-        temp_feature = self._cached_feature * gate
-        temp_anchor = warped_anchor * gate
-
-        self._slot_valid = valid
-        self._temp_prev_confidence = self._cached_confidence * valid[:, None]
-        self._temp_time_interval = time_interval
-        self._cached_anchor = temp_anchor
-        self._cached_feature = temp_feature
-        return instance_feature, anchor, time_interval, temp_feature, temp_anchor
-
-    @staticmethod
-    def merge_temporal(
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        cls_logits: torch.Tensor,
-        temp_feature: torch.Tensor,
-        temp_anchor: torch.Tensor,
-        gate: torch.Tensor,
-        num_temp_instances: int,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Merge the propagated instances into the working set after block 0.
-
-        The temporal block replaces the least confident fresh instances at the leading positions.
-
-        Args:
-            instance_feature: Fresh instance features ``(B, N, C)``.
-            anchor: Anchors refined by block 0 ``(B, N, 10)``.
-            cls_logits: Class logits of block 0 ``(B, N, num_classes)``.
-            temp_feature: Propagated instance features ``(B, K, C)``.
-            temp_anchor: Propagated (warped) anchors ``(B, K, 10)``.
-            gate: Per slot validity gate ``(B, 1, 1)`` in ``{0, 1}``.
-            num_temp_instances: Size ``K`` of the temporal block.
-
-        Returns:
-            Tuple of merged instance features and anchors ``(B, N, ...)``.
-        """
-        num_fresh = instance_feature.shape[1] - num_temp_instances
-        confidence = cls_logits.max(dim=-1).values
-        order = confidence.argsort(dim=1, descending=True)
-        top_index = order[:, :num_fresh]
-        remainder_index = order[:, num_fresh:]
-
-        def gather(source: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
-            return source.gather(1, index[..., None].expand(-1, -1, source.shape[-1]))
-
-        gate = gate.to(dtype=instance_feature.dtype)
-        temporal_feature = temp_feature * gate + gather(instance_feature, remainder_index) * (
-            1.0 - gate
-        )
-        temporal_anchor = temp_anchor * gate + gather(anchor, remainder_index) * (1.0 - gate)
-
-        merged_feature = torch.cat([temporal_feature, gather(instance_feature, top_index)], dim=1)
-        merged_anchor = torch.cat([temporal_anchor, gather(anchor, top_index)], dim=1)
-        return merged_feature, merged_anchor
-
-    @staticmethod
-    def select_temporal_state(
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        cls_logits: torch.Tensor,
-        prev_confidence: torch.Tensor,
-        confidence_decay: float,
-        time_interval: torch.Tensor,
-        num_temp_instances: int,
-        anchor_dim: int,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Select the most confident instances as the state of the next frame.
-
-        The previous confidence decays as ``confidence_decay ** dt``.
-
-        Args:
-            instance_feature: Instance features of the last layer ``(B, N, C)``.
-            anchor: Anchors refined by the last layer ``(B, N, D)``.
-            cls_logits: Class logits of the last layer ``(B, N, num_classes)``.
-            prev_confidence: Previous confidence of the temporal block
-                ``(B, K)``, zeros for reset slots.
-            confidence_decay: Decay per second.
-            time_interval: Frame gaps ``(B,)`` in seconds.
-            num_temp_instances: Size ``K`` of the temporal state.
-            anchor_dim: Width ``D`` of an anchor, a constant of the exported graph.
-
-        Returns:
-            Tuple of state features ``(B, K, C)``, anchors ``(B, K, D)``,
-            confidences ``(B, K)`` and the query index of every state slot ``(B, K)``.
-        """
-        confidence = cls_logits.max(dim=-1).values.sigmoid()
-        decay = torch.pow(
-            confidence.new_tensor(confidence_decay), time_interval.to(confidence.dtype)
-        )
-        decayed = torch.cat(
-            [
-                prev_confidence * decay[:, None],
-                torch.zeros_like(confidence[:, num_temp_instances:]),
-            ],
-            dim=1,
-        )
-        confidence = torch.maximum(confidence, decayed)
-
-        top_confidence, top_index = confidence.topk(num_temp_instances, dim=1)
-        index = top_index[..., None]
-        state_feature = instance_feature.gather(1, index.expand(-1, -1, instance_feature.shape[-1]))
-        state_anchor = anchor.gather(1, index.expand(-1, -1, anchor_dim))
-        return state_feature, state_anchor, top_confidence, top_index
-
-    def update(
-        self,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        cls_logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Merge the cached instances into the working set after block 0."""
-        return self.merge_temporal(
-            instance_feature,
-            anchor,
-            cls_logits,
-            self._cached_feature,
-            self._cached_anchor,
-            self._slot_valid[:, None, None],
-            self.num_temp_instances,
-        )
-
-    def cache(
-        self,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        cls_logits: torch.Tensor,
-        timestamps_seconds: torch.Tensor,
-        lidar2global: torch.Tensor,
-        scene_tokens: Sequence[str],
-    ) -> None:
-        """Write the most confident instances back as the state of the next frame.
-
-        Args:
-            instance_feature: Instance features of the last layer ``(B, N, C)``.
-            anchor: Anchors refined by the last layer ``(B, N, 10)``.
-            cls_logits: Class logits of the last layer ``(B, N, num_classes)``.
-            timestamps_seconds: Frame timestamps ``(B,)`` in seconds.
-            lidar2global: Poses ``(B, 4, 4)`` with the augmentations folded in.
-            scene_tokens: Scene identifiers of the frames.
-        """
-        state_feature, state_anchor, state_confidence, query_index = self.select_temporal_state(
-            instance_feature,
-            anchor,
-            cls_logits,
-            self._temp_prev_confidence,
-            self.confidence_decay,
-            self._temp_time_interval,
-            self.num_temp_instances,
-            self.anchor_dim,
-        )
-        self._cached_feature = state_feature.detach()
-        self._cached_anchor = state_anchor.detach()
-        self._cached_confidence = state_confidence.detach()
-        self.cached_query_index = query_index
-        self._cached_timestamp = timestamps_seconds.to(
-            device=self.anchor.device, dtype=torch.float64
-        ).clone()
-        self._cached_pose = lidar2global.to(device=self.anchor.device, dtype=torch.float64).clone()
-        self._cached_scene_tokens = [str(token) for token in scene_tokens]
-
-
-class InstanceTracker:
-    """Identity state of the temporal slots of every batch lane.
-
-    Per lane it keeps the ground truth instances observed in the current stream, the instance
-    every cached slot follows and the track id every cached slot carries. The state rolls with
-    the slots the instance bank caches and resets with the lanes the bank resets.
-    """
-
-    def __init__(
-        self, num_temp_instances: int, min_observed_points: int, track_birth_score: float
-    ) -> None:
-        """Initialize the tracker.
-
-        Args:
-            num_temp_instances: Number of slots the instance bank propagates.
-            min_observed_points: Points an instance needs in one frame of the stream to
-                become a target for the rest of the stream.
-            track_birth_score: Score from which a query without a track starts a new one.
-        """
-        if min_observed_points < 0:
-            raise ValueError(
-                f"min_observed_points must be non-negative, got {min_observed_points}."
-            )
-        self.num_temp_instances = num_temp_instances
-        self.min_observed_points = min_observed_points
-        self.track_birth_score = track_birth_score
-        self.reset()
-
-    def reset(self) -> None:
-        """Forget every stream."""
-        self._observed: list[set[int]] = []
-        self._slot_owner: torch.Tensor | None = None
-        self._slot_track_id: torch.Tensor | None = None
-        self._query_owner: torch.Tensor | None = None
-        self._query_track_id: torch.Tensor | None = None
-        self._stream_id: torch.Tensor | None = None
-        self.frame_observed: list[torch.Tensor] | None = None
-        self._next_track_id = 0
-        self._next_stream_id = 0
-
-    def _new_stream_ids(self, count: int, device: torch.device) -> torch.Tensor:
-        """Stream ids unique over the ranks, the rank fills the high bits."""
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-        ids = torch.arange(self._next_stream_id, self._next_stream_id + count, device=device)
-        self._next_stream_id += count
-        return ids + (rank << 40)
-
-    def begin_frame(self, lane_continues: torch.Tensor, query_index: torch.Tensor | None) -> None:
-        """Carry the state into the cached slots and reset the lanes that start a stream.
-
-        Args:
-            lane_continues: Whether every lane continues its stream ``(B,)``.
-            query_index: Query index of every slot the bank cached at the previous frame
-                ``(B, K)``, None at the first frame.
-        """
-        batch_size = lane_continues.shape[0]
-        device = lane_continues.device
-        empty = torch.full(
-            (batch_size, self.num_temp_instances), -1, dtype=torch.long, device=device
-        )
-        if self._stream_id is None or self._stream_id.shape[0] != batch_size:
-            self._observed = [set() for _ in range(batch_size)]
-            self._slot_owner = empty
-            self._slot_track_id = empty.clone()
-            self._stream_id = self._new_stream_ids(batch_size, device)
-        else:
-            self._slot_owner = (
-                empty if self._query_owner is None else self._query_owner.gather(1, query_index)
-            )
-            self._slot_track_id = (
-                empty.clone()
-                if self._query_track_id is None
-                else self._query_track_id.gather(1, query_index)
-            )
-        restart = ~lane_continues
-        self._slot_owner[restart] = -1
-        self._slot_track_id[restart] = -1
-        for lane in restart.nonzero().flatten().tolist():
-            self._observed[lane] = set()
-        num_restart = int(restart.sum())
-        if num_restart:
-            self._stream_id[restart] = self._new_stream_ids(num_restart, device)
-        self._query_owner = None
-        self._query_track_id = None
-        self.frame_observed = None
-
-    def observe(
-        self, instance_ids: Sequence[torch.Tensor], num_points: Sequence[torch.Tensor]
-    ) -> list[torch.Tensor]:
-        """Add the instances seen in this frame and tell which boxes are targets.
-
-        Args:
-            instance_ids: Instance id of every ground truth box of every lane.
-            num_points: Point count of every ground truth box of every lane.
-
-        Returns:
-            Per lane mask of the boxes whose instance was observed in the stream so far.
-        """
-        masks = []
-        for lane, (ids, points) in enumerate(zip(instance_ids, num_points, strict=True)):
-            seen = self._observed[lane]
-            seen.update(ids[points >= self.min_observed_points].tolist())
-            masks.append(
-                torch.tensor(
-                    [value in seen for value in ids.tolist()], dtype=torch.bool, device=ids.device
-                )
-            )
-        self.frame_observed = masks
-        return masks
-
-    def slot_owners(self, lanes: Sequence[int]) -> torch.Tensor:
-        """Instance every slot of the given lanes follows ``(len(lanes), K)``, -1 when free."""
-        return self._slot_owner[list(lanes)]
-
-    def set_query_owners(
-        self, lanes: Sequence[int], owners: torch.Tensor, scores: torch.Tensor
-    ) -> None:
-        """Record the instance every confident query of the given lanes was assigned to.
-
-        Only a query scoring at least ``track_birth_score`` takes or keeps its instance, so the
-        unconfident matches of early training never lock an instance to a slot.
-
-        Args:
-            lanes: Lanes the owners belong to.
-            owners: Assigned instance id of every query ``(len(lanes), N)``, -1 for background.
-            scores: Detection score of every query ``(len(lanes), N)``.
-        """
-        self._query_owner = torch.full(
-            (self._slot_owner.shape[0], owners.shape[1]), -1, dtype=torch.long, device=owners.device
-        )
-        self._query_owner[list(lanes)] = torch.where(
-            scores >= self.track_birth_score, owners, torch.full_like(owners, -1)
-        )
-
-    def assign_track_ids(self, scores: torch.Tensor) -> torch.Tensor:
-        """Give every query the track of its slot or a new track when it is confident enough.
-
-        The temporal slots lead the queries, see :meth:`InstanceBank.merge_temporal`.
-
-        Args:
-            scores: Detection score of every query ``(B, N)``.
-
-        Returns:
-            Track id of every query ``(B, N)``, -1 for queries without a track.
-        """
-        track_ids = torch.full(scores.shape, -1, dtype=torch.long, device=scores.device)
-        track_ids[:, : self.num_temp_instances] = self._slot_track_id
-        births = (scores >= self.track_birth_score) & (track_ids < 0)
-        num_births = int(births.sum())
-        track_ids[births] = torch.arange(
-            self._next_track_id, self._next_track_id + num_births, device=scores.device
-        )
-        self._next_track_id += num_births
-        self._query_track_id = track_ids
-        return track_ids
-
-    @property
-    def stream_ids(self) -> torch.Tensor:
-        """Stream id of every lane ``(B,)``, new whenever a lane starts a stream."""
-        return self._stream_id
-
-
-class SparseBox3DEncoder(nn.Module):
-    """Embed anchor states into positional features."""
-
-    def __init__(self, embed_dims: int) -> None:
-        """Initialize the anchor encoder.
-
-        Args:
-            embed_dims: Output embedding dimension.
-        """
-        super().__init__()
-        self.pos_fc = nn.Sequential(*_linear_relu_ln(embed_dims, 1, 2, 3))
-        self.size_fc = nn.Sequential(*_linear_relu_ln(embed_dims, 1, 2, 3))
-        self.yaw_fc = nn.Sequential(*_linear_relu_ln(embed_dims, 1, 2, 2))
-        self.vel_fc = nn.Sequential(*_linear_relu_ln(embed_dims, 1, 2, 2))
-        self.output_fc = nn.Sequential(*_linear_relu_ln(embed_dims, 1, 2, embed_dims))
-
-    def forward(self, anchor: torch.Tensor) -> torch.Tensor:
-        """Encode anchors ``(..., 10)`` into embeddings ``(..., C)``."""
-        pos_feat = self.pos_fc(anchor[..., _X : _Z + 1])
-        size_feat = self.size_fc(anchor[..., _LN_L : _LN_H + 1])
-        yaw_feat = self.yaw_fc(anchor[..., _SIN_YAW : _COS_YAW + 1])
-        vel_feat = self.vel_fc(anchor[..., _VX : _VY + 1])
-        return self.output_fc(pos_feat + size_feat + yaw_feat + vel_feat)
-
-
-class SparseBox3DKeyPointsGenerator(nn.Module):
-    """Generate 3D keypoints from anchors in the shared metric frame."""
-
-    def __init__(
-        self,
-        *,
-        embed_dims: int,
-        fix_scale: Sequence[Sequence[float]],
-        num_learnable_pts: int,
-    ) -> None:
-        """Initialize the keypoint generator.
-
-        Args:
-            embed_dims: Instance feature dimension driving the learnable offsets.
-            fix_scale: Fixed keypoint offsets as fractions of the box size.
-            num_learnable_pts: Number of keypoints the instance feature places.
-        """
-        super().__init__()
-        fix_scale_tensor = torch.tensor(fix_scale, dtype=torch.float32)
-        if fix_scale_tensor.ndim != 2 or fix_scale_tensor.shape[1] != 3:
-            raise ValueError(f"fix_scale must be (P, 3), got {tuple(fix_scale_tensor.shape)}.")
-        self.register_buffer("fix_scale", fix_scale_tensor, persistent=False)
-        self.num_learnable_pts = num_learnable_pts
-        self.num_pts = fix_scale_tensor.shape[0] + num_learnable_pts
-        if num_learnable_pts > 0:
-            self.learnable_fc = nn.Linear(embed_dims, num_learnable_pts * 3)
-
-    def forward(self, anchor: torch.Tensor, instance_feature: torch.Tensor) -> torch.Tensor:
-        """Generate keypoints ``(B, N, P, 3)`` from anchors ``(B, N, 10)``."""
-        batch_size, num_anchor = anchor.shape[:2]
-        size = anchor[..., None, _LN_L : _LN_H + 1].exp()
-        key_points = self.fix_scale * size
-        if self.num_learnable_pts > 0:
-            learnable_scale = (
-                self.learnable_fc(instance_feature)
-                .reshape(batch_size, num_anchor, self.num_learnable_pts, 3)
-                .sigmoid()
-                - 0.5
-            )
-            key_points = torch.cat([key_points, learnable_scale * size], dim=-2)
-
-        sin_yaw = anchor[..., _SIN_YAW]
-        cos_yaw = anchor[..., _COS_YAW]
-        rotation = anchor.new_zeros((batch_size, num_anchor, 3, 3))
-        rotation[..., 0, 0] = cos_yaw
-        rotation[..., 0, 1] = -sin_yaw
-        rotation[..., 1, 0] = sin_yaw
-        rotation[..., 1, 1] = cos_yaw
-        rotation[..., 2, 2] = 1.0
-        key_points = torch.matmul(rotation[:, :, None], key_points[..., None]).squeeze(-1)
-        return key_points + anchor[..., None, _X : _Z + 1]
-
-    @staticmethod
-    def velocity(anchor: torch.Tensor) -> torch.Tensor:
-        """Velocity of the anchors ``(B, N, 3)`` in meters per second, level with the ground.
-
-        The keypoints do not move by it. The image block moves its samples by the velocity
-        times the time offset of every camera, see :class:`ImageDeformableAggregation`.
-        """
-        return F.pad(anchor[..., _VX : _VY + 1], (0, 1))
-
-
-class BEVCrossAttention(nn.Module):
-    """Attend from every query to every cell of the BEV maps, in place of the aggregation.
-
-    The CMT decoder reads the lidar map with plain cross attention: the queries and the cells
-    carry the shared :class:`CMTPositionEmbedding`, so the attention logits compare positions
-    next to features, and the values are the cell features alone. The block takes the inputs of
-    :class:`SparseDeformableAggregation` and reads no keypoints and no sparse voxels. The anchor
-    embedding of Sparse4D stays with the instance attention and the refinement.
-
-    Every cell token is layer normalized before the projection. The neck ends in batch norm, which
-    bounds each channel over the whole map but not a single cell, and a few cells reach norms
-    hundreds of times the median. Unnormalized, such a cell takes the whole softmax over the map,
-    drowns the position term of its key and sends an exploding gradient back to the backbone.
-    Without ``bev_norm`` the block projects the cells as they come, for a map that something
-    before the block already bounds per cell.
-
-    With ``local_radius`` a query attends only to the cells whose centers lie within that
-    distance of its anchor center. Nothing but the learned embedding keeps the attention over
-    the whole map near the query, and training gave that up for one read of the map shared by
-    all queries. The mask leaves a query its own neighborhood alone. The radius is a buffer of
-    the block, so that a checkpoint reads the map as the epoch it was saved in did.
-
-    With ``logit_scale_max`` the logits are the scaled cosine attention of Swin Transformer V2
-    (arXiv 2111.09883): the cosine of the projected query and key of a head times the learned
-    scale of that head, which stays at or below the maximum. The dot product has no bound, its
-    logits grew through the projections until the softmax of a query held one cell, and the
-    queries lost their objects. The cosine lies in ``[-1, 1]``, so the logits of a query spread
-    by at most twice the scale whatever the projections learn.
-    """
-
-    # Scale the heads start from, as Swin Transformer V2 does
-    LOGIT_SCALE_INIT = 10.0
-
-    def __init__(
-        self,
-        *,
-        embed_dims: int,
-        bev_channels: int,
-        num_heads: int,
-        position_embedding: CMTPositionEmbedding,
-        dropout: float = 0.0,
-        attn_drop: float = 0.0,
-        local_radius: float | None = None,
-        logit_scale_max: float | None = None,
-        bev_norm: bool = True,
-    ) -> None:
-        """Initialize the cross attention block.
-
-        Args:
-            embed_dims: Instance feature dimension.
-            bev_channels: Feature dimension of the BEV maps.
-            num_heads: Number of attention heads.
-            position_embedding: Embedding shared by the queries, the cells and the other blocks.
-            dropout: Dropout on the attended features.
-            attn_drop: Dropout on the attention weights in training.
-            local_radius: Metric distance from the anchor center within which a query attends
-                to the cells, in training and in inference, changed by
-                :meth:`set_local_radius`. None attends to every cell and fixes that.
-            logit_scale_max: Maximum of the learned scale of the cosine attention, one scale
-                per head. None keeps the scaled dot product.
-            bev_norm: Whether every cell token is layer normalized before the projection.
-
-        Raises:
-            ValueError: If the feature dimension does not split into the heads, or if the
-                radius or the maximum scale is not positive.
-        """
-        super().__init__()
-        if embed_dims % num_heads != 0:
-            raise ValueError(f"embed_dims {embed_dims} not divisible by num_heads {num_heads}.")
-        if local_radius is not None and local_radius <= 0.0:
-            raise ValueError(f"local_radius must be positive, got {local_radius}.")
-        if logit_scale_max is not None and logit_scale_max <= 0.0:
-            raise ValueError(f"logit_scale_max must be positive, got {logit_scale_max}.")
-        self.register_buffer(
-            "local_radius", None if local_radius is None else torch.tensor(float(local_radius))
-        )
-        self.embed_dims = embed_dims
-        self.num_heads = num_heads
-        self.attn_drop = attn_drop
-        self.position_embedding = position_embedding
-        self.bev_norm = nn.LayerNorm(bev_channels) if bev_norm else nn.Identity()
-        self.input_proj = nn.Linear(bev_channels, embed_dims)
-        self.q_proj = nn.Linear(embed_dims, embed_dims)
-        self.k_proj = nn.Linear(embed_dims, embed_dims)
-        self.v_proj = nn.Linear(embed_dims, embed_dims)
-        self.out_proj = nn.Linear(embed_dims, embed_dims)
-        self.proj_drop = nn.Dropout(dropout)
-        self.logit_scale_max = logit_scale_max
-        # The scale is kept as its logarithm: it stays positive and a step changes it by a ratio
-        self.log_scale = (
-            None
-            if logit_scale_max is None
-            else nn.Parameter(
-                torch.full((num_heads,), math.log(min(self.LOGIT_SCALE_INIT, logit_scale_max)))
-            )
-        )
-
-    def logit_scale(self) -> torch.Tensor | None:
-        """Scale of the cosine attention of every head ``(num_heads,)``, None without one."""
-        if self.log_scale is None:
-            return None
-        return self.log_scale.clamp(max=math.log(self.logit_scale_max)).exp()
-
-    def forward(
-        self,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        anchor_embed: torch.Tensor,
-        levels: Sequence[SparseLevel],
-        bev_levels: Sequence[BEVLevel] = (),
-        context: Any = None,
-    ) -> torch.Tensor:
-        """Attend to the BEV cells and add the result to the instance features.
-
-        Args:
-            instance_feature: Instance features ``(B, N, C)``.
-            anchor: Anchor states ``(B, N, 10)``, the queries take their position from them.
-            anchor_embed: Anchor embeddings ``(B, N, C)``, not read.
-            levels: Sparse stages, not read.
-            bev_levels: BEV maps the queries attend to, every cell of every level is one key.
-            context: Frame context of a subclass block, None for the lidar block.
-
-        Returns:
-            Updated instance features ``(B, N, C)``.
-
-        Raises:
-            ValueError: If the block gets no BEV map or a frame context.
-        """
-        if context is not None:
-            raise ValueError("The BEV attention block reads no frame context.")
-        if len(bev_levels) == 0:
-            raise ValueError("The BEV attention block needs BEV maps.")
-        position = anchor[..., _X : _Y + 1].detach()
-        query = instance_feature + self.position_embedding(position)
-        value = torch.cat(
-            [
-                self.input_proj(self.bev_norm(level.feat.flatten(2).transpose(1, 2)))
-                for level in bev_levels
-            ],
-            dim=1,
-        )
-        key = value + torch.cat([self.position_embedding.cells(level) for level in bev_levels])
-        radius = math.inf if self.local_radius is None else float(self.local_radius)
-        mask = self._local_mask(position, bev_levels, radius) if math.isfinite(radius) else None
-        return instance_feature + self.proj_drop(self._attend(query, key, value, mask))
-
-    def set_local_radius(self, local_radius: float | None) -> None:
-        """Change the radius of the cells a query attends to, None for every cell.
-
-        Raises:
-            ValueError: If the block was built to attend to every cell, or if the radius is not
-                positive.
-        """
-        if self.local_radius is None:
-            raise ValueError("The block attends to every cell, build it with a local_radius.")
-        if local_radius is not None and local_radius <= 0.0:
-            raise ValueError(f"local_radius must be positive, got {local_radius}.")
-        self.local_radius.fill_(math.inf if local_radius is None else local_radius)
-
-    def _local_mask(
-        self, position: torch.Tensor, bev_levels: Sequence[BEVLevel], radius: float
-    ) -> torch.Tensor:
-        """Cells every query attends to ``(B, N, L)``, those within the radius of its anchor.
-
-        The cell nearest to a query stays with it at any distance: a softmax without a cell is
-        NaN, and an anchor refined out of the map has no cell within the radius.
-        """
-        centers = torch.cat([self.position_embedding.cell_centers(level) for level in bev_levels])
-        distance = torch.cdist(position.float(), centers.float().expand(len(position), -1, -1))
-        mask = distance <= radius
-        return mask.scatter(-1, distance.argmin(dim=-1, keepdim=True), True)
-
-    def _attend(
-        self,
-        query: torch.Tensor,
-        key: torch.Tensor,
-        value: torch.Tensor,
-        mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Multi-head attention over the cells, ``(B, N, C)``.
-
-        The logits are the scaled dot product, or the scaled cosine with a ``logit_scale_max``.
-        ``mask`` marks the cells ``(B, N, L)`` every query attends to, None for all of them.
-        """
-        batch_size = query.shape[0]
-        head_dims = self.embed_dims // self.num_heads
-
-        def split_heads(tokens: torch.Tensor) -> torch.Tensor:
-            return tokens.reshape(batch_size, -1, self.num_heads, head_dims).transpose(1, 2)
-
-        head_query = split_heads(self.q_proj(query))
-        head_key = split_heads(self.k_proj(key))
-        scale = self.logit_scale()
-        if scale is not None:
-            # The attention below divides the product by sqrt(head_dims), the query carries
-            # that factor with the scale and the logits come out as scale * cosine
-            head_query = F.normalize(head_query, dim=-1) * (scale * math.sqrt(head_dims)).reshape(
-                1, -1, 1, 1
-            )
-            head_key = F.normalize(head_key, dim=-1)
-        head_value = split_heads(self.v_proj(value))
-        # Under autocast the normalization and the float32 scale return float32 while the
-        # projections return float16. The attention takes one dtype, and the flash kernel only
-        # a half precision one, so the query and the key follow the value.
-        attended = F.scaled_dot_product_attention(
-            head_query.to(head_value.dtype),
-            head_key.to(head_value.dtype),
-            head_value,
-            attn_mask=None if mask is None else mask[:, None],
-            dropout_p=self.attn_drop if self.training else 0.0,
-        )
-        return self.out_proj(attended.transpose(1, 2).reshape(batch_size, -1, self.embed_dims))
-
-
-class SparseBox3DRefinementModule(nn.Module):
-    """Refine anchor states, classify instances and estimate the box quality."""
-
-    def __init__(self, *, embed_dims: int, num_classes: int) -> None:
-        """Initialize the refinement module.
-
-        Args:
-            embed_dims: Instance feature dimension.
-            num_classes: Number of detection classes.
-        """
-        super().__init__()
-        self.refine_layers = nn.Sequential(
-            *_linear_relu_ln(embed_dims, 2, 2, embed_dims),
-            nn.Linear(embed_dims, ANCHOR_DIM),
-        )
-        self.cls_layers = nn.Sequential(
-            *_linear_relu_ln(embed_dims, 1, 2, embed_dims),
-            nn.Linear(embed_dims, num_classes),
-        )
-        self.quality_layers = nn.Sequential(
-            *_linear_relu_ln(embed_dims, 1, 2, embed_dims),
-            nn.Linear(embed_dims, 2),
-        )
-        cls_bias = -math.log((1.0 - 0.01) / 0.01)
-        nn.init.constant_(self.cls_layers[-1].bias, cls_bias)
-
-    def forward(
-        self,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        anchor_embed: torch.Tensor,
-        time_interval: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Refine anchors, classify instances and estimate their quality.
-
-        Args:
-            instance_feature: Instance features ``(B, N, C)``.
-            anchor: Anchor states ``(B, N, 10)``.
-            anchor_embed: Anchor embeddings ``(B, N, C)``.
-            time_interval: Time intervals of the samples ``(B,)`` in seconds.
-
-        Returns:
-            Tuple of refined anchors ``(B, N, 10)``, class logits
-            ``(B, N, num_classes)`` and centerness and yawness logits ``(B, N, 2)``.
-        """
-        feature = instance_feature + anchor_embed
-        delta = self.refine_layers(feature)
-        refined = anchor + delta
-        velocity = (
-            delta[..., _VX : _VY + 1] / time_interval[:, None, None] + anchor[..., _VX : _VY + 1]
-        )
-        refined = torch.cat([refined[..., :_VX], velocity], dim=-1)
-        return refined, self.cls_layers(instance_feature), self.quality_layers(feature)
-
-
-@dataclass
-class Sparse4DTargets:
-    """Training targets of one decoder layer from Hungarian matching.
+class Sparse4DLossOutputs(NamedTuple):
+    """Losses of one training step and the targets they were computed against.
 
     Attributes:
-        cls_targets: One-hot class targets ``(B, N, num_classes)``.
-        box_targets: Anchor state targets ``(B, N, 10)``.
-        box_weights: Regression weights ``(B, N, 10)``, zero for unmatched
-            queries and unknown channels.
-        matched: Whether every query is matched to a box ``(B, N)``.
-        assigned_instance: Instance id of the box every query is matched to ``(B, N)``, -1
-            for background.
-        num_pos: Number of matched queries.
+        losses: Losses of every decoder layer and of the denoising queries.
+        targets: Targets of every decoder layer, the last one names the instance every query was
+            matched to.
     """
 
-    cls_targets: torch.Tensor
-    box_targets: torch.Tensor
-    box_weights: torch.Tensor
-    matched: torch.Tensor
-    assigned_instance: torch.Tensor
-    num_pos: int
+    losses: Sparse4DLosses
+    targets: list[Sparse4DTargets]
 
 
-@dataclass
-class DenoisingQueries:
-    """Denoising queries of one batch and their fixed targets.
+class _DecoderOutputs(NamedTuple):
+    """Per layer outputs of the decoder and its final state.
 
-    Each group holds noised positives followed by displaced negatives.
+    Attributes:
+        classification: Class logits of every layer over the regular and the denoising queries.
+        prediction: Anchor states of every layer over the same queries.
+        quality: Quality logits of every layer over the same queries.
+        instance_feature: Final instance features of the regular queries.
+        anchor: Final anchors of the regular queries.
+        cls_logits: Final class logits of the regular queries.
     """
 
-    anchor: torch.Tensor
-    cls_targets: torch.Tensor
-    box_targets: torch.Tensor
-    box_weights: torch.Tensor
-    cls_weights: torch.Tensor
-    attn_mask: torch.Tensor
+    classification: list[Float[torch.Tensor, "batch_size num_all_queries num_classes"]]
+    prediction: list[Float[torch.Tensor, "batch_size num_all_queries anchor_dim"]]
+    quality: list[Float[torch.Tensor, "batch_size num_all_queries 2"]]
+    instance_feature: Float[torch.Tensor, "batch_size num_queries embed_dims"]
+    anchor: Float[torch.Tensor, "batch_size num_queries anchor_dim"]
+    cls_logits: Float[torch.Tensor, "batch_size num_queries num_classes"]
 
 
-def _signed_uniform(
-    shape: tuple[int, ...], low: float, high: float, device: torch.device
-) -> torch.Tensor:
-    """Sample ``sign * U(low, high)`` with an independent random sign per element."""
-    magnitude = torch.empty(shape, device=device).uniform_(low, high)
-    sign = torch.randint(0, 2, shape, device=device, dtype=torch.float32) * 2.0 - 1.0
-    return magnitude * sign
+class Sparse4DHead(nn.Module):
+    """Temporal Sparse4D query head sampling the sparse PTv3 encoder stages or the camera images.
 
-
-def _noise_denoising_anchors(
-    encoded_gt: torch.Tensor,
-    num_groups: int,
-    *,
-    center_low: float,
-    center_high: float,
-    noise_size: float,
-    noise_yaw: float,
-    noise_velocity: float,
-) -> torch.Tensor:
-    """Corrupt encoded ground truth boxes with noise relative to the box size.
-
-    Args:
-        encoded_gt: Clean anchor space boxes ``(M, 10)``.
-        num_groups: Number of independent noised copies ``G``.
-        center_low: Lower bound of the per axis center offset magnitude.
-        center_high: Upper bound of the per axis center offset magnitude.
-        noise_size: Half range of the uniform log size jitter.
-        noise_yaw: Half range of the uniform heading rotation in radians.
-        noise_velocity: Half range of the uniform velocity jitter in m/s.
-
-    Returns:
-        Noised anchors ``(G, M, 10)``.
-    """
-    device = encoded_gt.device
-    num_gt = encoded_gt.shape[0]
-    noised = encoded_gt[None].repeat(num_groups, 1, 1)
-
-    half_extent = noised[..., _LN_L : _LN_H + 1].exp() / 2.0
-    units = _signed_uniform((num_groups, num_gt, 3), center_low, center_high, device)
-    offsets = units * half_extent
-    sin_yaw = noised[..., _SIN_YAW].clone()
-    cos_yaw = noised[..., _COS_YAW].clone()
-    noised[..., _X] += offsets[..., 0] * cos_yaw - offsets[..., 1] * sin_yaw
-    noised[..., _Y] += offsets[..., 0] * sin_yaw + offsets[..., 1] * cos_yaw
-    noised[..., _Z] += offsets[..., 2]
-
-    noised[..., _LN_L : _LN_H + 1] += _signed_uniform(
-        (num_groups, num_gt, 3), 0.0, noise_size, device
-    )
-
-    theta = _signed_uniform((num_groups, num_gt), 0.0, noise_yaw, device)
-    noised[..., _SIN_YAW] = sin_yaw * theta.cos() + cos_yaw * theta.sin()
-    noised[..., _COS_YAW] = cos_yaw * theta.cos() - sin_yaw * theta.sin()
-
-    noised[..., _VX : _VY + 1] += _signed_uniform(
-        (num_groups, num_gt, 2), 0.0, noise_velocity, device
-    )
-    return noised
-
-
-def build_denoising_attention_mask(
-    num_query: int, num_groups: int, group_width: int, device: torch.device
-) -> torch.Tensor:
-    """Build the boolean isolation mask of a query set with a denoising tail.
-
-    Regular queries see no group and groups see no other group, ``True`` blocks attention.
-
-    Args:
-        num_query: Number of regular queries ``N`` at the leading positions.
-        num_groups: Number of denoising groups ``G``.
-        group_width: Queries per denoising group.
-        device: Device to allocate the mask on.
-
-    Returns:
-        Boolean mask ``(N + G * group_width, N + G * group_width)``.
-    """
-    total = num_query + num_groups * group_width
-    mask = torch.zeros((total, total), dtype=torch.bool, device=device)
-    mask[:num_query, num_query:] = True
-    for group in range(num_groups):
-        start = num_query + group * group_width
-        end = start + group_width
-        mask[start:end, num_query:start] = True
-        mask[start:end, end:] = True
-    return mask
-
-
-@torch.no_grad()
-def build_denoising_queries(
-    gt_boxes: Sequence[torch.Tensor],
-    gt_labels: Sequence[torch.Tensor],
-    *,
-    num_query: int,
-    num_classes: int,
-    query_budget: int,
-    reg_weights: torch.Tensor,
-    noise_center: float,
-    noise_center_neg: float,
-    noise_size: float,
-    noise_yaw: float,
-    noise_velocity: float,
-) -> DenoisingQueries | None:
-    """Build noised ground truth queries with their targets fixed at construction.
-
-    Groups follow the DINO budget ``max(query_budget // (2 * max_gt), 1)``.
-
-    Args:
-        gt_boxes: Ground truth boxes ``(M, >=9)`` of every sample.
-        gt_labels: Ground truth labels ``(M,)`` of every sample.
-        num_query: Number of regular queries before the denoising tail.
-        num_classes: Number of detection classes.
-        query_budget: Approximate denoising query count per sample.
-        reg_weights: Regression weight of every anchor channel ``(10,)``, it
-            also gives the device and the type of every built tensor.
-        noise_center: Upper bound of the positive center offset magnitude, as
-            a fraction of the box half extent.
-        noise_center_neg: Upper bound of the negative center offset magnitude,
-            negatives are displaced by ``U(noise_center, noise_center_neg)``.
-        noise_size: Half range of the uniform log size jitter.
-        noise_yaw: Half range of the uniform heading rotation in radians.
-        noise_velocity: Half range of the uniform velocity jitter in m/s.
-
-    Returns:
-        The built queries, or ``None`` when no sample carries a box.
-    """
-    max_gt = max(boxes.shape[0] for boxes in gt_boxes)
-    if max_gt == 0:
-        return None
-    device = reg_weights.device
-    num_groups = max(query_budget // (2 * max_gt), 1)
-    group_width = 2 * max_gt
-    total = num_groups * group_width
-    batch_size = len(gt_boxes)
-
-    anchor = reg_weights.new_zeros((batch_size, total, ANCHOR_DIM))
-    cls_targets = reg_weights.new_zeros((batch_size, total, num_classes))
-    box_targets = reg_weights.new_zeros((batch_size, total, ANCHOR_DIM))
-    box_weights = reg_weights.new_zeros((batch_size, total, ANCHOR_DIM))
-    cls_weights = reg_weights.new_zeros((batch_size, total))
-
-    group_offsets = torch.arange(num_groups, device=device) * group_width
-    for sample_index, (boxes, labels) in enumerate(zip(gt_boxes, gt_labels)):
-        if boxes.shape[0] == 0:
-            continue
-        ground_truth = encode_ground_truth(boxes, labels, device, reg_weights.dtype)
-        num_gt = ground_truth.anchor.shape[0]
-
-        positive = _noise_denoising_anchors(
-            ground_truth.anchor,
-            num_groups,
-            center_low=0.0,
-            center_high=noise_center,
-            noise_size=noise_size,
-            noise_yaw=noise_yaw,
-            noise_velocity=noise_velocity,
-        )
-        negative = _noise_denoising_anchors(
-            ground_truth.anchor,
-            num_groups,
-            center_low=noise_center,
-            center_high=noise_center_neg,
-            noise_size=noise_size,
-            noise_yaw=noise_yaw,
-            noise_velocity=noise_velocity,
-        )
-
-        pos_index = (group_offsets[:, None] + torch.arange(num_gt, device=device)[None]).reshape(-1)
-        neg_index = pos_index + max_gt
-        anchor[sample_index, pos_index] = positive.reshape(-1, ANCHOR_DIM)
-        anchor[sample_index, neg_index] = negative.reshape(-1, ANCHOR_DIM)
-        cls_targets[sample_index, pos_index, ground_truth.labels.repeat(num_groups)] = 1.0
-        box_targets[sample_index, pos_index] = ground_truth.anchor.repeat(num_groups, 1)
-        box_weights[sample_index, pos_index] = (
-            reg_weights * ground_truth.channel_valid.to(reg_weights.dtype)
-        ).repeat(num_groups, 1)
-        cls_weights[sample_index, pos_index] = 1.0
-        cls_weights[sample_index, neg_index] = 1.0
-
-    attn_mask = build_denoising_attention_mask(num_query, num_groups, group_width, device)
-    return DenoisingQueries(
-        anchor=anchor,
-        cls_targets=cls_targets,
-        box_targets=box_targets,
-        box_weights=box_weights,
-        cls_weights=cls_weights,
-        attn_mask=attn_mask,
-    )
-
-
-def _local_attention_radii(
-    radii: Sequence[Sequence[float | None]],
-) -> tuple[tuple[int, float | None], ...]:
-    """Validate the pairs of an epoch and the radius of the local attention from it on.
-
-    Raises:
-        ValueError: If the epochs do not rise from 0, or if a radius is not positive.
-    """
-    pairs = tuple(
-        (int(epoch), None if radius is None else float(radius)) for epoch, radius in radii
-    )
-    epochs = [epoch for epoch, _ in pairs]
-    if not pairs or epochs[0] != 0 or any(a >= b for a, b in zip(epochs, epochs[1:])):
-        raise ValueError(f"local_attention_radii needs rising epochs from 0, got {epochs}.")
-    if any(radius is not None and radius <= 0.0 for _, radius in pairs):
-        raise ValueError(f"local_attention_radii needs positive radii or None, got {pairs}.")
-    return pairs
-
-
-class Sparse4DHead(SparseQueryHead):
-    """Sparse4D query head over the features of a lidar branch, a camera branch or both.
-
-    The lidar features are the sparse stages or the BEV map of the lidar branch, which the
-    lidar blocks sample at keypoints or attend to densely (``lidar_sampling``). The image
-    features are the pyramid of the camera branch over several strides, which the image blocks
-    sample at keypoints projected into every camera (``image_strides``). The head takes the two
-    as separate inputs and reads them with separate blocks.
+    A lidar head samples the sparse voxels of the encoder stages, a camera head the image pyramid
+    of every camera; the queries, the tracks, the matching and the losses are the same. The
+    decoder blocks refine the queries of the instance bank, the assigner matches them to the
+    ground truth and the criterion computes the losses. Training needs scene continuous batch
+    slots, a ``StreamingDataModule`` composed with
+    ``/datamodule/streaming@datamodule: default_streaming_datamodule``.
     """
 
     def __init__(
@@ -1330,561 +149,345 @@ class Sparse4DHead(SparseQueryHead):
         *,
         num_classes: int,
         embed_dims: int,
-        anchor_file: str,
-        num_anchor: int,
-        point_cloud_range: Sequence[float],
-        grid_size: float,
-        feature_strides: Sequence[int],
-        num_decoder: int = 6,
-        num_heads: int = 8,
-        num_groups: int = 8,
-        feedforward_channels: int = 512,
-        dropout: float = 0.1,
-        fix_scale: Sequence[Sequence[float]] = (
-            (0.0, 0.0, 0.0),
-            (0.45, 0.0, 0.0),
-            (-0.45, 0.0, 0.0),
-            (0.0, 0.45, 0.0),
-            (0.0, -0.45, 0.0),
-            (0.0, 0.0, 0.45),
-            (0.0, 0.0, -0.45),
-        ),
-        num_learnable_pts: int = 6,
-        attn_drop: float = 0.15,
-        reg_weights: Sequence[float] = (2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
-        match_reg_weights: Sequence[float] = (2.0, 2.0, 2.0, 0.5, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0),
-        cls_cost_weight: float = 2.0,
-        box_cost_weight: float = 0.25,
-        loss_cls_weight: float = 2.0,
-        loss_box_weight: float = 0.25,
-        loss_cns_weight: float = 1.0,
-        loss_yns_weight: float = 1.0,
-        cls_threshold_to_reg: float = 0.05,
+        instance_bank: InstanceBank,
+        tracking: Sparse4DTrackingConfig,
+        assigner: Sparse4DAssigner,
+        criterion: Sparse4DCriterion,
+        point_cloud_range: Sequence[float] | None = None,
+        grid_size: float | None = None,
+        feature_strides: Sequence[int] | None = None,
+        decoder: Sparse4DDecoderConfig = Sparse4DDecoderConfig(),
         num_output: int = 300,
-        score_threshold: float | None = None,
-        class_names: Sequence[str] | None = None,
-        nms_group_configs: Sequence[NMSGroupConfig] | None = None,
-        num_temp_instances: int = 0,
-        default_time_interval: float = 0.1,
-        min_time_interval: float = 0.05,
-        max_time_interval: float = 2.0,
-        confidence_decay: float = 0.36,
-        min_observed_points: int | None = None,
-        track_birth_score: float | None = None,
-        dn_query_budget: int = 0,
-        dn_noise_center: float = 0.5,
-        dn_noise_center_neg: float = 1.0,
-        dn_noise_size: float = 0.2,
-        dn_noise_yaw: float = 0.39,
-        dn_noise_velocity: float = 1.0,
-        lidar_sampling: str = "sparse",
-        bev: nn.Module | None = None,
-        bev_cell_size: float | None = None,
-        bev_channels: int = 0,
-        use_shared_block: bool = False,
-        norm_eps: float = 1e-3,
-        norm_momentum: float = 0.01,
-        position_temperature: float = 10000.0,
-        position_scale: float = 1.0,
-        position_norm: bool = True,
-        local_attention: bool = False,
-        local_attention_radii: Sequence[Sequence[float | None]] = ((0, 30.0),),
-        cosine_attention: bool = False,
-        attention_scale_max: float = 30.0,
-        bev_norm: bool = True,
-        image_strides: Sequence[int] = (),
-        image_channels: int | None = None,
-        image_camera_embed: bool = True,
-        image_time_offset_embed: str | None = None,
-        image_time_offset_scale: float = 0.1,
-        image_time_offset_shift: bool = False,
-        aggregation: Callable[..., SparseDeformableAggregation] = SparseDeformableAggregation,
-        yaw_free_classes: Sequence[str] = (),
-        yaw_reversible_classes: Sequence[str] = (),
-        global_num_pos: bool = False,
+        denoising: DenoisingQueryGenerator | None = None,
+        image: Sparse4DImageConfig | None = None,
     ) -> None:
         """Initialize the Sparse4D head.
 
         Args:
             num_classes: Number of detection classes.
-            embed_dims: Instance feature dimension, the feature width of the
-                sampled stage.
-            anchor_file: ``.npy`` file with the k-means anchors ``(num_anchor, 10)``.
-            num_anchor: Number of instances per frame.
-            point_cloud_range: Metric range of the voxel grid.
-            grid_size: Metric size of the input voxel grid.
-            feature_strides: Total pooling strides of the sampled stages, from the finest to
-                the coarsest.
-            num_decoder: Number of decoder blocks.
-            num_heads: Attention heads of the instance attention.
-            num_groups: Feature groups of the deformable aggregation.
-            feedforward_channels: Hidden width of the FFN blocks.
-            dropout: Dropout probability in the attention and FFN blocks.
-            fix_scale: Fixed keypoint offsets as fractions of the box size.
-            num_learnable_pts: Keypoints per anchor that the instance feature places.
-            attn_drop: Keypoint dropout of the aggregation, or the attention dropout of the BEV
-                attention, in training.
-            reg_weights: Regression loss weight of every anchor channel.
-            match_reg_weights: Matching cost weight of every anchor channel.
-            cls_cost_weight: Classification cost weight of the matching.
-            box_cost_weight: Regression cost weight of the matching.
-            loss_cls_weight: Classification loss weight.
-            loss_box_weight: Regression loss weight.
-            loss_cns_weight: Centerness loss weight.
-            loss_yns_weight: Yawness loss weight.
-            cls_threshold_to_reg: Matched queries whose best class score is at
-                most this value get no regression and quality loss. They still
-                count as positives.
+            embed_dims: Instance feature dimension, the feature width of the sampled stages.
+            instance_bank: Queries of every frame and the instances cached across frames.
+            tracking: Settings of the followed instances and of the track ids.
+            assigner: Matching of the queries to the ground truth.
+            criterion: Losses of the matched and the denoising queries.
+            point_cloud_range: Metric range of the voxel grid of a lidar head.
+            grid_size: Metric size of the input voxel grid of a lidar head.
+            feature_strides: Total pooling strides of the stages a lidar head samples, from the
+                finest to the coarsest.
+            decoder: Settings of the decoder blocks.
             num_output: Largest number of decoded boxes per sample.
-            score_threshold: Optional score threshold of the decoding.
-            class_names: Class names in label order, needed by ``nms_group_configs``.
-            nms_group_configs: Optional circle NMS groups, None runs no NMS. Boxes of classes
-                outside every group are not suppressed.
-            num_temp_instances: Instances propagated across frames, ``0``
-                turns the temporal memory off. Temporal training needs scene
-                continuous batch slots (``DataModule(streaming=True)``).
-            default_time_interval: Time interval in seconds without history.
-            min_time_interval: Smallest frame gap that keeps the state of a slot.
-            max_time_interval: Largest frame gap that keeps the state of a slot.
-            confidence_decay: Decay of the cached instance confidence per second.
-            min_observed_points: Points an instance needs in one frame of a stream to become a
-                target for the rest of the stream. Required by a temporal head.
-            track_birth_score: Score from which a query without a track starts a new one.
-                Required by a temporal head.
-            dn_query_budget: Approximate number of denoising queries appended
-                per sample in training steps, ``0`` turns denoising off.
-            dn_noise_center: Upper bound of the positive center offset
-                magnitude, as a fraction of the box half extent.
-            dn_noise_center_neg: Upper bound of the negative center offset,
-                negatives are displaced by ``U(dn_noise_center, dn_noise_center_neg)``.
-            dn_noise_size: Half range of the uniform log size jitter.
-            dn_noise_yaw: Half range of the uniform heading rotation in radians.
-            dn_noise_velocity: Half range of the uniform velocity jitter in m/s.
-            lidar_sampling: How the lidar block of a decoder block reads the lidar features.
-                ``sparse`` samples the sparse voxels, ``sparse_bev`` adds the BEV maps and
-                ``bev`` samples the BEV maps alone, the deformable aggregation at the keypoints.
-                ``bev_attention`` attends from every query to every cell of the BEV maps with
-                the shared CMT positional embedding of :class:`BEVCrossAttention` in place of
-                the deformable aggregation. ``none`` builds no lidar block, for a camera only
-                head. The image block of ``image_strides`` goes with any of them.
-            bev: Builds the BEV levels of a frame from the stages. BEV sampling takes exactly
-                one of ``bev`` and ``bev_cell_size``.
-            bev_cell_size: Metric cell size of the BEV map the head gets as its lidar features
-                in place of the stages, placed on the grid of ``point_cloud_range``.
-            bev_channels: Feature dimension of the BEV maps.
-            use_shared_block: Refine the BEV map of ``bev_cell_size`` with one 3x3 convolution,
-                batch normalization and ReLU before the decoder blocks read it, the shared
-                block of the TransFusion head. It keeps the ``bev_channels`` of the map.
-            norm_eps: Epsilon of the batch normalization of the shared block.
-            norm_momentum: Momentum of the batch normalization of the shared block.
-            position_temperature: Base of the wavelength progression of the positional
-                embedding of ``bev_attention``.
-            position_scale: Turns of the fastest wave of that embedding over the point cloud
-                range, 1 for the embedding of CMT.
-            position_norm: Whether a layer norm ends the MLP of that embedding.
-            local_attention: A query of ``bev_attention`` attends only to the cells within a
-                radius of its anchor center, in training and in inference.
-            local_attention_radii: Pairs of an epoch and the metric radius the queries attend
-                within from that epoch on, by rising epoch and from epoch 0. A radius of None
-                attends to every cell. :meth:`set_epoch` moves the head to the radius of an
-                epoch, a checkpoint keeps the radius it was saved with.
-            cosine_attention: The logits of ``bev_attention`` are the cosine of the query and
-                the key times a learned scale per head, which bounds them, in place of the
-                scaled dot product. The loss reports the scales.
-            attention_scale_max: Maximum of that scale, the logits of a query spread by at most
-                twice of it.
-            bev_norm: Whether the blocks of ``bev_attention`` layer normalize every cell of the
-                BEV maps before they project it.
-            image_strides: Strides of the image pyramid the head gets as its image features,
-                from the finest. With them every decoder block has an image block after its
-                lidar block, the deformable aggregation of
-                :class:`ImageDeformableAggregation` over every camera and stride at keypoints
-                of its own. Empty for a head without image features.
-            image_channels: Feature dimension of the image pyramid, ``embed_dims`` when None.
-            image_camera_embed: Whether the sampling weights of a camera read an embedding of
-                its projection.
-            image_time_offset_embed: How the sampling weights of a camera read the time of its
-                image against the lidar frame. ``standalone`` adds the embedding of an encoder
-                of its own to the embedding of the projection, ``mix`` appends the offset to
-                the projection the camera encoder reads, which needs ``image_camera_embed``,
-                and None leaves the offset out.
-            image_time_offset_scale: Seconds the time offset is divided by before it is
-                encoded, the frame period.
-            image_time_offset_shift: Whether the image blocks move the keypoints of an anchor
-                in every camera by its velocity times the time offset of the camera. The anchor
-                and the keypoints of the lidar blocks stay at the time of the lidar frame.
-            aggregation: Builds the deformable aggregation of one decoder block from its keyword
-                arguments.
-            yaw_free_classes: Classes without a heading, such as traffic cones, whose yaw
-                takes no part in the matching and the regression.
-            yaw_reversible_classes: Classes whose heading is defined up to a half turn, such as
-                barriers. A query facing away from its target regresses the reversed heading.
-            global_num_pos: Normalize the matched losses by the mean positive count over the
-                ranks instead of the count of each rank.
+            denoising: Builds the denoising queries appended in training steps, None trains
+                without them.
+            image: Settings of the image sampling of a camera head, which samples the image
+                pyramid of every camera in the place of the sparse voxels and takes none of
+                ``point_cloud_range``, ``grid_size`` and ``feature_strides``.
+
+        Raises:
+            ValueError: If the instance bank holds features of another width, or the head is
+                given both the voxel grid of a lidar head and the image settings of a camera
+                head, or neither of them in full.
         """
         super().__init__()
-        if lidar_sampling not in {"sparse", "sparse_bev", "bev", "bev_attention", "none"}:
+        lidar_settings = (point_cloud_range, grid_size, feature_strides)
+        if image is None and any(setting is None for setting in lidar_settings):
             raise ValueError(
-                "lidar_sampling must be sparse, sparse_bev, bev, bev_attention or none, got "
-                f"{lidar_sampling}."
+                "A lidar head needs point_cloud_range, grid_size and feature_strides, a camera "
+                "head the image settings."
             )
-        if lidar_sampling == "none" and len(image_strides) == 0:
+        if image is not None and any(setting is not None for setting in lidar_settings):
             raise ValueError(
-                "lidar_sampling none leaves the head the image features alone, set image_strides."
+                "A camera head samples the images alone, it takes no point_cloud_range, "
+                "grid_size or feature_strides."
             )
-        if (
-            image_channels is not None
-            or not image_camera_embed
-            or image_time_offset_embed is not None
-            or image_time_offset_shift
-        ) and len(image_strides) == 0:
+        if instance_bank.embed_dims != embed_dims:
             raise ValueError(
-                "image_channels, image_camera_embed, image_time_offset_embed and "
-                "image_time_offset_shift set the image blocks of image_strides, a head without "
-                "the strides has none."
+                f"The instance bank holds {instance_bank.embed_dims} channels, the head "
+                f"{embed_dims}."
             )
-        if local_attention and lidar_sampling != "bev_attention":
-            raise ValueError(
-                f"local_attention masks the cells of bev_attention, got lidar_sampling "
-                f"{lidar_sampling}."
-            )
-        self.local_attention_radii = (
-            _local_attention_radii(local_attention_radii) if local_attention else None
-        )
-        if cosine_attention and lidar_sampling != "bev_attention":
-            raise ValueError(
-                f"cosine_attention bounds the logits of bev_attention, got lidar_sampling "
-                f"{lidar_sampling}."
-            )
-        if not bev_norm and lidar_sampling != "bev_attention":
-            raise ValueError(
-                f"bev_norm normalizes the cells of bev_attention, got lidar_sampling "
-                f"{lidar_sampling}."
-            )
-        num_bev_sources = int(bev is not None) + int(bev_cell_size is not None)
-        if num_bev_sources != int(lidar_sampling not in {"sparse", "none"}):
-            raise ValueError(
-                f"lidar_sampling {lidar_sampling} samples BEV maps with exactly one of bev and "
-                "bev_cell_size, and none without."
-            )
-        if use_shared_block and bev_cell_size is None:
-            raise ValueError(
-                "use_shared_block refines the BEV map of bev_cell_size, a head without that map "
-                "has none to refine."
-            )
-        if len(reg_weights) != ANCHOR_DIM or len(match_reg_weights) != ANCHOR_DIM:
-            raise ValueError(
-                f"reg_weights and match_reg_weights need {ANCHOR_DIM} entries, got "
-                f"{len(reg_weights)} and {len(match_reg_weights)}."
-            )
-        if dn_query_budget < 0:
-            raise ValueError(f"dn_query_budget must be non-negative, got {dn_query_budget}.")
-        if dn_query_budget > 0 and not 0.0 < dn_noise_center < dn_noise_center_neg:
-            raise ValueError(
-                f"Denoising needs 0 < dn_noise_center < dn_noise_center_neg, got "
-                f"{dn_noise_center} and {dn_noise_center_neg}."
-            )
-        if min(dn_noise_size, dn_noise_yaw, dn_noise_velocity) < 0.0:
-            raise ValueError("Denoising noise half ranges must be non-negative.")
-        if (yaw_free_classes or yaw_reversible_classes) and class_names is None:
-            raise ValueError(
-                "Sparse4D yaw_free_classes and yaw_reversible_classes need class_names."
-            )
-        unknown = set(yaw_free_classes) | set(yaw_reversible_classes)
-        unknown -= set(class_names or ())
-        if unknown:
-            raise ValueError(f"Unknown classes in the yaw settings: {sorted(unknown)}.")
-        self.register_buffer(
-            "yaw_free",
-            torch.tensor([name in yaw_free_classes for name in class_names or [""] * num_classes]),
-            persistent=False,
-        )
-        self.register_buffer(
-            "yaw_reversible",
-            torch.tensor(
-                [name in yaw_reversible_classes for name in class_names or [""] * num_classes]
-            ),
-            persistent=False,
-        )
-        self.global_num_pos = global_num_pos
         self.num_classes = num_classes
         self.embed_dims = embed_dims
-        self.cls_cost_weight = cls_cost_weight
-        self.box_cost_weight = box_cost_weight
-        self.loss_cls_weight = loss_cls_weight
-        self.loss_box_weight = loss_box_weight
-        self.loss_cns_weight = loss_cns_weight
-        self.loss_yns_weight = loss_yns_weight
-        self.cls_threshold_to_reg = cls_threshold_to_reg
+        self.num_decoder = decoder.num_decoder
         self.num_output = num_output
-        self.score_threshold = score_threshold
-        if nms_group_configs is not None and class_names is None:
-            raise ValueError("Sparse4D nms_group_configs need class_names.")
-        self.nms_groups = (
-            None
-            if nms_group_configs is None
-            else resolve_nms_groups(
-                nms_group_configs, class_names, default_radius=0.0, default_max_size=num_output
-            )
+        self.denoising = denoising
+        self.image = image
+        self.instance_bank = instance_bank
+        layout = SlotLayout(instance_bank.num_temp_instances)
+        self.follower = TargetFollower(
+            layout, tracking.min_observed_points, tracking.track_birth_score
         )
-        self.dn_query_budget = dn_query_budget
-        self.dn_noise_center = dn_noise_center
-        self.dn_noise_center_neg = dn_noise_center_neg
-        self.dn_noise_size = dn_noise_size
-        self.dn_noise_yaw = dn_noise_yaw
-        self.dn_noise_velocity = dn_noise_velocity
-        self.register_buffer(
-            "reg_weights", torch.tensor(list(reg_weights), dtype=torch.float32), persistent=False
+        self.track_ids = TrackIdAssigner(layout, tracking.track_birth_score)
+        self.assigner = assigner
+        self.criterion = criterion
+        self.anchor_encoder = SparseBox3DEncoder(embed_dims)
+        # A camera head looks up no voxels
+        self.level_grids = nn.ModuleList(
+            []
+            if image is not None
+            else [
+                SparseLevelGrid(point_cloud_range, grid_size, stride) for stride in feature_strides
+            ]
         )
-        self.register_buffer(
-            "match_reg_weights",
-            torch.tensor(list(match_reg_weights), dtype=torch.float32),
-            persistent=False,
-        )
-
-        self.instance_bank = InstanceBank(
-            num_anchor=num_anchor,
-            embed_dims=embed_dims,
-            anchor_file=anchor_file,
-            num_temp_instances=num_temp_instances,
-            default_time_interval=default_time_interval,
-            min_time_interval=min_time_interval,
-            max_time_interval=max_time_interval,
-            confidence_decay=confidence_decay,
-        )
-        self.tracker: InstanceTracker | None = None
-        if num_temp_instances > 0:
-            if min_observed_points is None or track_birth_score is None:
-                raise ValueError(
-                    "A temporal Sparse4D head tracks its instances, set min_observed_points and "
-                    "track_birth_score."
+        self.blocks = nn.ModuleList(
+            [
+                Sparse4DDecoderBlock(
+                    embed_dims,
+                    decoder,
+                    deformable=self._feature_aggregation(decoder),
+                    refine=SparseBox3DRefinementModule(
+                        embed_dims=embed_dims, num_classes=num_classes
+                    ),
+                    attends=block_index > 0,
                 )
-            self.tracker = InstanceTracker(
-                num_temp_instances, min_observed_points, track_birth_score
-            )
-        # CMT shares one positional embedding between the queries, the cells and the blocks
-        position_embedding = (
-            CMTPositionEmbedding(
-                embed_dims,
-                point_cloud_range,
-                position_temperature,
-                position_scale,
-                position_norm,
-            )
-            if lidar_sampling == "bev_attention"
-            else None
+                for block_index in range(decoder.num_decoder)
+            ]
         )
-        self._build_decoder(
-            embed_dims=embed_dims,
-            num_decoder=num_decoder,
-            num_heads=num_heads,
-            num_groups=num_groups,
-            feedforward_channels=feedforward_channels,
-            dropout=dropout,
-            attn_drop=attn_drop,
-            temporal=num_temp_instances > 0,
-            point_cloud_range=point_cloud_range,
-            grid_size=grid_size,
-            feature_strides=feature_strides,
-            anchor_encoder=SparseBox3DEncoder(embed_dims),
-            kps_generator=lambda: SparseBox3DKeyPointsGenerator(
-                embed_dims=embed_dims,
-                fix_scale=fix_scale,
-                num_learnable_pts=num_learnable_pts,
-            ),
-            refine=lambda: SparseBox3DRefinementModule(
-                embed_dims=embed_dims, num_classes=num_classes
-            ),
-            bev=bev,
-            bev_cell_size=bev_cell_size,
-            bev_aggregation=lambda: None
-            if lidar_sampling in {"sparse", "bev_attention", "none"}
-            else BEVDeformableAggregation(
-                embed_dims=embed_dims,
-                bev_channels=bev_channels,
-                num_groups=num_groups,
-                num_levels=1 if bev is None else bev.num_levels,
-                num_points=len(fix_scale) + num_learnable_pts,
-                attn_drop=attn_drop,
-            ),
-            sample_sparse=lidar_sampling in {"sparse", "sparse_bev"},
-            aggregation=aggregation,
-            bev_attention=None
-            if lidar_sampling != "bev_attention"
-            else lambda: BEVCrossAttention(
-                embed_dims=embed_dims,
-                bev_channels=bev_channels,
-                num_heads=num_heads,
-                position_embedding=position_embedding,
-                dropout=dropout,
-                attn_drop=attn_drop,
-                # A block that follows the epochs holds its radius, infinite for every cell
-                local_radius=None if self.local_attention_radii is None else math.inf,
-                logit_scale_max=attention_scale_max if cosine_attention else None,
-                bev_norm=bev_norm,
-            ),
-            bev_shared_block=nn.Sequential(
-                nn.Conv2d(bev_channels, bev_channels, kernel_size=3, padding=1, bias=False),
-                nn.BatchNorm2d(bev_channels, eps=norm_eps, momentum=norm_momentum),
-                nn.ReLU(inplace=True),
-            )
-            if use_shared_block
-            else None,
-            read_lidar=lidar_sampling != "none",
-            # Keypoints of its own, the image block shares none with the lidar block
-            image_aggregation=None
-            if len(image_strides) == 0
-            else lambda: ImageDeformableAggregation(
-                embed_dims=embed_dims,
-                image_channels=embed_dims if image_channels is None else image_channels,
-                num_groups=num_groups,
-                num_levels=len(image_strides),
-                kps_generator=SparseBox3DKeyPointsGenerator(
-                    embed_dims=embed_dims,
-                    fix_scale=fix_scale,
-                    num_learnable_pts=num_learnable_pts,
-                ),
-                proj_drop=dropout,
-                attn_drop=attn_drop,
-                camera_embed=image_camera_embed,
-                time_offset_embed=image_time_offset_embed,
-                time_offset_scale=image_time_offset_scale,
-                time_offset_shift=image_time_offset_shift,
-            ),
-            image_strides=image_strides,
-        )
-        self.loss_cls = SigmoidFocalLoss()
-        self.loss_yns = GaussianFocalLoss()
-        self._export_mode = False
-        self.set_epoch(0)
 
-    def set_epoch(self, epoch: int) -> None:
-        """Move the local attention to the radius of a training epoch.
+    def reset(self) -> None:
+        """Forget the cached instances, the followed instances and the tracks of every lane."""
+        self.instance_bank.reset()
+        self.follower.reset()
+        self.track_ids.reset()
 
-        The model calls it as every training epoch starts. A head without local attention
-        attends to every cell in every epoch.
+    def _feature_aggregation(self, decoder: Sparse4DDecoderConfig) -> nn.Module:
+        """Build the keypoint sampling of one decoder block over the features the head reads.
 
         Args:
-            epoch: Training epoch, from 0.
+            decoder: Settings of the decoder blocks.
+
+        Returns:
+            The sampling of the image pyramid for a camera head, of the sparse voxels otherwise.
         """
-        if self.local_attention_radii is None:
-            return
-        radius = [radius for start, radius in self.local_attention_radii if start <= epoch][-1]
-        for block in self.deformable:
-            block.set_local_radius(radius)
+        kps_generator = SparseBox3DKeyPointsGenerator(
+            embed_dims=self.embed_dims,
+            fix_scale=decoder.fix_scale,
+            num_learnable_pts=decoder.num_learnable_pts,
+        )
+        if self.image is not None:
+            return ImageDeformableAggregation(
+                embed_dims=self.embed_dims,
+                image_channels=self.image.channels,
+                num_groups=decoder.num_groups,
+                num_levels=len(self.image.strides),
+                kps_generator=kps_generator,
+                proj_drop=decoder.dropout,
+                attn_drop=decoder.attn_drop,
+                camera_embed=self.image.camera_embed,
+                time_offset_embed=self.image.time_offset_embed,
+                time_offset_scale=self.image.time_offset_scale,
+                time_offset_shift=self.image.time_offset_shift,
+            )
+        return SparseDeformableAggregation(
+            embed_dims=self.embed_dims,
+            num_groups=decoder.num_groups,
+            num_levels=len(self.level_grids),
+            kps_generator=kps_generator,
+            proj_drop=decoder.dropout,
+            attn_drop=decoder.attn_drop,
+        )
+
+    def levels(self, stages: Sequence[SparseStage]) -> list[SparseLevel]:
+        """Look up the voxels of every sampled stage once per frame."""
+        return [
+            grid(stage.feat, stage.grid_coord, stage.offset)
+            for grid, stage in zip(self.level_grids, stages, strict=True)
+        ]
+
+    def sampled_features(
+        self, stages: Sequence[SparseStage] | None, image_features: ImageFeatures | None
+    ) -> list[SparseLevel] | ImageFeatures:
+        """Features of the frame the decoder blocks sample.
+
+        Args:
+            stages: Fused stages from the finest to the coarsest, of a lidar head.
+            image_features: Image pyramid of the cameras, of a camera head.
+
+        Returns:
+            The image pyramid for a camera head, the voxel lookup of every stage otherwise.
+
+        Raises:
+            ValueError: If the head is not given the features it samples, or the pyramid does
+                not have the strides of the head.
+        """
+        if self.image is None:
+            if stages is None or image_features is not None:
+                raise ValueError("A lidar Sparse4D head samples the encoder stages alone.")
+            return self.levels(stages)
+        if image_features is None or stages is not None:
+            raise ValueError("A camera Sparse4D head samples the image features alone.")
+        if tuple(image_features.strides) != self.image.strides:
+            raise ValueError(
+                f"The head samples the image strides {self.image.strides}, the pyramid has "
+                f"{tuple(image_features.strides)}."
+            )
+        return image_features
+
+    def _decode(
+        self,
+        levels: Sequence[SparseLevel] | ImageFeatures,
+        state: BankState,
+        denoising: Sparse4DDenoisingQueries | None,
+    ) -> _DecoderOutputs:
+        """Run the decoder blocks over the sampled features.
+
+        The temporal instances join the working set after block 0. Denoising queries ride at the
+        tail and never reach the merge or the final state.
+
+        Args:
+            levels: Sampled stages with their voxel lookup, or the image pyramid of the cameras.
+            state: Fresh instances of the frame and the cached ones warped into it.
+            denoising: Optional denoising queries appended at the tail with
+                zero features and the isolation mask on the instance attention.
+
+        Returns:
+            The per layer outputs over the regular and the denoising queries
+            and the final state of the regular queries.
+        """
+        instance_feature, anchor = state.instance_feature, state.anchor
+        temp_feature = state.temp_feature
+        num_query = self.instance_bank.num_anchor
+        attn_mask = None
+        key_padding_mask = None
+        if denoising is not None:
+            dn_feature = instance_feature.new_zeros(
+                (instance_feature.shape[0], denoising.anchor.shape[1], instance_feature.shape[-1])
+            )
+            instance_feature = torch.cat([instance_feature, dn_feature], dim=1)
+            anchor = torch.cat([anchor, denoising.anchor], dim=1)
+            attn_mask = denoising.attn_mask
+            # The padding slots of a batch with fewer boxes hide from every query
+            key_padding_mask = torch.cat(
+                [
+                    denoising.cls_weights.new_zeros(
+                        (instance_feature.shape[0], num_query), dtype=torch.bool
+                    ),
+                    denoising.cls_weights == 0,
+                ],
+                dim=1,
+            )
+        anchor_embed = self.anchor_encoder(anchor)
+        temp_anchor_embed = self.anchor_encoder(state.temp_anchor)
+        classification: list[Float[torch.Tensor, "batch_size num_all_queries num_classes"]] = []
+        prediction: list[Float[torch.Tensor, "batch_size num_all_queries anchor_dim"]] = []
+        quality: list[Float[torch.Tensor, "batch_size num_all_queries 2"]] = []
+        for block_index, block in enumerate(self.blocks):
+            instance_feature, refined = block(
+                instance_feature,
+                anchor,
+                anchor_embed,
+                temp_feature,
+                temp_anchor_embed,
+                levels,
+                state.time_interval,
+                attn_mask=attn_mask,
+                key_padding_mask=key_padding_mask,
+            )
+            anchor = refined.anchor
+            classification.append(refined.cls_logits)
+            prediction.append(anchor)
+            quality.append(refined.quality)
+            if block_index == 0:
+                merged = self.instance_bank.merge_temporal(
+                    instance_feature[:, :num_query],
+                    anchor[:, :num_query],
+                    refined.cls_logits[:, :num_query],
+                    temp_feature,
+                    state.temp_anchor,
+                    state.temp_valid,
+                )
+                instance_feature = torch.cat(
+                    [merged.instance_feature, instance_feature[:, num_query:]], dim=1
+                )
+                anchor = torch.cat([merged.anchor, anchor[:, num_query:]], dim=1)
+            if block_index != self.num_decoder - 1:
+                anchor_embed = self.anchor_encoder(anchor)
+                # Read the temporal memory at the refined anchors
+                if block_index > 0:
+                    temp_anchor_embed = anchor_embed[:, : temp_anchor_embed.shape[1]]
+        return _DecoderOutputs(
+            classification=classification,
+            prediction=prediction,
+            quality=quality,
+            instance_feature=instance_feature[:, :num_query].float(),
+            anchor=anchor[:, :num_query],
+            cls_logits=classification[-1][:, :num_query],
+        )
 
     def forward(
         self,
-        lidar_features: LidarFeatures | None,
-        timestamps_seconds: torch.Tensor | None = None,
-        lidar2global: torch.Tensor | None = None,
-        scene_tokens: Sequence[str] | None = None,
-        gt_boxes: Sequence[torch.Tensor] | None = None,
-        gt_labels: Sequence[torch.Tensor] | None = None,
-        gt_instance_ids: Sequence[torch.Tensor] | None = None,
-        gt_num_points: Sequence[torch.Tensor] | None = None,
-        context: Any = None,
+        stages: Sequence[SparseStage] | None,
+        timestamps_seconds: Float[torch.Tensor, " batch_size"],
+        lidar2global: Float[torch.Tensor, "batch_size 4 4"],
+        scene_tokens: Sequence[str],
+        gt_detections: Detection3DGTBatch | None = None,
         image_features: ImageFeatures | None = None,
     ) -> Sparse4DHeadOutputs:
-        """Run the decoder over the lidar and the image features of a batch of frames.
+        """Run the decoder over the sampled features and advance the tracks.
 
-        A temporal head also advances its tracks. With the ground truth it records which boxes
-        were observed in the stream so far, only those feed the denoising queries and the loss.
+        With the ground truth the head records which boxes were observed in the stream so far,
+        only those feed the denoising queries and the loss.
 
         Args:
-            lidar_features: Features, voxel coordinates and batch offsets of the sampled stages,
-                from the finest to the coarsest, or the dense BEV map of a BEV only head. None
-                for a camera only head.
-            timestamps_seconds: Frame timestamps ``(B,)`` in seconds, temporal
-                mode only.
-            lidar2global: Poses ``(B, 4, 4)`` with the augmentations folded in,
-                temporal mode only.
-            scene_tokens: Scene identifiers of the frames, temporal mode only.
-            gt_boxes: Ground truth boxes ``(M, >=9)`` of every sample, read by
-                the denoising queries of training steps only.
-            gt_labels: Ground truth labels ``(M,)`` of every sample.
-            gt_instance_ids: Instance id ``(M,)`` of every ground truth box, temporal mode only.
-            gt_num_points: Point count ``(M,)`` of every ground truth box, temporal mode only.
-            context: Frame context of a subclass head, None for the lidar head.
-            image_features: Pyramid and projection of the cameras, read by the image blocks
-                alone. None for a head without them.
+            stages: Fused stages from the finest to the coarsest, None for a camera head.
+            timestamps_seconds: Frame timestamps ``(B,)`` in seconds.
+            lidar2global: Poses ``(B, 4, 4)`` with the augmentations folded in.
+            scene_tokens: Scene identifiers of the frames.
+            gt_detections: Detection ground truth of the batch, to train and evaluate.
+            image_features: Image pyramid of the cameras with their projection, None for a
+                lidar head.
 
         Returns:
-            Per layer outputs of the regular queries and, in training steps
-            with denoising, of the denoising queries. In export mode only the
-            last layer.
+            Per layer outputs of the regular queries, the observed boxes and, in training steps
+            with denoising, the outputs of the denoising queries.
 
         Raises:
-            ValueError: If a denoising training step misses the ground truth, or if the
-                features do not match the modalities the head reads.
+            ValueError: If a denoising training step misses the ground truth, or the head is
+                not given the features it samples.
         """
-        self._check_modalities(lidar_features, image_features)
-        batch_size = self._batch_size(lidar_features, image_features)
-        instance_feature, anchor, time_interval, temp_feature, temp_anchor = self.instance_bank.get(
-            batch_size, timestamps_seconds, lidar2global, scene_tokens
+        if self.training and self.denoising is not None and gt_detections is None:
+            raise ValueError("Denoising training steps need the ground truth boxes.")
+        features = self.sampled_features(stages, image_features)
+        batch_size = timestamps_seconds.shape[0]
+        state = self.instance_bank.get(batch_size, timestamps_seconds, lidar2global, scene_tokens)
+        num_query = self.instance_bank.num_anchor
+        lane_continues = self.instance_bank.lane_continues
+        query_index = self.instance_bank.carried_query_index
+        self.follower.begin_frame(lane_continues, query_index, num_query)
+        self.track_ids.begin_frame(lane_continues, query_index)
+        observed = None
+        denoising_queries = None
+        if gt_detections is not None:
+            observed = self.follower.observe(
+                gt_detections.valid_bboxes_instance_ids(), gt_detections.valid_bboxes_num_points()
+            )
+            if self.training and self.denoising is not None:
+                denoising_queries = self.denoising(
+                    [
+                        boxes[mask]
+                        for boxes, mask in zip(
+                            gt_detections.valid_bboxes_3d(), observed, strict=True
+                        )
+                    ],
+                    [
+                        labels[mask]
+                        for labels, mask in zip(
+                            gt_detections.valid_labels_3d(), observed, strict=True
+                        )
+                    ],
+                    num_query=num_query,
+                    num_classes=self.num_classes,
+                    device=state.anchor.device,
+                )
+
+        decoded = self._decode(features, state, denoising_queries)
+        self.instance_bank.cache(
+            decoded.instance_feature, decoded.anchor, decoded.cls_logits, lidar2global
         )
-        num_query = anchor.shape[1]
-        if self.tracker is not None:
-            self.tracker.begin_frame(
-                self.instance_bank.lane_continues, self.instance_bank.cached_query_index
-            )
-            if gt_instance_ids is not None and gt_num_points is not None:
-                observed = self.tracker.observe(gt_instance_ids, gt_num_points)
-                gt_boxes = [boxes[mask] for boxes, mask in zip(gt_boxes, observed, strict=True)]
-                gt_labels = [labels[mask] for labels, mask in zip(gt_labels, observed, strict=True)]
 
-        denoising = None
-        if self.training and self.dn_query_budget > 0:
-            if gt_boxes is None or gt_labels is None:
-                raise ValueError("Denoising training steps need the ground truth boxes.")
-            denoising = build_denoising_queries(
-                gt_boxes,
-                gt_labels,
-                num_query=num_query,
-                num_classes=self.num_classes,
-                query_budget=self.dn_query_budget,
-                reg_weights=self.reg_weights,
-                noise_center=self.dn_noise_center,
-                noise_center_neg=self.dn_noise_center_neg,
-                noise_size=self.dn_noise_size,
-                noise_yaw=self.dn_noise_yaw,
-                noise_velocity=self.dn_noise_velocity,
-            )
-
-        merge = self.instance_bank.update if temp_feature is not None else None
-        decoded = self._decode(
-            self.levels(lidar_features),
-            instance_feature,
-            anchor,
-            time_interval,
-            temp_feature,
-            temp_anchor,
-            merge,
-            denoising,
-            context,
-            self.bev_levels(lidar_features),
-            image_features,
-        )
-        if temp_feature is not None:
-            self.instance_bank.cache(
-                decoded.instance_feature,
-                decoded.anchor,
-                decoded.cls_logits,
-                timestamps_seconds,
-                lidar2global,
-                scene_tokens,
-            )
-
-        layers = slice(-1, None) if self._export_mode else slice(None)
-        classification = torch.stack(decoded.classification[layers], dim=1)
-        prediction = torch.stack(decoded.prediction[layers], dim=1)
-        quality = torch.stack(decoded.quality[layers], dim=1)
-        instance_ids = None
-        if self.tracker is not None:
-            scores = self._query_scores(
-                classification[:, -1, :num_query], quality[:, -1, :num_query]
-            )
-            instance_ids = self.tracker.assign_track_ids(scores.detach().max(dim=-1).values)
+        classification = torch.stack(decoded.classification, dim=1)
+        prediction = torch.stack(decoded.prediction, dim=1)
+        quality = torch.stack(decoded.quality, dim=1)
+        scores = self.query_scores(classification[:, -1, :num_query], quality[:, -1, :num_query])
+        instance_ids = self.track_ids(scores.detach().float().max(dim=-1).values)
         return Sparse4DHeadOutputs(
             classification=classification[:, :, :num_query],
             prediction=prediction[:, :, :num_query],
@@ -1892,343 +495,105 @@ class Sparse4DHead(SparseQueryHead):
             instance_ids=instance_ids,
             instance_feature=decoded.instance_feature,
             denoising=None
-            if denoising is None
+            if denoising_queries is None
             else Sparse4DDenoisingOutputs(
                 classification=classification[:, :, num_query:],
                 prediction=prediction[:, :, num_query:],
-                cls_targets=denoising.cls_targets,
-                box_targets=denoising.box_targets,
-                box_weights=denoising.box_weights,
-                cls_weights=denoising.cls_weights,
+                cls_targets=denoising_queries.cls_targets,
+                box_targets=denoising_queries.box_targets,
+                cls_weights=denoising_queries.cls_weights,
             ),
+            observed=observed,
         )
 
-    def _refine(
-        self,
-        block_index: int,
-        instance_feature: torch.Tensor,
-        anchor: torch.Tensor,
-        anchor_embed: torch.Tensor,
-        time_interval: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Refine the boxes of one block, see :meth:`SparseQueryHead._refine`."""
-        return self.refine[block_index](instance_feature, anchor, anchor_embed, time_interval)
+    def forward_temporal_export(
+        self, stages: Sequence[SparseStage], state: TemporalStateInputs
+    ) -> Sparse4DFrameOutputs:
+        """Run the decoder with the bank state at the graph boundary.
 
-    @torch.no_grad()
-    def _assign_targets(
-        self,
-        cls_logits: torch.Tensor,
-        pred_anchor: torch.Tensor,
-        ground_truth: Sequence[EncodedGroundTruth],
-        instance_ids: Sequence[torch.Tensor],
-        slot_owners: torch.Tensor | None,
-    ) -> Sparse4DTargets:
-        """Match the predictions of one layer to the ground truth one to one.
-
-        A leading temporal slot that follows an instance keeps that instance as its target, or
-        gets background when the instance is gone. The other queries are Hungarian matched to the
-        instances no slot follows.
+        A frame's ``*_out`` state feeds the next one. The query index of every state slot lets
+        the runtime carry its track ids into the slots.
 
         Args:
-            cls_logits: Class logits ``(B, N, num_classes)``.
-            pred_anchor: Predicted anchor states ``(B, N, 10)``.
-            ground_truth: Encoded ground truth of every sample.
-            instance_ids: Instance id of every ground truth box of every sample.
-            slot_owners: Instance each leading temporal slot follows ``(B, K)``, -1 for free
-                slots, or None to match every query freely.
+            stages: Fused stages from the finest to the coarsest.
+            state: Bank state of the last frame.
 
         Returns:
-            Stacked classification and regression targets.
+            The last layer outputs and the state of the next frame.
+
+        Raises:
+            NotImplementedError: For a camera head, whose export graph is not written yet.
         """
-        batch_size, num_anchor = cls_logits.shape[:2]
-        device = cls_logits.device
-        cls_targets = cls_logits.new_zeros((batch_size, num_anchor, self.num_classes))
-        box_targets = pred_anchor.new_zeros((batch_size, num_anchor, ANCHOR_DIM))
-        box_weights = pred_anchor.new_zeros((batch_size, num_anchor, ANCHOR_DIM))
-        matched = torch.zeros((batch_size, num_anchor), dtype=torch.bool, device=device)
-        assigned_instance = torch.full(
-            (batch_size, num_anchor), -1, dtype=torch.long, device=device
+        if self.image is not None:
+            raise NotImplementedError("The temporal export covers the lidar Sparse4D head.")
+        bank = self.instance_bank
+        fresh = bank.fresh_instances(stages[0].offset.shape[0])
+        gated = bank.gate_temporal_state(
+            state.temp_instance_feature,
+            state.temp_anchor,
+            state.temp_confidence,
+            state.temp_valid,
+            state.time_interval,
+            state.prev2current,
         )
-        num_pos = 0
-
-        for sample_index, (sample_gt, sample_ids) in enumerate(
-            zip(ground_truth, instance_ids, strict=True)
-        ):
-            sample_ids = sample_ids.to(device)
-            free_pred = torch.ones(num_anchor, dtype=torch.bool, device=device)
-            free_gt = torch.ones(sample_ids.shape[0], dtype=torch.bool, device=device)
-            fixed_pred = torch.zeros(0, dtype=torch.long, device=device)
-            fixed_gt = torch.zeros(0, dtype=torch.long, device=device)
-            if slot_owners is not None:
-                owners = slot_owners[sample_index]
-                # Instance ids are unique in a frame, so every slot follows at most one box
-                fixed_pred, fixed_gt = (owners[:, None] == sample_ids[None, :]).nonzero(
-                    as_tuple=True
-                )
-                free_pred[: owners.shape[0]] = owners < 0
-                free_gt[fixed_gt] = False
-            if sample_gt.anchor.shape[0] == 0:
-                continue
-            channel_valid = sample_gt.channel_valid.clone()
-            channel_valid[self.yaw_free[sample_gt.labels], _SIN_YAW : _COS_YAW + 1] = False
-            prob = cls_logits[sample_index].float().sigmoid()
-            alpha, gamma = 0.25, 2.0
-            pos_cost = alpha * ((1.0 - prob) ** gamma) * (-(prob + 1e-8).log())
-            neg_cost = (1.0 - alpha) * (prob**gamma) * (-(1.0 - prob + 1e-8).log())
-            cls_cost = (pos_cost - neg_cost)[:, sample_gt.labels]
-
-            box_delta = pred_anchor[sample_index].float()[:, None] - sample_gt.anchor[None]
-            box_cost = (box_delta.abs() * self.match_reg_weights * channel_valid[None]).sum(dim=-1)
-
-            cost = self.cls_cost_weight * cls_cost + self.box_cost_weight * box_cost
-            cost = torch.nan_to_num(cost, nan=1e6, posinf=1e6, neginf=-1e6)
-            free_pred_indices = free_pred.nonzero().flatten()
-            free_gt_indices = free_gt.nonzero().flatten()
-            free_cost = cost[free_pred_indices][:, free_gt_indices]
-            hungarian_pred, hungarian_gt = linear_sum_assignment(free_cost.cpu().numpy())
-            pred_indices = torch.cat(
-                [fixed_pred, free_pred_indices[torch.from_numpy(hungarian_pred).to(device)]]
-            )
-            gt_indices = torch.cat(
-                [fixed_gt, free_gt_indices[torch.from_numpy(hungarian_gt).to(device)]]
-            )
-
-            cls_targets[sample_index, pred_indices, sample_gt.labels[gt_indices]] = 1.0
-            box_targets[sample_index, pred_indices] = sample_gt.anchor[gt_indices]
-            box_weights[sample_index, pred_indices] = self.reg_weights * channel_valid[
-                gt_indices
-            ].to(self.reg_weights.dtype)
-            matched[sample_index, pred_indices] = True
-            assigned_instance[sample_index, pred_indices] = sample_ids[gt_indices]
-            num_pos += int(pred_indices.shape[0])
-
-        return Sparse4DTargets(
-            cls_targets=cls_targets,
-            box_targets=box_targets,
-            box_weights=box_weights,
-            matched=matched,
-            assigned_instance=assigned_instance,
-            num_pos=num_pos,
+        decoded = self._decode(
+            self.levels(stages),
+            BankState(
+                instance_feature=fresh.instance_feature,
+                anchor=fresh.anchor,
+                time_interval=state.time_interval,
+                temp_feature=gated.feature,
+                temp_anchor=gated.anchor,
+                temp_valid=state.temp_valid,
+            ),
+            None,
+        )
+        selection = bank.select_temporal_state(
+            decoded.instance_feature,
+            decoded.anchor,
+            decoded.cls_logits,
+            gated.confidence,
+            state.time_interval,
+        )
+        return Sparse4DFrameOutputs(
+            classification=decoded.classification[-1],
+            prediction=decoded.prediction[-1],
+            quality=decoded.quality[-1],
+            instance_feature=decoded.instance_feature,
+            temp_instance_feature_out=selection.feature,
+            temp_anchor_out=selection.anchor,
+            temp_confidence_out=selection.confidence,
+            temp_query_index_out=selection.query_index,
         )
 
-    def _quality_losses(
-        self,
-        quality: torch.Tensor,
-        pred_anchor: torch.Tensor,
-        targets: Sparse4DTargets,
-        reg_mask: torch.Tensor,
-        avg_factor: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Supervise the centerness and the yawness of the regressed queries.
-
-        Args:
-            quality: Quality logits ``(B, N, 2)``.
-            pred_anchor: Predicted anchor states ``(B, N, 10)``.
-            targets: Matching targets of the layer.
-            reg_mask: Queries that get regression and quality losses ``(B, N)``.
-            avg_factor: Normalization factor of the centerness loss.
-
-        Returns:
-            Tuple of the centerness and the yawness loss.
-        """
-        # Mask by weight, not indexing, so DDP always sees the quality layers
-        quality = quality.float()
-        weights = reg_mask.to(quality.dtype)
-        anchor = pred_anchor.detach().float()
-        center_distance = torch.linalg.vector_norm(
-            anchor[..., _X : _Z + 1] - targets.box_targets[..., _X : _Z + 1], dim=-1
+    def temporal_state_export_inputs(self, device: torch.device) -> TemporalStateInputs:
+        """Return the reset state of one lane, the sample inputs of the temporal export."""
+        bank = self.instance_bank
+        num_temp = bank.num_temp_instances
+        return TemporalStateInputs(
+            temp_instance_feature=torch.zeros(1, num_temp, self.embed_dims, device=device),
+            temp_anchor=torch.zeros(1, num_temp, NORMALIZED_BOX3D_DIM, device=device),
+            temp_confidence=torch.zeros(1, num_temp, device=device),
+            temp_valid=torch.zeros(1, device=device),
+            time_interval=torch.full((1,), bank.default_time_interval, device=device),
+            prev2current=torch.eye(4, device=device).unsqueeze(0),
         )
-        loss_cns = (
-            F.binary_cross_entropy_with_logits(
-                quality[..., _CNS], torch.exp(-center_distance), reduction="none"
-            )
-            * weights
-        ).sum() / avg_factor
-        yaw_agrees = (
-            F.cosine_similarity(
-                anchor[..., _SIN_YAW : _COS_YAW + 1],
-                targets.box_targets[..., _SIN_YAW : _COS_YAW + 1],
-                dim=-1,
-            )
-            > 0
-        ).to(quality.dtype) * weights
-        loss_yns = self.loss_yns(quality[..., _YNS], yaw_agrees, weights=weights)
-        return loss_cns, loss_yns
-
-    def assign(
-        self,
-        outputs: Sparse4DHeadOutputs,
-        gt_boxes: Sequence[torch.Tensor],
-        gt_labels: Sequence[torch.Tensor],
-        gt_instance_ids: Sequence[torch.Tensor],
-        lanes: Sequence[int],
-    ) -> list[Sparse4DTargets]:
-        """Match the queries of every layer to the ground truth one to one.
-
-        A temporal head keeps the boxes observed in the stream so far and lets its slots follow
-        their instances from the second layer on, where the temporal slots lead the queries. The
-        instances the last layer assigns become the owners the slots follow in the next frame.
-
-        Args:
-            outputs: Raw head outputs from :meth:`forward` of the given lanes.
-            gt_boxes: Ground truth boxes ``(M, >=9)`` of every sample.
-            gt_labels: Ground truth labels ``(M,)`` of every sample.
-            gt_instance_ids: Instance id ``(M,)`` of every ground truth box.
-            lanes: Batch lane of every sample.
-
-        Returns:
-            The targets of every decoder layer, the last one also names the instance every
-            query was matched to.
-        """
-        device = outputs.prediction.device
-        slot_owners = None
-        if self.tracker is not None:
-            if self.tracker.frame_observed is None:
-                raise ValueError(
-                    "A temporal head loss needs forward() to receive the instance ids and the "
-                    "point counts of the ground truth."
-                )
-            observed = [self.tracker.frame_observed[lane] for lane in lanes]
-            gt_boxes = [boxes[mask] for boxes, mask in zip(gt_boxes, observed, strict=True)]
-            gt_labels = [labels[mask] for labels, mask in zip(gt_labels, observed, strict=True)]
-            gt_instance_ids = [
-                ids[mask] for ids, mask in zip(gt_instance_ids, observed, strict=True)
-            ]
-            slot_owners = self.tracker.slot_owners(lanes)
-        ground_truth = [
-            encode_ground_truth(boxes, labels, device, torch.float32)
-            for boxes, labels in zip(gt_boxes, gt_labels, strict=True)
-        ]
-        targets = [
-            self._assign_targets(
-                outputs.classification[:, layer_index],
-                outputs.prediction[:, layer_index],
-                ground_truth,
-                gt_instance_ids,
-                None if layer_index == 0 else slot_owners,
-            )
-            for layer_index in range(outputs.classification.shape[1])
-        ]
-        if self.tracker is not None:
-            scores = self._query_scores(
-                outputs.classification[:, -1].detach(), outputs.quality[:, -1].detach()
-            )
-            self.tracker.set_query_owners(
-                lanes, targets[-1].assigned_instance, scores.max(dim=-1).values
-            )
-        return targets
-
-    def loss_from_targets(
-        self,
-        outputs: Sparse4DHeadOutputs,
-        targets: Sequence[Sparse4DTargets],
-        lanes: Sequence[int],
-    ) -> dict[str, torch.Tensor]:
-        """Compute the matched losses of every layer from its targets and the denoising losses.
-
-        Args:
-            outputs: Raw head outputs from :meth:`forward` of the given lanes.
-            targets: Targets of every decoder layer from :meth:`assign`.
-            lanes: Batch lane of every sample.
-
-        Returns:
-            Loss dictionary with the terms of every layer and their sum under ``loss``.
-        """
-        loss_dict: dict[str, torch.Tensor] = {}
-        num_layers = outputs.classification.shape[1]
-        total_pos = 0
-        for layer_index, layer_targets in enumerate(targets):
-            cls_logits = outputs.classification[:, layer_index]
-            pred_anchor = outputs.prediction[:, layer_index]
-            total_pos += layer_targets.num_pos
-            avg_factor = self._avg_factor(layer_targets.num_pos, cls_logits.device)
-            layer_targets = self._reverse_facing_away(layer_targets, pred_anchor)
-
-            loss_cls = self.loss_cls(
-                cls_logits.flatten(end_dim=1).float(),
-                layer_targets.cls_targets.flatten(end_dim=1),
-                avg_factor=avg_factor,
-            )
-            confident = cls_logits.detach().max(dim=-1).values.sigmoid() > self.cls_threshold_to_reg
-            reg_mask = layer_targets.matched & confident
-            box_error = (
-                pred_anchor.float() - layer_targets.box_targets
-            ).abs() * layer_targets.box_weights
-            loss_box = (box_error * reg_mask[..., None]).sum() / avg_factor
-            loss_cns, loss_yns = self._quality_losses(
-                outputs.quality[:, layer_index], pred_anchor, layer_targets, reg_mask, avg_factor
-            )
-
-            prefix = "layer_-1" if layer_index == num_layers - 1 else f"layer_{layer_index}"
-            loss_dict[f"{prefix}_loss_cls"] = self.loss_cls_weight * loss_cls
-            loss_dict[f"{prefix}_loss_bbox"] = self.loss_box_weight * loss_box
-            loss_dict[f"{prefix}_loss_cns"] = self.loss_cns_weight * loss_cns
-            loss_dict[f"{prefix}_loss_yns"] = self.loss_yns_weight * loss_yns
-
-        if self.tracker is not None:
-            loss_dict["num_followed"] = outputs.classification.new_tensor(
-                float((self.tracker.slot_owners(lanes) >= 0).sum())
-            )
-        loss_dict["num_pos"] = outputs.classification.new_tensor(total_pos / max(num_layers, 1))
-        loss_dict.update(self._attention_scales())
-        if outputs.denoising is not None:
-            loss_dict.update(self._denoising_losses(outputs.denoising))
-        loss_dict["loss"] = sum(value for key, value in loss_dict.items() if "loss" in key)
-        return loss_dict
-
-    def _avg_factor(self, num_pos: int, device: torch.device) -> float:
-        """Normalization of the matched losses, at least one.
-
-        Args:
-            num_pos: Matched queries of this rank.
-            device: Device of the reduction.
-
-        Returns:
-            The positive count of this rank, or the mean over the ranks with global_num_pos.
-        """
-        if not self.global_num_pos or not torch.distributed.is_initialized():
-            return float(max(num_pos, 1))
-        count = torch.tensor(float(num_pos), device=device)
-        torch.distributed.all_reduce(count)
-        return max(float(count) / torch.distributed.get_world_size(), 1.0)
-
-    def _reverse_facing_away(
-        self, targets: Sparse4DTargets, pred_anchor: torch.Tensor
-    ) -> Sparse4DTargets:
-        """Reverse the heading target of the yaw reversible queries facing away from it.
-
-        Args:
-            targets: Targets of one decoder layer.
-            pred_anchor: Predicted anchors of the layer ``(B, N, 10)``.
-
-        Returns:
-            The targets with the reversed headings.
-        """
-        if not bool(self.yaw_reversible.any()):
-            return targets
-        reversible = (targets.cls_targets[..., self.yaw_reversible] > 0).any(dim=-1)
-        heading = targets.box_targets[..., _SIN_YAW : _COS_YAW + 1]
-        facing_away = (pred_anchor.detach().float()[..., _SIN_YAW : _COS_YAW + 1] * heading).sum(
-            -1
-        ) < 0
-        box_targets = targets.box_targets.clone()
-        box_targets[..., _SIN_YAW : _COS_YAW + 1] = torch.where(
-            (reversible & facing_away)[..., None], -heading, heading
-        )
-        return replace(targets, box_targets=box_targets)
 
     def loss(
         self,
         outputs: Sparse4DHeadOutputs,
-        gt_boxes: Sequence[torch.Tensor],
-        gt_labels: Sequence[torch.Tensor],
-        gt_instance_ids: Sequence[torch.Tensor],
+        gt_boxes: Sequence[Float[torch.Tensor, "_num_gt_boxes box_dim"]],
+        gt_labels: Sequence[Integer[torch.Tensor, " _num_gt_boxes"]],
+        gt_instance_ids: Sequence[Int64[torch.Tensor, " _num_gt_boxes"]],
         lanes: Sequence[int],
-    ) -> dict[str, torch.Tensor]:
-        """Compute the matched and the denoising losses of every layer.
+        gt_annotated_class_masks: Bool[torch.Tensor, "batch_size num_classes"] | None = None,
+    ) -> Sparse4DLossOutputs:
+        """Match every layer, let the slots follow the last assignment and compute the losses.
 
-        Denoising queries are graded against their source box without matching, see
-        :meth:`assign` for the matching of the regular queries.
+        The loss reads the boxes observed in the stream so far. The first layer matches every query
+        freely, the later ones keep the instances the temporal slots follow, which lead the queries
+        from the second layer on. The slots of the next frame then follow the instances the last
+        layer assigned, so a step computes its loss once.
 
         Args:
             outputs: Raw head outputs from :meth:`forward` of the given lanes.
@@ -2236,85 +601,78 @@ class Sparse4DHead(SparseQueryHead):
             gt_labels: Ground truth labels ``(M,)`` of every sample.
             gt_instance_ids: Instance id ``(M,)`` of every ground truth box.
             lanes: Batch lane of every sample.
+            gt_annotated_class_masks: Per sample and class mask ``(B, num_classes)``, True where
+                the class is annotated in the sample. None supervises every class.
 
         Returns:
-            Loss dictionary with the terms of every layer and their sum under ``loss``.
-        """
-        targets = self.assign(outputs, gt_boxes, gt_labels, gt_instance_ids, lanes)
-        return self.loss_from_targets(outputs, targets, lanes)
+            The losses and the targets of every decoder layer.
 
-    def _attention_scales(self) -> dict[str, torch.Tensor]:
-        """Scales of the cosine attention to report, empty for a head without it.
-
-        Every block reports the mean scale of its heads, and the head the largest scale of all
-        of them: a scale at its maximum is a head asking for sharper logits than the bound.
+        Raises:
+            ValueError: If forward() got no detection ground truth.
         """
-        scales = [
-            block.logit_scale().detach()
-            for block in self.deformable
-            if isinstance(block, BEVCrossAttention) and block.log_scale is not None
+        if outputs.observed is None:
+            raise ValueError(
+                "The Sparse4D loss needs forward() to receive the detection ground truth with the "
+                "instance ids and the point counts of the boxes."
+            )
+        device = outputs.prediction.device
+        observed = outputs.observed
+        ground_truth = pad_ground_truth(
+            encode_ground_truth(
+                [boxes[mask] for boxes, mask in zip(gt_boxes, observed, strict=True)],
+                [labels[mask] for labels, mask in zip(gt_labels, observed, strict=True)],
+                device,
+            ),
+            [ids[mask] for ids, mask in zip(gt_instance_ids, observed, strict=True)],
+            device,
+        )
+        slot_owners = self.follower.slot_owners(lanes)
+        # TODO(amadeuszsz): Match on the GPU, so the slot owners stay on the device.
+        # Every layer matches against the same slots, so they go to the host once
+        host_owners = slot_owners.cpu().numpy()
+        targets = [
+            self.assigner(
+                outputs.classification[:, layer_index],
+                outputs.prediction[:, layer_index],
+                ground_truth,
+                None if layer_index == 0 else host_owners,
+            )
+            for layer_index in range(outputs.classification.shape[1])
         ]
-        if not scales:
-            return {}
-        reported = {f"attention_scale_{index}": scale.mean() for index, scale in enumerate(scales)}
-        reported["attention_scale_max"] = torch.stack(scales).max()
-        return reported
-
-    def _denoising_losses(self, denoising: Sparse4DDenoisingOutputs) -> dict[str, torch.Tensor]:
-        """Compute the classification and regression losses of the denoising queries.
-
-        Args:
-            denoising: Denoising outputs and targets of the batch.
-
-        Returns:
-            Denoising loss terms of every layer and the denoising positive count.
-        """
-        loss_dict: dict[str, torch.Tensor] = {}
-        num_layers = denoising.classification.shape[1]
-        dn_avg_factor = float(max(int((denoising.cls_targets.sum(dim=-1) > 0).sum()), 1))
-        cls_weights = denoising.cls_weights.flatten()[:, None].expand(-1, self.num_classes)
-        for layer_index in range(num_layers):
-            dn_loss_cls = self.loss_cls(
-                denoising.classification[:, layer_index].flatten(end_dim=1).float(),
-                denoising.cls_targets.flatten(end_dim=1),
-                weights=cls_weights,
-                avg_factor=dn_avg_factor,
-            )
-            dn_box_error = (
-                denoising.prediction[:, layer_index].float() - denoising.box_targets
-            ).abs() * denoising.box_weights
-
-            prefix = "layer_-1" if layer_index == num_layers - 1 else f"layer_{layer_index}"
-            loss_dict[f"{prefix}_loss_dn_cls"] = self.loss_cls_weight * dn_loss_cls
-            loss_dict[f"{prefix}_loss_dn_bbox"] = (
-                self.loss_box_weight * dn_box_error.sum() / dn_avg_factor
-            )
-        loss_dict["dn_num_pos"] = denoising.classification.new_tensor(dn_avg_factor)
-        return loss_dict
-
-    def query_scores(self, outputs: Sparse4DHeadOutputs) -> torch.Tensor:
-        """Detection score of every query and class of the last layer ``(B, N, num_classes)``.
-
-        Args:
-            outputs: Raw head outputs from :meth:`forward`.
-
-        Returns:
-            The class probabilities weighted by the centerness.
-        """
-        return self._query_scores(outputs.classification[:, -1], outputs.quality[:, -1])
+        scores = self.query_scores(outputs.classification[:, -1], outputs.quality[:, -1]).detach()
+        self.follower.set_query_owners(
+            lanes, targets[-1].assigned_instance, scores.float().max(dim=-1).values
+        )
+        losses = self.criterion(
+            outputs, targets, int((slot_owners >= 0).sum()), gt_annotated_class_masks
+        )
+        return Sparse4DLossOutputs(losses=losses, targets=targets)
 
     @staticmethod
-    def _query_scores(cls_logits: torch.Tensor, quality: torch.Tensor) -> torch.Tensor:
-        """Class probability times centerness of every query and class ``(B, N, C)``."""
-        return cls_logits.float().sigmoid() * quality[..., _CNS].float().sigmoid()[..., None]
+    def query_scores(
+        cls_logits: Float[torch.Tensor, "batch_size num_queries num_classes"],
+        quality: Float[torch.Tensor, "batch_size num_queries 2"],
+    ) -> Float[torch.Tensor, "batch_size num_queries num_classes"]:
+        """Detection score of every query and class, the class probability times the centerness.
+
+        Args:
+            cls_logits: Class logits of the last layer ``(B, N, num_classes)``.
+            quality: Quality logits of the last layer ``(B, N, 2)``.
+
+        Returns:
+            The score of every query and class ``(B, N, num_classes)``.
+        """
+        return (
+            cls_logits.float().sigmoid()
+            * quality[..., QualityChannel.CENTERNESS].float().sigmoid()[..., None]
+        )
 
     def decode_outputs(self, outputs: Detection3DHeadOutputs) -> ModelPredictions:
-        """Decode the last layer into metric space boxes.
+        """Decode the last layer into metric space boxes, as the deployed runtime does.
 
-        The score is class probability times centerness. A query may yield boxes of several
-        classes, ranked by score, every box carrying the track id of its query. The NMS groups
-        suppress across their classes and rank the confident tracked boxes first, so a new box
-        never replaces a track.
+        Every query gives one box of its best class, scored by the class probability times the
+        centerness. The top ``num_output`` boxes stay, each carrying the track id of its query.
+        Nothing is suppressed, the one-to-one matching of training leaves one query per object.
 
         Args:
             outputs: Raw head outputs from :meth:`forward`.
@@ -2323,53 +681,24 @@ class Sparse4DHead(SparseQueryHead):
             One Detection3DSamplePredictions per sample of the batch, wrapped in ModelPredictions.
         """
         outputs = outputs.sparse4d_head()
-        # Mixed precision evaluation hands over float16 outputs, the boxes decode in float32
-        scores = self._query_scores(outputs.classification[:, -1], outputs.quality[:, -1])
-        pred_anchor = outputs.prediction[:, -1].float()
+        # The centerness is per query, so the best class is the one with the largest logit
+        scores, labels = self.query_scores(
+            outputs.classification[:, -1], outputs.quality[:, -1]
+        ).max(dim=-1)
+        pred_anchor = outputs.prediction[:, -1]
 
         results = []
-        for sample_index, (sample_scores, sample_anchor) in enumerate(zip(scores, pred_anchor)):
+        for sample_scores, sample_labels, sample_anchor, sample_ids in zip(
+            scores, labels, pred_anchor, outputs.instance_ids, strict=True
+        ):
             keep_count = min(self.num_output, sample_scores.numel())
-            top_scores, top_pairs = sample_scores.flatten().topk(keep_count)
-            top_labels = top_pairs % self.num_classes
-            top_indices = torch.div(top_pairs, self.num_classes, rounding_mode="floor")
-            boxes = decode_anchor_space_to_boxes(sample_anchor[top_indices])
-            if self.score_threshold is not None:
-                keep = top_scores > self.score_threshold
-                top_scores = top_scores[keep]
-                top_labels = top_labels[keep]
-                top_indices = top_indices[keep]
-                boxes = boxes[keep]
-            track_ids = (
-                None
-                if outputs.instance_ids is None
-                else outputs.instance_ids[sample_index, top_indices]
-            )
-            if self.nms_groups is not None:
-                tracked = (
-                    torch.zeros_like(top_scores)
-                    if track_ids is None
-                    else ((track_ids >= 0) & (top_scores >= self.tracker.track_birth_score)).float()
-                )
-                ranking = top_scores + tracked
-                keep = filter_nms_groups(
-                    boxes[None, :, :2],
-                    ranking[None],
-                    top_labels[None],
-                    torch.ones_like(ranking[None], dtype=torch.bool),
-                    self.nms_groups,
-                    self.num_classes,
-                )[0]
-                top_scores = top_scores[keep]
-                top_labels = top_labels[keep]
-                boxes = boxes[keep]
-                track_ids = None if track_ids is None else track_ids[keep]
+            top_scores, top_indices = sample_scores.topk(keep_count)
             results.append(
                 Detection3DSamplePredictions(
-                    bboxes_3d=boxes,
+                    bboxes_3d=denormalize_boxes3d(sample_anchor[top_indices]),
                     scores_3d=top_scores,
-                    labels_3d=top_labels,
-                    instance_ids=track_ids,
+                    labels_3d=sample_labels[top_indices],
+                    instance_ids=sample_ids[top_indices],
                 )
             )
         return ModelPredictions(detection3d_predictions=results)

@@ -30,6 +30,7 @@ from typing import Any
 
 import torch
 import torch.nn as nn
+from jaxtyping import Float, Integer
 from torch.onnx.operators import shape_as_tensor
 
 from autoware_ml.dataclasses.models.detection3d.head_outputs import Detection3DHeadOutputs
@@ -37,8 +38,6 @@ from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.deployment.graphs import DeploymentGraph, ExportModule
-from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
-from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.detection3d.task_modules.partial_annotations import PartialAnnotations
 from autoware_ml.models.segmentation3d.encoders.ptv3 import PointTransformerV3Encoder
 from autoware_ml.models.segmentation3d.encoders.voxel import VoxelFeatureEncoder
@@ -49,7 +48,6 @@ from autoware_ml.models.segmentation3d.ptv3_base import (
     PTv3EncoderExportModule,
     stage_voxel_axis_name,
 )
-from autoware_ml.ops.deformable_aggregation.bev_deformable_aggregation import BEVLevel
 from autoware_ml.utils.point_cloud.batching import offset_to_batch
 from autoware_ml.utils.point_cloud.structures import Point
 
@@ -98,85 +96,6 @@ class PTv3Det3DFeatureFusion(nn.Module):
         inverse = point["pooling_inverse"]
         fused = self.proj_skip(parent.feat) + self.proj(point.feat)[inverse]
         return fused, parent.grid_coord, parent.offset
-
-
-def _linear_bn_gelu(in_channels: int, out_channels: int) -> nn.Sequential:
-    """Return a point-wise projection with batch norm and GELU."""
-    return nn.Sequential(
-        nn.Linear(in_channels, out_channels),
-        nn.BatchNorm1d(out_channels, eps=1e-3, momentum=0.01),
-        nn.GELU(),
-    )
-
-
-class PTv3Det3DFeaturePyramid(nn.Module):
-    """Fuse the deepest encoder stage top-down into the finer stages and keep every fused stage.
-
-    Every step mirrors one decoder unpooling step, reading the pooling chain without changing it.
-    With ``keep_deepest`` the projected deepest stage is a level too, the coarsest one.
-    """
-
-    def __init__(
-        self, stage_channels: Sequence[int], out_channels: int, keep_deepest: bool = False
-    ) -> None:
-        """Initialize the feature pyramid.
-
-        Args:
-            stage_channels: Feature dimensions of the stages from the finest fused one to the
-                deepest one.
-            out_channels: Fused feature dimension.
-            keep_deepest: Whether the projected deepest stage is returned as a level.
-
-        Raises:
-            ValueError: If fewer than two stages are given.
-        """
-        super().__init__()
-        if len(stage_channels) < 2:
-            raise ValueError(f"The pyramid fuses at least two stages, got {list(stage_channels)}.")
-        self.keep_deepest = keep_deepest
-        self.proj_skip = nn.ModuleList(
-            _linear_bn_gelu(channels, out_channels) for channels in stage_channels[:-1]
-        )
-        # The deepest stage feeds the first fusion, every fused stage the next finer one
-        self.proj_coarse = nn.ModuleList(
-            [
-                _linear_bn_gelu(stage_channels[-1], out_channels),
-                *(_linear_bn_gelu(out_channels, out_channels) for _ in stage_channels[:-2]),
-            ]
-        )
-
-    @property
-    def num_stages(self) -> int:
-        """Number of encoder stages the pyramid reads."""
-        return len(self.proj_skip) + 1
-
-    @property
-    def num_levels(self) -> int:
-        """Number of returned levels."""
-        return len(self.proj_skip) + int(self.keep_deepest)
-
-    def forward(self, point: Point) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        """Fuse the deepest stage down to the finest fused stage.
-
-        Args:
-            point: Deepest encoder point with its pooling chain attached.
-
-        Returns:
-            Features, voxel coordinates and batch offsets of every level, from the finest to the
-            coarsest.
-        """
-        deepest = self.proj_coarse[0](point.feat)
-        levels: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-        child, coarse = point, deepest
-        # The fused stage of every step is projected for the next finer one, the last is not used
-        next_projections = (*self.proj_coarse[1:], nn.Identity())
-        for proj_skip, proj_next in zip(reversed(self.proj_skip), next_projections, strict=True):
-            parent = child["pooling_parent"]
-            fused = proj_skip(parent.feat) + coarse[child["pooling_inverse"]]
-            levels.append((fused, parent.grid_coord, parent.offset))
-            child, coarse = parent, proj_next(fused)
-        deepest_level = [(deepest, point.grid_coord, point.offset)] if self.keep_deepest else []
-        return levels[::-1] + deepest_level
 
 
 class PTv3BEVProjection(nn.Module):
@@ -392,208 +311,73 @@ class PTv3Det3DBEVNeck(nn.Module):
         return self.bev_encoder(bev)
 
 
-class PTv3StageBEVPyramid(nn.Module):
-    """Dense BEV maps of fused sparse stages for heads that sample them at (x, y).
-
-    Every projected stage scatters its voxels onto the BEV grid of its stride with the maximum
-    over height. The coarsest projected map runs through a BEV encoder and halves into the
-    downsampled levels.
-    """
-
-    def __init__(
-        self,
-        *,
-        point_cloud_range: Sequence[float],
-        grid_size: float,
-        stage_strides: Sequence[int],
-        projected_strides: Sequence[int],
-        in_channels: int,
-        channels: int,
-        bev_encoder: PTv3BEVEncoder,
-        num_downsampled: int = 0,
-    ) -> None:
-        """Initialize the BEV pyramid.
-
-        Args:
-            point_cloud_range: Metric range of the voxel grid.
-            grid_size: Metric size of the input voxel grid.
-            stage_strides: Total pooling strides of the fused stages, finest first.
-            projected_strides: Strides of the stages projected onto BEV, finest first.
-            in_channels: Feature dimension of the fused stages.
-            channels: Feature dimension of the BEV maps.
-            bev_encoder: Encoder of the coarsest projected map.
-            num_downsampled: Levels halved from the encoded map, coarser than every stage.
-
-        Raises:
-            ValueError: If a projected stride is not a stage stride or the strides are unsorted.
-        """
-        super().__init__()
-        missing = [stride for stride in projected_strides if stride not in stage_strides]
-        if missing or list(projected_strides) != sorted(projected_strides):
-            raise ValueError(
-                f"projected_strides {list(projected_strides)} must be sorted stage strides "
-                f"{list(stage_strides)}."
-            )
-        cells = [
-            round((point_cloud_range[axis + 3] - point_cloud_range[axis]) / grid_size)
-            for axis in (0, 1)
-        ]
-        self.stage_indices = [list(stage_strides).index(stride) for stride in projected_strides]
-        self.grid_origin = (float(point_cloud_range[0]), float(point_cloud_range[1]))
-        self.cell_sizes = [grid_size * stride for stride in projected_strides] + [
-            grid_size * projected_strides[-1] * 2 ** (level + 1) for level in range(num_downsampled)
-        ]
-        self.projections = nn.ModuleList(
-            PTv3BEVProjection(
-                in_channels,
-                channels,
-                output_shape=(-(-cells[1] // stride), -(-cells[0] // stride)),
-                assume_valid_grid_coord=True,
-            )
-            for stride in projected_strides
-        )
-        self.bev_encoder = bev_encoder
-        self.downsample = nn.ModuleList(
-            nn.Sequential(
-                nn.Conv2d(channels, channels, kernel_size=3, stride=2, padding=1, bias=False),
-                nn.BatchNorm2d(channels, eps=1e-3, momentum=0.01),
-                nn.ReLU(inplace=True),
-            )
-            for _ in range(num_downsampled)
-        )
-
-    @property
-    def num_levels(self) -> int:
-        """Number of returned BEV levels."""
-        return len(self.cell_sizes)
-
-    def forward(
-        self, stages: Sequence[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]
-    ) -> list[BEVLevel]:
-        """Project the stages onto BEV and build the coarser levels.
-
-        Args:
-            stages: Features, voxel coordinates and batch offsets of the fused stages, finest
-                first.
-
-        Returns:
-            BEV levels from the finest to the coarsest.
-        """
-        maps = [
-            projection(*stages[index])
-            for projection, index in zip(self.projections, self.stage_indices, strict=True)
-        ]
-        maps[-1] = self.bev_encoder(maps[-1])
-        for downsample in self.downsample:
-            maps.append(downsample(maps[-1]))
-        return [
-            BEVLevel(feat, self.grid_origin, cell_size)
-            for feat, cell_size in zip(maps, self.cell_sizes, strict=True)
-        ]
-
-
-def _grid_coord_stages(stages: range, deepest_grid_coord: bool) -> range:
-    """Stages whose voxel coordinates the det head reads, the deepest one only when it is sampled."""
-    return stages if deepest_grid_coord else stages[:-1]
-
-
-def _head_stages(stage_count: int, finest_stage: int | None) -> range:
-    """Stages a det head reads, the two coarsest ones unless a finer first stage is given."""
-    return range(stage_count - 2 if finest_stage is None else finest_stage, stage_count)
-
-
-def det3d_head_export_input_names(
-    stage_count: int, finest_stage: int | None = None, deepest_grid_coord: bool = False
-) -> list[str]:
-    """Return the split det-head export input names of the stages from ``finest_stage`` on.
-
-    Args:
-        stage_count: Number of encoder stages, the input level included.
-        finest_stage: First stage the head reads, the skip stage of the two coarsest ones
-            when ``None``.
-        deepest_grid_coord: Whether the head reads the voxel coordinates of the deepest stage.
-    """
-    stages = _head_stages(stage_count, finest_stage)
-    return [
-        *(f"point_feat_{stage}" for stage in stages),
-        *(f"pooling_cluster_{stage}" for stage in stages[:-1]),
-        *(f"point_grid_coord_{stage}" for stage in _grid_coord_stages(stages, deepest_grid_coord)),
-    ]
+def det3d_head_export_input_names(stage_count: int, finest_stage: int) -> list[str]:
+    """Return the split det-head export input names of the stages from ``finest_stage`` on."""
+    stages = range(finest_stage, stage_count)
+    feat_names = [f"point_feat_{stage}" for stage in stages]
+    cluster_names = [f"pooling_cluster_{stage}" for stage in stages[:-1]]
+    grid_coord_names = [f"point_grid_coord_{stage}" for stage in stages[:-1]]
+    return feat_names + cluster_names + grid_coord_names
 
 
 def det3d_head_export_dynamic_axes(
-    stage_count: int, finest_stage: int | None = None, deepest_grid_coord: bool = False
+    stage_count: int, finest_stage: int
 ) -> dict[str, dict[int, str]]:
-    """Build dynamic axes for the split det-head export inputs of the stages from ``finest_stage``.
-
-    Args:
-        stage_count: Number of encoder stages, the input level included.
-        finest_stage: First stage the head reads, the skip stage of the two coarsest ones
-            when ``None``.
-        deepest_grid_coord: Whether the head reads the voxel coordinates of the deepest stage.
-    """
-    stages = _head_stages(stage_count, finest_stage)
-    return {
-        **{f"point_feat_{stage}": {0: stage_voxel_axis_name(stage)} for stage in stages},
-        **{
-            f"pooling_cluster_{stage}": {0: f"serialized_pooling_{stage}_in_voxels"}
-            for stage in stages[:-1]
-        },
-        **{
-            f"point_grid_coord_{stage}": {0: stage_voxel_axis_name(stage)}
-            for stage in _grid_coord_stages(stages, deepest_grid_coord)
-        },
+    """Build the dynamic axes of the split det-head export inputs from ``finest_stage`` on."""
+    stages = range(finest_stage, stage_count)
+    feat_axes = {f"point_feat_{stage}": {0: stage_voxel_axis_name(stage)} for stage in stages}
+    cluster_axes = {
+        f"pooling_cluster_{stage}": {0: f"serialized_pooling_{stage}_in_voxels"}
+        for stage in stages[:-1]
     }
+    grid_coord_axes = {
+        f"point_grid_coord_{stage}": {0: stage_voxel_axis_name(stage)} for stage in stages[:-1]
+    }
+    return feat_axes | cluster_axes | grid_coord_axes
 
 
 def rebuild_point_chain(
-    feats: Sequence[torch.Tensor],
-    clusters: Sequence[torch.Tensor],
-    grid_coords: Sequence[torch.Tensor],
+    feats: Sequence[Float[torch.Tensor, "stage_voxels channels"]],
+    clusters: Sequence[Integer[torch.Tensor, " stage_voxels"]],
+    grid_coords: Sequence[Integer[torch.Tensor, "stage_voxels 3"]],
 ) -> Point:
     """Rebuild the deepest point and its pooling chain from the split det-head export inputs.
+
+    Every stage has its own voxel count and width, the cluster of a stage maps its voxels to the
+    voxels of the next coarser stage.
 
     Args:
         feats: Features of the stages from the finest to the deepest one.
         clusters: Pooling clusters of every stage but the deepest.
-        grid_coords: Voxel coordinates of every stage but the deepest, or of every stage when the
-            deepest one is sampled too.
+        grid_coords: Voxel coordinates of every stage but the deepest.
 
     Returns:
         Deepest point with the rebuilt pooling chain.
 
     Raises:
-        ValueError: If the voxel coordinates match neither layout.
+        ValueError: If fewer than two stages are given, or the clusters or the voxel coordinates
+            do not cover every stage but the deepest.
     """
-    if len(grid_coords) not in (len(feats) - 1, len(feats)):
+    if len(feats) < 2 or not len(clusters) == len(grid_coords) == len(feats) - 1:
         raise ValueError(
-            f"Expected voxel coordinates of {len(feats) - 1} or {len(feats)} stages, "
-            f"got {len(grid_coords)}."
+            f"Expected the clusters and voxel coordinates of {len(feats) - 1} stages, got "
+            f"{len(clusters)} and {len(grid_coords)}."
         )
-    point = Point(feat=feats[0], grid_coord=grid_coords[0], offset=_single_offset(feats[0]))
-    for feat, grid_coord, cluster in zip(
-        feats[1:-1], grid_coords[1 : len(feats) - 1], clusters[:-1], strict=True
-    ):
-        point = Point(
+    # The offsets of the single sample are its voxel count, read from the shape so it stays dynamic
+    parent = Point(
+        feat=feats[0],
+        grid_coord=grid_coords[0],
+        offset=shape_as_tensor(feats[0])[:1].to(feats[0].device),
+    )
+    for feat, grid_coord, cluster in zip(feats[1:-1], grid_coords[1:], clusters[:-1], strict=True):
+        parent = Point(
             feat=feat,
             grid_coord=grid_coord,
-            offset=_single_offset(feat),
-            pooling_parent=point,
+            offset=shape_as_tensor(feat)[:1].to(feat.device),
+            pooling_parent=parent,
             pooling_inverse=cluster,
         )
-    sampled_deepest = (
-        {"grid_coord": grid_coords[-1], "offset": _single_offset(feats[-1])}
-        if len(grid_coords) == len(feats)
-        else {}
-    )
-    return Point(
-        feat=feats[-1], pooling_parent=point, pooling_inverse=clusters[-1], **sampled_deepest
-    )
-
-
-def _single_offset(feat: torch.Tensor) -> torch.Tensor:
-    """Batch offsets of a single sample export graph."""
-    return shape_as_tensor(feat)[:1].to(feat.device)
+    return Point(feat=feats[-1], pooling_parent=parent, pooling_inverse=clusters[-1])
 
 
 class PTv3Det3DHeadExportModule(ExportModule):
@@ -641,9 +425,13 @@ class PTv3Det3DHeadExportModule(ExportModule):
         return DeploymentGraph(
             DET3D_HEAD_GRAPH,
             module=self,
-            input_names=tuple(det3d_head_export_input_names(self.stage_count)),
+            input_names=tuple(
+                det3d_head_export_input_names(self.stage_count, self.stage_count - 2)
+            ),
             output_names=tuple(self.output_names),
-            onnx_dynamic_axes=det3d_head_export_dynamic_axes(self.stage_count),
+            onnx_dynamic_axes=det3d_head_export_dynamic_axes(
+                self.stage_count, self.stage_count - 2
+            ),
         )
 
 
@@ -691,20 +479,6 @@ class PTv3Detection3DModel(PTv3BaseModel):
         self.bev_neck = bev_neck
         self.bbox_head = bbox_head
         self.partial_annotations = partial_annotations
-
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
-        """Decode detections and pair them with ground truth for metrics.
-
-        Args:
-            batch: Model inputs of the evaluation step.
-            outputs: Raw head outputs returned by :meth:`forward`.
-
-        Returns:
-            The eval output consumed by the detection metric.
-        """
-        return EvalOutput(
-            detection3d=detection3d_eval_output(self.decode_outputs(batch, outputs), batch)
-        )
 
     def forward(self, multi_task_batch_inputs: ModelBatchInputs) -> ModelOutputs:
         """Run PTv3 feature extraction followed by the configured detection head.

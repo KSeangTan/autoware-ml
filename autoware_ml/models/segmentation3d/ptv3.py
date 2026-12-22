@@ -22,7 +22,7 @@ head; losses and prediction formatting are owned by the head module.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
 
@@ -35,7 +35,6 @@ from autoware_ml.models.segmentation3d.encoders.voxel import VoxelFeatureEncoder
 from autoware_ml.deployment.graphs import DeploymentGraph
 from autoware_ml.models.segmentation3d.heads.ptv3 import (
     PTv3Seg3DDecoderHead,
-    segmentation3d_eval_output,
     segmentation3d_point_loss,
     segmentation3d_predict_outputs,
 )
@@ -46,11 +45,12 @@ from autoware_ml.models.segmentation3d.ptv3_base import (
     PTv3Seg3DHeadExportModule,
     split_block_parameters,
 )
-from autoware_ml.metrics.eval_output import EvalOutput
 
 
 class PTv3Segmentation3DModel(PTv3BaseModel):
     """Wrap PTv3 semantic segmentation in the shared training interface."""
+
+    skips_unsupervised_frames: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -113,7 +113,7 @@ class PTv3Segmentation3DModel(PTv3BaseModel):
 
         Every voxel is supervised once by the label reduced from the points it holds.
         Quality metrics (mIoU, accuracy) are produced at epoch end by the
-        configured metrics through :meth:`build_eval_output`, not here.
+        configured metrics from the decoded predictions, not here.
 
         Args:
             batch_inputs: Model inputs with the voxels and the point labels.
@@ -126,20 +126,6 @@ class PTv3Segmentation3DModel(PTv3BaseModel):
             self.seg3d_head, outputs.segmentation3d().logits, batch_inputs
         )
 
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
-        """Gather the voxel predictions of the current frame points for the metrics.
-
-        Args:
-            batch: Model inputs of the evaluation step.
-            outputs: Segmentation head outputs returned by :meth:`forward`.
-
-        Returns:
-            The eval output with the segmentation frames the suites consume.
-        """
-        return EvalOutput(
-            segmentation3d=segmentation3d_eval_output(outputs.segmentation3d().logits, batch)
-        )
-
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs
     ) -> ModelPredictions:
@@ -150,7 +136,8 @@ class PTv3Segmentation3DModel(PTv3BaseModel):
             outputs: Segmentation head outputs returned by :meth:`forward`.
 
         Returns:
-            The predicted labels and probabilities.
+            The predicted label and the class probabilities of every current-frame point inside
+            the voxel grid, and the mask of those points.
         """
         return ModelPredictions(
             segmentation3d_predictions=segmentation3d_predict_outputs(
