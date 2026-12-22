@@ -24,6 +24,7 @@ import torch.nn as nn
 from jaxtyping import Bool, Float
 from pydantic import BaseModel, ConfigDict, Field
 
+from autoware_ml.ops.deformable_aggregation.bev_deformable_aggregation import BEVLevel
 from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import ImageFeatures
 from autoware_ml.ops.deformable_aggregation.sparse_deformable_aggregation import SparseLevel
 from autoware_ml.models.detection3d.heads.sparse4d.instance_attention import (
@@ -72,28 +73,38 @@ class Sparse4DDecoderBlock(nn.Module):
     """One decoder block of a Sparse4D head.
 
     A block after the first attends to the temporal memory and to the other queries. Every block
-    then samples the encoder at keypoints of its anchors, runs an FFN and refines the anchors.
+    then samples the lidar features, the camera images or both at keypoints of its anchors, runs
+    an FFN and refines the anchors. A block with both samples the lidar features first and the
+    images from the updated instances, each sampling with keypoints and weights of its own.
     """
 
     def __init__(
         self,
         embed_dims: int,
         config: Sparse4DDecoderConfig,
-        deformable: nn.Module,
         refine: nn.Module,
         attends: bool,
+        bev_deformable: nn.Module | None = None,
+        image_deformable: nn.Module | None = None,
     ) -> None:
         """Initialize the block.
 
         Args:
             embed_dims: Instance feature dimension.
             config: Settings of the decoder blocks.
-            deformable: Keypoint sampling of the block.
             refine: Refinement of the block.
             attends: Whether the block attends to the temporal memory and the other queries, every
                 block but the first.
+            bev_deformable: Keypoint sampling of the lidar features, the sparse voxels and the
+                BEV maps, None samples none.
+            image_deformable: Keypoint sampling of the camera images, None samples none.
+
+        Raises:
+            ValueError: If the block samples neither the lidar features nor the images.
         """
         super().__init__()
+        if bev_deformable is None and image_deformable is None:
+            raise ValueError("The block samples the lidar features, the camera images or both.")
         self.temp_gnn = (
             DecoupledInstanceAttention(embed_dims, config.num_heads, config.dropout)
             if attends
@@ -106,7 +117,8 @@ class Sparse4DDecoderBlock(nn.Module):
             else None
         )
         self.gnn_norm = nn.LayerNorm(embed_dims) if attends else None
-        self.deformable = deformable
+        self.bev_deformable = bev_deformable
+        self.image_deformable = image_deformable
         self.deformable_norm = nn.LayerNorm(embed_dims)
         self.ffn = nn.Sequential(
             nn.Linear(embed_dims, config.feedforward_channels),
@@ -125,8 +137,9 @@ class Sparse4DDecoderBlock(nn.Module):
         anchor_embed: Float[torch.Tensor, "batch_size num_queries embed_dims"],
         temp_feature: Float[torch.Tensor, "batch_size num_temp_instances embed_dims"],
         temp_anchor_embed: Float[torch.Tensor, "batch_size num_temp_instances embed_dims"],
-        levels: Sequence[SparseLevel] | ImageFeatures,
         time_interval: Float[torch.Tensor, " batch_size"],
+        bev_sources: Sequence[Sequence[SparseLevel] | Sequence[BEVLevel]] | None = None,
+        image_sources: ImageFeatures | None = None,
         attn_mask: Bool[torch.Tensor, "num_queries num_queries"] | None = None,
         key_padding_mask: Bool[torch.Tensor, "batch_size num_queries"] | None = None,
     ) -> tuple[Float[torch.Tensor, "batch_size num_queries embed_dims"], Refinement]:
@@ -138,15 +151,34 @@ class Sparse4DDecoderBlock(nn.Module):
             anchor_embed: Anchor embeddings ``(B, N, C)``.
             temp_feature: Features of the temporal memory ``(B, K, C)``.
             temp_anchor_embed: Anchor embeddings of the temporal memory ``(B, K, C)``.
-            levels: Sampled stages with their voxel lookup, or the image pyramid of the cameras.
             time_interval: Frame gaps ``(B,)`` in seconds.
+            bev_sources: Levels of every lidar feature source the block samples, the voxel
+                lookups and the BEV maps, for a block that samples them.
+            image_sources: Image pyramid of the cameras, for a block that samples it.
             attn_mask: Mask of the query attention, True blocks.
             key_padding_mask: Queries no query attends to ``(B, N)``.
 
         Returns:
             The updated instance features and the refinement of the anchors.
+
+        Raises:
+            ValueError: If the block is not given exactly the sources it samples.
         """
-        if self.temp_gnn is not None:
+        if (self.bev_deformable is None) != (bev_sources is None):
+            raise ValueError(
+                "The block is given the lidar sources exactly when it samples the lidar features."
+            )
+        if (self.image_deformable is None) != (image_sources is None):
+            raise ValueError(
+                "The block is given the image sources exactly when it samples the camera images."
+            )
+        # An attending block holds all four, a type checker narrows each on its own
+        if (
+            self.temp_gnn is not None
+            and self.temp_gnn_norm is not None
+            and self.gnn is not None
+            and self.gnn_norm is not None
+        ):
             instance_feature = self.temp_gnn_norm(
                 self.temp_gnn(instance_feature, anchor_embed, temp_feature, temp_anchor_embed)
             )
@@ -158,8 +190,14 @@ class Sparse4DDecoderBlock(nn.Module):
                     key_padding_mask=key_padding_mask,
                 )
             )
-        instance_feature = self.deformable_norm(
-            self.deformable(instance_feature, anchor, anchor_embed, levels)
-        )
+        if self.bev_deformable is not None:
+            instance_feature = self.bev_deformable(
+                instance_feature, anchor, anchor_embed, bev_sources
+            )
+        if self.image_deformable is not None:
+            instance_feature = self.image_deformable(
+                instance_feature, anchor, anchor_embed, image_sources
+            )
+        instance_feature = self.deformable_norm(instance_feature)
         instance_feature = self.ffn_norm(instance_feature + self.ffn(instance_feature))
         return instance_feature, self.refine(instance_feature, anchor, anchor_embed, time_interval)

@@ -37,8 +37,8 @@ from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import (
     Sparse4DHead,
     Sparse4DTrackingConfig,
 )
-from autoware_ml.models.sparse4d.tests.anchor_fixtures import fill_anchors
-from autoware_ml.models.sparse4d.tests.sparse4d_fixtures import make_anchor
+from autoware_ml.models.multi.sparse4d.tests.anchor_fixtures import fill_anchors
+from autoware_ml.models.multi.sparse4d.tests.sparse4d_fixtures import make_anchor
 from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import ImageFeatures
 
 IMAGE_SIZE = (16, 32)

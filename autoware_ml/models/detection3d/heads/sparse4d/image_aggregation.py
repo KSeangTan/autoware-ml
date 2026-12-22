@@ -25,7 +25,6 @@ import torch.nn as nn
 from jaxtyping import Bool, Float
 from pydantic import BaseModel, ConfigDict, Field
 
-from autoware_ml.models.detection3d.heads.sparse4d.deformable_aggregation import _keypoint_dropout
 from autoware_ml.models.detection3d.heads.sparse4d.keypoints import SparseBox3DKeyPointsGenerator
 from autoware_ml.models.detection3d.task_modules.bbox_coders import NormalizedBox3DChannel
 from autoware_ml.ops.deformable_aggregation.image_deformable_aggregation import (
@@ -309,7 +308,10 @@ class ImageDeformableAggregation(nn.Module):
         seen = visible.permute(0, 2, 1, 3)[:, :, :, None, :, None]
         logits = logits.masked_fill(~seen, torch.finfo(logits.dtype).min)
         weights = logits.flatten(2, 4).softmax(dim=2) * seen.expand_as(logits).flatten(2, 4)
-        weights = _keypoint_dropout(weights, self.attn_drop, self.training)
+        if self.training and self.attn_drop > 0.0:
+            # Whole samples drop and the rest are rescaled
+            kept = torch.rand_like(weights[..., :1]) > self.attn_drop
+            weights = weights * kept / (1.0 - self.attn_drop)
         return weights.reshape(logits.shape)
 
     def _scaled_time_offsets(

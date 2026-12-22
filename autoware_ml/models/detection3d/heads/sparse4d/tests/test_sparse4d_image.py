@@ -32,6 +32,9 @@ from autoware_ml.models.detection3d.heads.sparse4d.image_aggregation import (
     ImageDeformableAggregation,
     Sparse4DImageConfig,
 )
+from autoware_ml.models.detection3d.heads.sparse4d.keypoint_aggregation import (
+    KeypointFeatureAggregation,
+)
 from autoware_ml.models.detection3d.heads.sparse4d.keypoints import SparseBox3DKeyPointsGenerator
 from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import (
     Sparse4DHead,
@@ -48,7 +51,7 @@ from autoware_ml.models.detection3d.task_modules.bbox_coders import (
     NORMALIZED_BOX3D_DIM,
     NormalizedBox3DChannel,
 )
-from autoware_ml.models.sparse4d.tests.sparse4d_fixtures import (
+from autoware_ml.models.multi.sparse4d.tests.sparse4d_fixtures import (
     build_sparse4d_head,
     gt_batch,
     head_loss,
@@ -57,6 +60,28 @@ from autoware_ml.models.sparse4d.tests.sparse4d_fixtures import (
 )
 
 EMBED_DIMS = 32
+
+
+def _build_head(with_grid: bool, with_image: bool) -> Sparse4DHead:
+    """Build a head with the voxel grid of the lidar sampling, the image settings or both."""
+    return Sparse4DHead(
+        num_classes=2,
+        embed_dims=EMBED_DIMS,
+        instance_bank=InstanceBank(
+            num_anchor=8, embed_dims=EMBED_DIMS, anchor=make_anchor(), num_temp_instances=2
+        ),
+        tracking=Sparse4DTrackingConfig(min_observed_points=1, track_birth_score=0.0),
+        assigner=Sparse4DAssigner(),
+        criterion=Sparse4DCriterion(),
+        point_cloud_range=[0.0, 0.0, -4.0, 8.0, 8.0, 4.0] if with_grid else None,
+        grid_size=1.0 if with_grid else None,
+        feature_strides=(1,) if with_grid else None,
+        image=Sparse4DImageConfig(strides=IMAGE_STRIDES, channels=IMAGE_CHANNELS)
+        if with_image
+        else None,
+    )
+
+
 CAR = torch.tensor([[4.0, 4.0, 0.0, 4.0, 2.0, 1.5, 0.0, 0.0, 0.0]])
 
 
@@ -372,7 +397,8 @@ class TestSparse4DCameraHead(unittest.TestCase):
 
         self.assertEqual(len(head.level_grids), 0)
         for block in head.blocks:
-            self.assertIsInstance(block.deformable, ImageDeformableAggregation)
+            self.assertIsInstance(block.image_deformable, ImageDeformableAggregation)
+            self.assertIsNone(block.bev_deformable)
 
     def test_trains_on_the_images(self) -> None:
         """
@@ -394,7 +420,7 @@ class TestSparse4DCameraHead(unittest.TestCase):
         self.assertTrue(torch.isfinite(losses["loss"]))
         for level in images.levels:
             self.assertGreater(float(level.grad.abs().sum()), 0.0)
-        aggregation = head.blocks[0].deformable
+        aggregation = head.blocks[0].image_deformable
         for name, parameter in aggregation.named_parameters():
             if name.startswith("output_proj") or name.startswith("kps_generator"):
                 self.assertIsNotNone(parameter.grad, name)
@@ -425,12 +451,12 @@ class TestSparse4DCameraHead(unittest.TestCase):
                 head = build_camera_head(time_offset_embed=time_offset_embed)
                 # The weights of a new block are zero, the embedding trains once they are not
                 for block in head.blocks:
-                    torch.nn.init.normal_(block.deformable.weights_fc.weight, std=0.1)
+                    torch.nn.init.normal_(block.image_deformable.weights_fc.weight, std=0.1)
 
                 outputs = forward_camera_frame(head, _with_time_offsets((0.044, -0.02)))
                 (outputs.classification.sum() + outputs.prediction.sum()).backward()
 
-                aggregation = head.blocks[0].deformable
+                aggregation = head.blocks[0].image_deformable
                 if time_offset_embed == "standalone":
                     for parameter in aggregation.time_offset_encoder.parameters():
                         self.assertGreater(float(parameter.grad.abs().sum()), 0.0)
@@ -443,7 +469,7 @@ class TestSparse4DCameraHead(unittest.TestCase):
         """
         Input: a camera head given encoder stages or nothing, and a lidar head given image
           features.
-        Expected: a ValueError naming the features the head samples.
+        Expected: a ValueError naming the features the head is given against what it samples.
         """
         camera_head = build_camera_head()
         lidar_head = build_sparse4d_head(make_anchor())
@@ -454,7 +480,7 @@ class TestSparse4DCameraHead(unittest.TestCase):
             "scene_tokens": ["scene"],
         }
 
-        with self.assertRaisesRegex(ValueError, "image features alone"):
+        with self.assertRaisesRegex(ValueError, "given the encoder stages exactly"):
             camera_head(
                 stages,
                 frame["timestamps_seconds"],
@@ -462,11 +488,11 @@ class TestSparse4DCameraHead(unittest.TestCase):
                 frame["scene_tokens"],
                 image_features=image_features(),
             )
-        with self.assertRaisesRegex(ValueError, "image features alone"):
+        with self.assertRaisesRegex(ValueError, "given the image features exactly"):
             camera_head(
                 None, frame["timestamps_seconds"], frame["lidar2global"], frame["scene_tokens"]
             )
-        with self.assertRaisesRegex(ValueError, "encoder stages alone"):
+        with self.assertRaisesRegex(ValueError, "given the image features exactly"):
             lidar_head(
                 stages,
                 frame["timestamps_seconds"],
@@ -486,35 +512,68 @@ class TestSparse4DCameraHead(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "samples the image strides"):
             forward_camera_frame(build_camera_head(), one_stride)
 
-    def test_rejects_a_head_that_is_neither_lidar_nor_camera(self) -> None:
+    def test_rejects_a_head_that_samples_nothing_or_half_a_voxel_grid(self) -> None:
         """
-        Input: a head with the voxel grid of a lidar head and the image settings of a camera
-          head, and a head with neither.
-        Expected: a ValueError naming what a lidar head and a camera head take.
+        Input: a head with neither the voxel grid nor the image settings, and a head with the
+          range of the voxel grid alone.
+        Expected: a ValueError naming what the head needs.
         """
-
-        def build(with_grid: bool, with_image: bool) -> Sparse4DHead:
-            return Sparse4DHead(
+        with self.assertRaisesRegex(ValueError, "A lidar head needs"):
+            _build_head(with_grid=False, with_image=False)
+        with self.assertRaisesRegex(ValueError, "needs all of point_cloud_range"):
+            Sparse4DHead(
                 num_classes=2,
-                embed_dims=32,
+                embed_dims=EMBED_DIMS,
                 instance_bank=InstanceBank(
-                    num_anchor=8, embed_dims=32, anchor=make_anchor(), num_temp_instances=2
+                    num_anchor=8, embed_dims=EMBED_DIMS, anchor=make_anchor(), num_temp_instances=2
                 ),
                 tracking=Sparse4DTrackingConfig(min_observed_points=1, track_birth_score=0.0),
                 assigner=Sparse4DAssigner(),
                 criterion=Sparse4DCriterion(),
-                point_cloud_range=[0.0, 0.0, -4.0, 8.0, 8.0, 4.0] if with_grid else None,
-                grid_size=1.0 if with_grid else None,
-                feature_strides=(1,) if with_grid else None,
-                image=Sparse4DImageConfig(strides=IMAGE_STRIDES, channels=IMAGE_CHANNELS)
-                if with_image
-                else None,
+                point_cloud_range=[0.0, 0.0, -4.0, 8.0, 8.0, 4.0],
             )
 
-        with self.assertRaisesRegex(ValueError, "takes no point_cloud_range"):
-            build(with_grid=True, with_image=True)
-        with self.assertRaisesRegex(ValueError, "A lidar head needs"):
-            build(with_grid=False, with_image=False)
+    def test_samples_the_lidar_and_the_images_together(self) -> None:
+        """
+        Input: a head with the voxel grid and the image settings, given the encoder stages and
+          the image features of a frame.
+        Expected: every block holds the lidar and the image sampling, the outputs are finite and
+          a gradient reaches the voxel features and the image features.
+        """
+        head = _build_head(with_grid=True, with_image=True)
+        stage = random_stage((8, 8, 8), 16, requires_grad=True)
+        images = image_features()
+
+        outputs = head(
+            [stage],
+            torch.tensor([100.0], dtype=torch.float64),
+            torch.eye(4, dtype=torch.float64)[None],
+            ["scene"],
+            image_features=images,
+        )
+        outputs.prediction.sum().backward()
+
+        for block in head.blocks:
+            self.assertIsInstance(block.bev_deformable, KeypointFeatureAggregation)
+            self.assertIsInstance(block.image_deformable, ImageDeformableAggregation)
+        self.assertTrue(bool(torch.isfinite(outputs.prediction).all()))
+        self.assertGreater(float(stage.feat.grad.abs().sum()), 0.0)
+        self.assertGreater(float(images.levels[0].grad.abs().sum()), 0.0)
+
+    def test_a_head_of_both_needs_both_features(self) -> None:
+        """
+        Input: a head with the voxel grid and the image settings given the encoder stages alone.
+        Expected: a ValueError naming the image features.
+        """
+        head = _build_head(with_grid=True, with_image=True)
+
+        with self.assertRaisesRegex(ValueError, "given the image features exactly"):
+            head(
+                [random_stage((8, 8, 8), 16)],
+                torch.tensor([100.0], dtype=torch.float64),
+                torch.eye(4, dtype=torch.float64)[None],
+                ["scene"],
+            )
 
     def test_has_no_temporal_export_yet(self) -> None:
         """
