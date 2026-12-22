@@ -22,7 +22,9 @@ import pytest
 import torch
 import torch.nn as nn
 
-from autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera import Sparse4DCamera
+from autoware_ml.models.detection3d.main_modules.sparse4d_modules.sparse4d_camera import (
+    Sparse4DCamera,
+)
 
 
 def _camera_network(weights: Path | None = None) -> Sparse4DCamera:

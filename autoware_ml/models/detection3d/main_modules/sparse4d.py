@@ -44,7 +44,9 @@ from autoware_ml.models.common.anchors import empty_anchors
 from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.sparse4d.criterion import Sparse4DLosses
 from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import Sparse4DHead
-from autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera import Sparse4DCamera
+from autoware_ml.models.detection3d.main_modules.sparse4d_modules.sparse4d_camera import (
+    Sparse4DCamera,
+)
 from autoware_ml.models.module_base_model import LogDictConfigs, ModuleBaseModel
 from autoware_ml.models.multi.detection3d_frames import (
     detection3d_frame_mask,

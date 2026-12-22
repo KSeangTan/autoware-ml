@@ -39,7 +39,9 @@ from autoware_ml.models.detection3d.heads.sparse4d.tests.image_fixtures import (
     lidar2image,
 )
 from autoware_ml.models.detection3d.main_modules.sparse4d import Sparse4DDetectionModel
-from autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera import Sparse4DCamera
+from autoware_ml.models.detection3d.main_modules.sparse4d_modules.sparse4d_camera import (
+    Sparse4DCamera,
+)
 from autoware_ml.models.detection3d.tests.ptv3_detection3d_fixtures import build_inputs
 from autoware_ml.models.module_base_model import LogDictConfigs
 from autoware_ml.preprocessing.data_preprocessor import DataPreprocessor

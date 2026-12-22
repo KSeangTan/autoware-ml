@@ -98,7 +98,7 @@ model:
   optimizer_group_overrides: {}
 
   camera_network:
-    _target_: autoware_ml.models.detection3d.main_modules.sparse4ds.sparse4d_camera.Sparse4DCamera
+    _target_: autoware_ml.models.detection3d.main_modules.sparse4d_modules.sparse4d_camera.Sparse4DCamera
     img_backbone:
       _target_: autoware_ml.models.common.backbones.resnet.ResNet50MultiScale
       in_channels: 3
