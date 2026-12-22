@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import MappingProxyType
+import unittest
 from unittest.mock import patch
 
 import numpy as np
@@ -67,7 +68,7 @@ def camera_frame(channel: str) -> dict:
 
 def build_dataset(
     image_frames: list[list[list[dict]]],
-    camera_names: list[str] | None = None,
+    camera_names: list[str | list[str]] | None = None,
     camera_sources: list[str] | None = None,
     map_provider: object | None = None,
 ) -> T4Dataset:
@@ -153,6 +154,66 @@ def test_rejects_cameras_no_record_holds() -> None:
 def test_rejects_repeated_camera_names() -> None:
     with pytest.raises(ValueError, match="distinct"):
         build_dataset([[[camera_frame("CAM_FRONT")]]], camera_names=["CAM_FRONT", "CAM_FRONT"])
+
+
+class TestCameraAlternatives(unittest.TestCase):
+    """A served camera names the channels that can fill its place, in order of preference."""
+
+    def test_a_record_serves_the_first_channel_it_holds_for_every_camera(self) -> None:
+        """
+        Input: a front camera filled by CAM_FRONT_WIDE or else CAM_FRONT, after CAM_BACK, over
+        a record holding both front channels and a record holding CAM_FRONT alone.
+        Expected: both records are kept and serve CAM_BACK first, then the wide front camera
+        where the record holds it and CAM_FRONT where it does not.
+        """
+        dataset = build_dataset(
+            [
+                [[camera_frame(c) for c in ("CAM_FRONT", "CAM_FRONT_WIDE", "CAM_BACK")]],
+                [[camera_frame(c) for c in ("CAM_FRONT", "CAM_BACK")]],
+            ],
+            camera_names=["CAM_BACK", ["CAM_FRONT_WIDE", "CAM_FRONT"]],
+        )
+
+        self.assertEqual(len(dataset), 2)
+        served = [
+            [sample.camera_name for sample in dataset.get_image_data_samples(index, 0)]
+            for index in range(2)
+        ]
+        self.assertEqual(served, [["CAM_BACK", "CAM_FRONT_WIDE"], ["CAM_BACK", "CAM_FRONT"]])
+
+    def test_a_record_holding_no_channel_of_a_camera_is_left_out(self) -> None:
+        """
+        Input: a front camera filled by CAM_FRONT_WIDE or CAM_FRONT, over a record holding
+        CAM_FRONT and a record holding CAM_BACK alone.
+        Expected: the record without a front channel is left out, the other one is served.
+        """
+        dataset = build_dataset(
+            [[[camera_frame("CAM_FRONT")]], [[camera_frame("CAM_BACK")]]],
+            camera_names=[["CAM_FRONT_WIDE", "CAM_FRONT"]],
+        )
+
+        self.assertEqual(len(dataset), 1)
+        samples = dataset.get_image_data_samples(0, 0)
+        self.assertEqual([sample.camera_name for sample in samples], ["CAM_FRONT"])
+
+    def test_rejects_a_channel_named_for_two_cameras(self) -> None:
+        """
+        Input: CAM_FRONT as a camera of its own and as the fallback of another camera.
+        Expected: the dataset raises, a record would serve the same image in two places.
+        """
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            build_dataset(
+                [[[camera_frame("CAM_FRONT")]]],
+                camera_names=["CAM_FRONT", ["CAM_FRONT_WIDE", "CAM_FRONT"]],
+            )
+
+    def test_rejects_a_camera_without_a_channel(self) -> None:
+        """
+        Input: a camera naming no channel.
+        Expected: the dataset raises, no record could fill its place.
+        """
+        with self.assertRaisesRegex(ValueError, "needs a channel"):
+            build_dataset([[[camera_frame("CAM_FRONT")]]], camera_names=["CAM_FRONT", []])
 
 
 def test_camera_sources_serve_each_camera_as_its_own_sample() -> None:

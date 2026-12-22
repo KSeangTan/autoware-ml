@@ -74,7 +74,7 @@ class T4Dataset(BaseDataset):
         det3d_supervised: bool = True,
         seg3d_supervised: bool = True,
         lidar_sources: Sequence[str] | None = None,
-        camera_names: Sequence[str] | None = None,
+        camera_names: Sequence[str | Sequence[str]] | None = None,
         camera_sources: Sequence[str] | None = None,
         map_provider: LaneletMapProvider | None = None,
     ) -> None:
@@ -103,9 +103,12 @@ class T4Dataset(BaseDataset):
             cloud of every record, each one in its own sensor frame. None serves the merged
             cloud. Every record must then carry its lidar sources and the index file of its
             merged cloud.
-          camera_names: Channel names of the cameras to serve, in the order the model takes
-            them. The records missing one of them at the sample time are left out. None
-            serves every camera of a record in the order the record lists them.
+          camera_names: Cameras to serve, in the order the model takes them. A camera is a
+            channel name, or the channel names that can fill its place in order of preference
+            for a corpus whose vehicles differ in their cameras: a record serves the first of
+            them it holds at the sample time. The records holding none of the channels of a
+            camera are left out. None serves every camera of a record in the order the record
+            lists them.
           camera_sources: Channel names of the cameras to serve one by one, each camera of a
             record as its own sample. The records missing one of them at the sample time are
             left out. It replaces camera_names and cannot be combined with lidar_sources.
@@ -129,11 +132,7 @@ class T4Dataset(BaseDataset):
         if camera_sources is not None and lidar_sources is not None:
             raise ValueError("lidar_sources and camera_sources cannot be combined.")
         served_cameras = camera_names if camera_sources is None else camera_sources
-        if served_cameras is not None:
-            if len(served_cameras) == 0 or len(set(served_cameras)) != len(served_cameras):
-                raise ValueError(
-                    f"The served cameras must be distinct, got {list(served_cameras)}."
-                )
+        camera_slots = None if served_cameras is None else camera_channel_slots(served_cameras)
         super().__init__(
             database_root_path=database_root_path,
             max_num_3d_gt_bboxes=max_num_3d_gt_bboxes,
@@ -149,9 +148,9 @@ class T4Dataset(BaseDataset):
         )
         self.lidar_intensity_scale = lidar_intensity_scale
         self.lidar_sources = None if lidar_sources is None else tuple(lidar_sources)
-        self.camera_names = None if camera_names is None else tuple(camera_names)
         self.camera_sources = None if camera_sources is None else tuple(camera_sources)
-        self.served_cameras = None if served_cameras is None else tuple(served_cameras)
+        # Channels that can fill the place of every served camera, in order of preference
+        self.camera_slots = camera_slots
         if dataset_records_dataframe is not None:
             self._serve_records(dataset_records_dataframe)
         logger.info(
@@ -168,9 +167,9 @@ class T4Dataset(BaseDataset):
           dataset_records_dataframe: Records of the corpus. Records missing a served camera
             are left out.
         """
-        if self.served_cameras is not None:
+        if self.camera_slots is not None:
             dataset_records_dataframe = select_records_with_cameras(
-                dataset_records_dataframe, self.served_cameras
+                dataset_records_dataframe, self.camera_slots
             )
         self.dataset_records_dataframe = dataset_records_dataframe
         self.dataset_tasks = MappingProxyType(
@@ -190,7 +189,7 @@ class T4Dataset(BaseDataset):
     @property
     def serves_cameras(self) -> bool:
         """Whether the samples carry the images of named cameras or the transforms load images."""
-        return self.served_cameras is not None or super().serves_cameras
+        return self.camera_slots is not None or super().serves_cameras
 
     @property
     def samples_per_record(self) -> int:
@@ -457,17 +456,19 @@ class T4Dataset(BaseDataset):
             frame[ImageFrameDatasetSchema.image_sensor_channel_name.name]: frame
             for frame in sample_frames
         }
-        if self.camera_sources is not None:
-            camera_names = (self.camera_sources[source_index],)
-        elif self.camera_names is not None:
-            camera_names = self.camera_names
+        if self.camera_slots is None:
+            camera_slots = tuple((camera_name,) for camera_name in frames_by_camera)
+        elif self.camera_sources is not None:
+            camera_slots = (self.camera_slots[source_index],)
         else:
-            camera_names = tuple(frames_by_camera)
-        if len(camera_names) == 0:
+            camera_slots = self.camera_slots
+        if len(camera_slots) == 0:
             return None
 
         image_samples = []
-        for camera_name in camera_names:
+        for camera_slot in camera_slots:
+            # The records holding none of the channels of a served camera were left out
+            camera_name = next(channel for channel in camera_slot if channel in frames_by_camera)
             image_frame = ImageFrameDataModel.load_from_dictionary(frames_by_camera[camera_name])
             if image_frame.lidar2cam_fp32 is None or image_frame.lidar2img_fp32 is None:
                 raise ValueError(
@@ -580,15 +581,42 @@ class T4Dataset(BaseDataset):
         return lidar_pointcloud_samples
 
 
+def camera_channel_slots(
+    cameras: Sequence[str | Sequence[str]],
+) -> tuple[tuple[str, ...], ...]:
+    """
+    Channels that can fill the place of every camera a dataset serves.
+
+    Args:
+      cameras: Cameras to serve, each a channel name or the channel names that can fill its
+        place in order of preference.
+
+    Returns:
+      tuple[tuple[str, ...], ...]: The channels of every camera, in order of preference.
+
+    Raises:
+      ValueError: If no camera is given, a camera names no channel, or a channel is named twice:
+        it would be served in two places.
+    """
+    slots = tuple((camera,) if isinstance(camera, str) else tuple(camera) for camera in cameras)
+    channels = [channel for slot in slots for channel in slot]
+    if len(slots) == 0 or any(len(slot) == 0 for slot in slots):
+        raise ValueError(f"Every served camera needs a channel, got {list(cameras)}.")
+    if len(set(channels)) != len(channels):
+        raise ValueError(f"The served cameras must be distinct, got {list(cameras)}.")
+    return slots
+
+
 def select_records_with_cameras(
-    dataset_records_dataframe: pl.DataFrame, camera_names: Sequence[str]
+    dataset_records_dataframe: pl.DataFrame, camera_slots: Sequence[Sequence[str]]
 ) -> pl.DataFrame:
     """
-    Keep the records that hold a frame of every given camera at the sample time.
+    Keep the records that hold a frame for every given camera at the sample time.
 
     Args:
       dataset_records_dataframe: Records of a corpus.
-      camera_names: Channel names of the cameras every kept record must hold.
+      camera_slots: Channels that can fill the place of every camera, a kept record holds one
+        of them for each.
 
     Returns:
       pl.DataFrame: The records holding every camera.
@@ -600,14 +628,16 @@ def select_records_with_cameras(
             pl.element().struct.field(ImageFrameDatasetSchema.image_sensor_channel_name.name)
         )
     )
+    cameras = [list(slot) for slot in camera_slots]
     selected_records = dataset_records_dataframe.filter(
-        sample_camera_names.list.set_intersection(list(camera_names)).list.len()
-        == len(camera_names)
+        pl.all_horizontal(
+            sample_camera_names.list.set_intersection(slot).list.len() > 0 for slot in cameras
+        )
     )
     if selected_records.height == 0:
-        raise ValueError(f"No record holds a frame of every camera of {list(camera_names)}.")
+        raise ValueError(f"No record holds a frame of every camera of {cameras}.")
     logger.info(
         f"Kept {selected_records.height} of {dataset_records_dataframe.height} records holding "
-        f"every camera of {list(camera_names)}."
+        f"every camera of {cameras}."
     )
     return selected_records
