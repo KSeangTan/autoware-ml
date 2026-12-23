@@ -216,22 +216,25 @@ class TestSparse4DDetectionModel(unittest.TestCase):
         """
         Input: a detector whose overrides train the image backbone at a tenth of the learning
           rate.
-        Expected: the groups default and camera_network.img_backbone cover every parameter
+        Expected: the groups default and camera_network.image_encoder.img_backbone cover every parameter
           once, the backbone group holds the backbone alone and has a tenth of the learning
           rate.
         """
         model = _detector(
-            optimizer_group_overrides={"camera_network.img_backbone": {"lr_scale": 0.1}}
+            optimizer_group_overrides={
+                "camera_network.image_encoder.img_backbone": {"lr_scale": 0.1}
+            }
         )
 
         groups = model.build_optimizer_groups()
         optimizer = model.configure_optimizers()
         optimizer = optimizer["optimizer"] if isinstance(optimizer, dict) else optimizer
 
-        self.assertEqual(list(groups), ["default", "camera_network.img_backbone"])
-        backbone = list(model.camera_network.img_backbone.parameters())
+        self.assertEqual(list(groups), ["default", "camera_network.image_encoder.img_backbone"])
+        backbone = list(model.camera_network.image_encoder.img_backbone.parameters())
         self.assertEqual(
-            [id(p) for p in groups["camera_network.img_backbone"]], [id(p) for p in backbone]
+            [id(p) for p in groups["camera_network.image_encoder.img_backbone"]],
+            [id(p) for p in backbone],
         )
         grouped = sum(len(parameters) for parameters in groups.values())
         self.assertEqual(grouped, len([p for p in model.parameters() if p.requires_grad]))

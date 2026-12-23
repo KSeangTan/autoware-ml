@@ -259,9 +259,9 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
         """Split the parameters into the modules ``optimizer_group_overrides`` names and the rest.
 
         Every key of ``optimizer_group_overrides`` other than ``default`` is the path of a module
-        of the model, for example ``camera_network.img_backbone``, and becomes a group holding
-        the parameters of that module. A model without overrides has the ``default`` group
-        alone. Models whose groups are not whole modules override this hook.
+        of the model, for example ``camera_network.image_encoder.img_backbone``, and becomes a
+        group holding the parameters of that module. A model without overrides has the
+        ``default`` group alone. Models whose groups are not whole modules override this hook.
 
         Returns:
             The trainable parameters of every group, ``default`` holding those no override names.

@@ -1018,7 +1018,7 @@ class TestBEVFusionDetection3DModelCameraLidar(_BEVFusionDetection3DModelTestCas
 
         with torch.no_grad():
             exported_features = backbone_spec.module(imgs)
-            expected_features = self.model.camera_network.extract_image_features(
+            expected_features = self.model.camera_network.image_encoder(
                 (imgs.float() / 255.0).unsqueeze(0)
             )[0]
 

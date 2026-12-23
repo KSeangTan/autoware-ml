@@ -644,7 +644,7 @@ class BEVFusionDetection3DModel(ModuleBaseModel):
 
         imgs_uint8 = (images[0] * 255.0).round().clamp(0.0, 255.0).to(torch.uint8)
         with torch.no_grad():
-            image_feats = self.camera_network.extract_image_features(images)[0]
+            image_feats = self.camera_network.image_encoder(images)[0]
             # The raw intrinsics with the augmentation of the export sample, as the training
             # forward lifts the frustum, so the exported geometry matches the images the
             # runtime feeds the graph.

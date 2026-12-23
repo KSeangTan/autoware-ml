@@ -92,9 +92,9 @@ model:
     sync_dist: true
 
   # Optimizer settings per module of the model, keyed by the path of the module, for example
-  # `camera_network.img_backbone`. `default` is every parameter no key names. `lr_scale` trains
-  # a group at that fraction of `optimizer.lr` and `lr` at that learning rate. The scheduler
-  # warms up and decays every group from its own learning rate.
+  # `camera_network.image_encoder.img_backbone`. `default` is every parameter no key names.
+  # `lr_scale` trains a group at that fraction of `optimizer.lr` and `lr` at that learning rate.
+  # The scheduler warms up and decays every group from its own learning rate.
   optimizer_group_overrides: {}
 
   camera_network:
@@ -110,9 +110,6 @@ model:
       out_channels: ${image_channels}
       num_outs: 4
     feature_strides: ${image_strides}
-    # Checkpoint holding the image backbone and neck to start from, the camera branch of
-    # another detector. It replaces the weights the backbone loads on its own, null keeps them.
-    weights: null
 
   # The experiments that train the auxiliary 2D head of the camera branch compose
   # focal2d_head.yaml.

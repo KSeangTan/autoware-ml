@@ -97,8 +97,8 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             scheduler: Scheduler factory.
             optimizer_group_overrides: Optimizer overrides keyed by the path of a module of
                 the model, see ``ModuleBaseModel.build_optimizer_groups``.
-                ``{"camera_network.img_backbone": {"lr_scale": 0.1}}`` trains the image
-                backbone at a tenth of the learning rate of the optimizer.
+                ``{"camera_network.image_encoder.img_backbone": {"lr_scale": 0.1}}`` trains
+                the image backbone at a tenth of the learning rate of the optimizer.
             scheduler_config: Lightning scheduler metadata such as ``interval``.
             metric_suites: Detection metric suites accumulated during validation and test.
 

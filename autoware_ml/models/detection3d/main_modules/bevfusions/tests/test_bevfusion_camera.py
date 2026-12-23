@@ -202,9 +202,9 @@ class TestBEVFusionCamera(_BEVFusionCameraTestCase):
             self.camera.expected_bev_shape, self.camera.view_transform.expected_bev_shape
         )
 
-    def test_extract_image_features_restores_camera_dimension(self) -> None:
+    def test_image_encoder_restores_camera_dimension(self) -> None:
         """Test that images are encoded per camera and folded back into ``(B, N, C, fH, fW)``."""
-        image_features = self.camera.extract_image_features(self.image_batch)
+        image_features = self.camera.image_encoder(self.image_batch)
 
         self.assertEqual(
             image_features.shape,
@@ -217,12 +217,12 @@ class TestBEVFusionCamera(_BEVFusionCameraTestCase):
             ),
         )
         # Every (batch, camera) slot holds the features of exactly that image.
-        expected = self.camera.img_backbone(self.image_batch[1, 2:3])[0]
+        expected = self.camera.image_encoder.img_backbone(self.image_batch[1, 2:3])[0]
         torch.testing.assert_close(image_features[1, 2], expected)
 
-    def test_extract_image_features_accepts_tensor_or_sequence_outputs(self) -> None:
+    def test_image_encoder_accepts_tensor_or_sequence_outputs(self) -> None:
         """Test that tensor and tuple backbone outputs, and tensor and list neck outputs, agree."""
-        reference = self.camera.extract_image_features(self.image_batch)
+        reference = self.camera.image_encoder(self.image_batch)
 
         for return_tuple in (False, True):
             for return_list in (False, True):
@@ -230,15 +230,13 @@ class TestBEVFusionCamera(_BEVFusionCameraTestCase):
                     backbone = _StubBackbone(self.feature_channels, return_tuple=return_tuple).to(
                         self.device
                     )
-                    backbone.load_state_dict(self.camera.img_backbone.state_dict())
+                    backbone.load_state_dict(self.camera.image_encoder.img_backbone.state_dict())
                     camera = self._build_camera(
                         img_backbone=backbone,
                         img_neck=_StubNeck(return_list=return_list).to(self.device),
                     )
 
-                    torch.testing.assert_close(
-                        camera.extract_image_features(self.image_batch), reference
-                    )
+                    torch.testing.assert_close(camera.image_encoder(self.image_batch), reference)
 
     def test_build_export_geometry_matches_view_transform_with_identity_image_aug(self) -> None:
         """
@@ -327,14 +325,14 @@ class TestBEVFusionImageBackboneExportWrapper(_BEVFusionCameraTestCase):
         self.assertEqual(normalized[0].min().item(), 0.0)
         self.assertEqual(normalized[1].max().item(), 1.0)
 
-    def test_output_matches_extract_image_features_without_batch_dim(self) -> None:
+    def test_output_matches_image_encoder_without_batch_dim(self) -> None:
         """Test that the wrapper returns the single-sample neck features as ``(N, C, fH, fW)``."""
         camera = self._build_camera().eval()
         wrapper = BEVFusionImageBackboneExportWrapper(camera).to(self.device)
 
         with torch.no_grad():
             features = wrapper(self.imgs)
-            expected = camera.extract_image_features((self.imgs.float() / 255.0).unsqueeze(0))
+            expected = camera.image_encoder((self.imgs.float() / 255.0).unsqueeze(0))
 
         self.assertEqual(
             features.shape,
@@ -403,8 +401,8 @@ class TestBEVFusionCameraForward(_BEVFusionCameraTestCase):
         """Test that precomputed image features bypass the backbone and give the same BEV map."""
         reference = self._forward()
         with torch.no_grad():
-            image_features = self.camera.extract_image_features(self.image_batch)
-        backbone = self.camera.img_backbone
+            image_features = self.camera.image_encoder(self.image_batch)
+        backbone = self.camera.image_encoder.img_backbone
         assert isinstance(backbone, _StubBackbone)
         backbone.num_calls = 0
 
@@ -455,7 +453,7 @@ class TestBEVFusionCameraForward(_BEVFusionCameraTestCase):
                 camera_intrinsics=self.camera_intrinsics[:1],
                 aug_lidar2cam=self.aug_lidar2cam[:1],
             )
-            image_features = self.camera.extract_image_features(self.image_batch[:1])[0]
+            image_features = self.camera.image_encoder(self.image_batch[:1])[0]
             geom_feats: Int64[torch.Tensor, "num_kept 4"]
             kept: Bool[torch.Tensor, " num_frustum_points"]
             ranks: Int64[torch.Tensor, " num_kept"]

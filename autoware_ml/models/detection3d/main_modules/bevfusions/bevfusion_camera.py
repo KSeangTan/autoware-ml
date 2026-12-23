@@ -23,7 +23,7 @@ import torch.nn as nn
 
 from autoware_ml.models.common.multiview_image_encoder import (
     MultiviewFeatures,
-    encode_multiview_pyramid,
+    MultiviewImageEncoder,
 )
 from autoware_ml.models.detection3d.view_transforms.depth_lss import (
     BEVPoolResult,
@@ -34,10 +34,10 @@ from autoware_ml.models.detection3d.view_transforms.depth_lss import (
 class BEVFusionCamera(nn.Module):
     """Encode multiview images into the BEV feature map BEVFusion fuses.
 
-    The branch owns the whole camera path: the image backbone and neck that encode the multiview
-    images, and the view transform that lifts the resulting features into BEV space. That mirrors
-    the lidar branch, which carries its own encoders, backbone and neck, so each modality is
-    complete before the two are fused.
+    The branch owns the whole camera path: the image backbone and neck inside its
+    ``image_encoder``, which encode the multiview images, and the view transform that lifts the
+    resulting features into BEV space. That mirrors the lidar branch, which carries its own
+    encoders, backbone and neck, so each modality is complete before the two are fused.
     """
 
     def __init__(
@@ -54,27 +54,13 @@ class BEVFusionCamera(nn.Module):
             view_transform: View transform lifting image features into BEV.
         """
         super().__init__()
-        self.img_backbone = img_backbone
-        self.img_neck = img_neck
+        self.image_encoder = MultiviewImageEncoder(img_backbone, img_neck)
         self.view_transform = view_transform
 
     @property
     def expected_bev_shape(self) -> tuple[int, int]:
         """Return the expected ``(height, width)`` of image BEV features."""
         return self.view_transform.expected_bev_shape
-
-    def extract_image_features(
-        self, image_batch: Float32[torch.Tensor, "batch_size num_cams 3 height width"]
-    ) -> MultiviewFeatures:
-        """Encode multiview images into the neck features expected by the view transform.
-
-        Args:
-            image_batch: Image batch with shape ``(B, N, C, H, W)``.
-
-        Returns:
-            Neck feature tensor consumed by the view transform.
-        """
-        return encode_multiview_pyramid(self.img_backbone, self.img_neck, image_batch)[0]
 
     def forward(
         self,
@@ -109,7 +95,8 @@ class BEVFusionCamera(nn.Module):
             Image BEV feature map.
         """
         if image_features is None:
-            image_features = self.extract_image_features(image_batch)
+            encoded_features: MultiviewFeatures = self.image_encoder(image_batch)
+            image_features = encoded_features
         batch_size, num_cams = image_features.shape[:2]
 
         camera2aug_lidar = torch.inverse(aug_lidar2cam)
@@ -231,4 +218,4 @@ class BEVFusionImageBackboneExportWrapper(nn.Module):
             Image neck features of shape ``(N, C, fH, fW)``.
         """
         images = imgs.float() / 255.0
-        return self.bevfusion_camera.extract_image_features(images.unsqueeze(0)).squeeze(0)
+        return self.bevfusion_camera.image_encoder(images.unsqueeze(0)).squeeze(0)
