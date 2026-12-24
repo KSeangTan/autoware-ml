@@ -40,6 +40,7 @@ class Sparse4DCamera(nn.Module):
         img_backbone: nn.Module,
         img_neck: nn.Module,
         feature_strides: Sequence[int],
+        activation_checkpointing: bool = False,
     ) -> None:
         """Initialize the camera branch.
 
@@ -47,6 +48,8 @@ class Sparse4DCamera(nn.Module):
             img_backbone: Image backbone run on every camera.
             img_neck: Image neck returning one map per stride.
             feature_strides: Stride of every map of the neck against the images, finest first.
+            activation_checkpointing: Whether the image encoder checkpoints the activations of
+                the backbone and of the neck in training, see :class:`MultiviewImageEncoder`.
 
         Raises:
             ValueError: If no stride is given.
@@ -54,7 +57,12 @@ class Sparse4DCamera(nn.Module):
         super().__init__()
         if len(feature_strides) == 0:
             raise ValueError("The camera branch needs the strides of its neck maps.")
-        self.image_encoder = MultiviewImageEncoder(img_backbone, img_neck, return_all_levels=True)
+        self.image_encoder = MultiviewImageEncoder(
+            img_backbone,
+            img_neck,
+            return_all_levels=True,
+            activation_checkpointing=activation_checkpointing,
+        )
         self.feature_strides = tuple(int(stride) for stride in feature_strides)
 
     def forward(

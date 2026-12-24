@@ -29,6 +29,11 @@ import torch
 from torch.func import functional_call
 import torch.nn as nn
 
+from autoware_ml.models.common.activation_checkpointing import (
+    checkpoint_block,
+    checkpointing_active,
+)
+
 MultiviewFeatures = Float32[
     torch.Tensor, "batch_size num_cams channels feature_height feature_width"
 ]
@@ -47,7 +52,11 @@ class MultiviewImageEncoder(nn.Module):
     """
 
     def __init__(
-        self, img_backbone: nn.Module, img_neck: nn.Module, return_all_levels: bool = False
+        self,
+        img_backbone: nn.Module,
+        img_neck: nn.Module,
+        return_all_levels: bool = False,
+        activation_checkpointing: bool = False,
     ) -> None:
         """Initialize the multiview image encoder.
 
@@ -57,11 +66,18 @@ class MultiviewImageEncoder(nn.Module):
                 feature.
             return_all_levels: Whether the encoder returns every level of the neck instead
                 of the primary feature alone.
+            activation_checkpointing: Whether to checkpoint the activations of the backbone and
+                of the neck in training. The forward pass then keeps the outputs of the two
+                alone and the backward pass runs each of them again, so the activations of the
+                images are not held while the head runs. It trades the time of a second forward
+                of the encoder for that memory and leaves the outputs and gradients as they
+                are.
         """
         super().__init__()
         self.img_backbone = img_backbone
         self.img_neck = img_neck
         self.return_all_levels = return_all_levels
+        self.activation_checkpointing = activation_checkpointing
 
     def encode_multiview_pyramid(
         self, image_batch: Float32[torch.Tensor, "batch_size num_cams 3 height width"]
@@ -71,6 +87,10 @@ class MultiviewImageEncoder(nn.Module):
         The backbones and necks of the shipped configs return tuples of feature maps. A
         backbone that returns one tensor is handed to the neck as a one-map tuple, and a
         neck that returns one tensor provides a one-level pyramid.
+
+        With :attr:`activation_checkpointing`, a training forward checkpoints the backbone and
+        the neck as one segment each: the backward pass holds the activations of one of them
+        at a time, and none of them while the modules after the encoder run.
 
         Args:
             image_batch: Multiview images ``(B, N, C, H, W)``.
@@ -87,10 +107,19 @@ class MultiviewImageEncoder(nn.Module):
             )
         batch_size, num_cams, channels, image_height, image_width = image_batch.shape
         flat_images = image_batch.view(batch_size * num_cams, channels, image_height, image_width)
-        image_features = self.img_backbone(flat_images)
+        checkpointing = checkpointing_active(self, self.activation_checkpointing)
+        image_features = (
+            checkpoint_block(self.img_backbone, flat_images)
+            if checkpointing
+            else self.img_backbone(flat_images)
+        )
         if isinstance(image_features, torch.Tensor):
             image_features = (image_features,)
-        image_features = self.img_neck(image_features)
+        image_features = (
+            checkpoint_block(self.img_neck, image_features)
+            if checkpointing
+            else self.img_neck(image_features)
+        )
         if isinstance(image_features, torch.Tensor):
             image_features = (image_features,)
         return tuple(

@@ -174,6 +174,25 @@ def _parameters_without_gradient(model: nn.Module) -> list[str]:
     ]
 
 
+class TestSparse4DCamera(unittest.TestCase):
+    """The camera branch and the image encoder it builds."""
+
+    def test_activation_checkpointing_reaches_the_image_encoder(self) -> None:
+        """Test that the branch hands its checkpointing setting to the image encoder.
+
+        Input: a camera branch built without the setting and one built with it.
+        Expected: the encoder checkpoints only when the branch was asked to.
+        Check: ``image_encoder.activation_checkpointing`` of both branches.
+        """
+        plain = _camera_network()
+        checkpointed = Sparse4DCamera(
+            _StubImageBackbone(), _StubImageNeck(), IMAGE_STRIDES, activation_checkpointing=True
+        )
+
+        self.assertFalse(plain.image_encoder.activation_checkpointing)
+        self.assertTrue(checkpointed.image_encoder.activation_checkpointing)
+
+
 class TestSparse4DDetectionModel(unittest.TestCase):
     """Tests of the camera Sparse4D detector on the two cameras of the image fixtures."""
 

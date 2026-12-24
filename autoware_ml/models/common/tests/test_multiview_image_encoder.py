@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from jaxtyping import Float32
 
+from autoware_ml.models.common import activation_checkpointing, multiview_image_encoder
 from autoware_ml.models.common.multiview_image_encoder import MultiviewImageEncoder
 
 
@@ -97,6 +99,56 @@ class _TupleNeck(nn.Module):
             The same maps as a tuple.
         """
         return tuple(features)
+
+
+class _NormedTwoScaleBackbone(nn.Module):
+    """The two-scale backbone with a batch normalization after every stage."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stage1 = nn.Sequential(nn.Conv2d(3, 8, kernel_size=4, stride=4), nn.BatchNorm2d(8))
+        self.stage2 = nn.Sequential(nn.Conv2d(8, 16, kernel_size=2, stride=2), nn.BatchNorm2d(16))
+
+    def forward(self, images: _Images) -> tuple[_FeatureMap, _FeatureMap]:
+        """Encode the images at two strides.
+
+        Args:
+            images: Camera images, the cameras folded into the batch.
+
+        Returns:
+            The 8-channel stride-4 map and the 16-channel stride-8 map.
+        """
+        stride4 = self.stage1(images)
+        return stride4, self.stage2(stride4)
+
+
+def _build_encoder_pair() -> tuple[MultiviewImageEncoder, MultiviewImageEncoder]:
+    """Build a plain and a checkpointed encoder in training mode sharing the same weights."""
+    torch.manual_seed(0)
+    plain = MultiviewImageEncoder(
+        _NormedTwoScaleBackbone(), _ProjectionNeck(), return_all_levels=True
+    )
+    checkpointed = MultiviewImageEncoder(
+        _NormedTwoScaleBackbone(),
+        _ProjectionNeck(),
+        return_all_levels=True,
+        activation_checkpointing=True,
+    )
+    checkpointed.load_state_dict(plain.state_dict())
+    return plain.train(), checkpointed.train()
+
+
+def _images() -> Float32[torch.Tensor, "batch_size num_cams 3 height width"]:
+    """Build a fixed batch of two samples of three 32 x 48 camera images."""
+    torch.manual_seed(1)
+    return torch.randn(2, 3, 3, 32, 48)
+
+
+def _loss(levels: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """Reduce the levels to a scalar that depends on every element, each weighted apart."""
+    return sum(
+        (level * torch.linspace(0.5, 1.5, level.numel()).view_as(level)).sum() for level in levels
+    )
 
 
 class TestMultiviewImageEncoder(unittest.TestCase):
@@ -197,6 +249,103 @@ class TestMultiviewImageEncoder(unittest.TestCase):
         prefixes = {key.split(".")[0] for key in encoder.state_dict()}
 
         self.assertEqual(prefixes, {"img_backbone", "img_neck"})
+
+
+class TestActivationCheckpointing(unittest.TestCase):
+    """The checkpointed backbone and neck: same results, less held, only when a backward follows."""
+
+    def test_outputs_and_gradients_match_the_plain_encoder(self) -> None:
+        """Test that checkpointing changes neither the features nor the gradients.
+
+        Input: a plain and a checkpointed encoder in training mode with the same weights, on the
+        same images, and one backward of a loss over every level.
+        Expected: the checkpoint drops activations and rebuilds them in the backward pass, so
+        every level and the gradient of every parameter equal those of the plain encoder.
+        Check: the levels are close, and every parameter has a gradient close to the plain one.
+        """
+        plain, checkpointed = _build_encoder_pair()
+
+        plain_levels = plain(_images())
+        checkpointed_levels = checkpointed(_images())
+        _loss(plain_levels).backward()
+        _loss(checkpointed_levels).backward()
+
+        self.assertEqual(len(checkpointed_levels), len(plain_levels))
+        for checkpointed_level, plain_level in zip(checkpointed_levels, plain_levels):
+            torch.testing.assert_close(checkpointed_level, plain_level)
+        plain_gradients = {name: param.grad for name, param in plain.named_parameters()}
+        for name, param in checkpointed.named_parameters():
+            self.assertIsNotNone(param.grad, name)
+            torch.testing.assert_close(param.grad, plain_gradients[name], msg=name)
+
+    def test_batch_norm_statistics_move_once_per_step(self) -> None:
+        """Test that the recomputation in the backward pass updates no running statistics.
+
+        Input: one training step of a plain and of a checkpointed encoder whose backbone holds
+        batch normalizations.
+        Expected: the backward pass runs the backbone a second time in training mode, which
+        must not count as a second batch.
+        Check: every buffer equals the one of the plain encoder and every batch count is 1.
+        """
+        plain, checkpointed = _build_encoder_pair()
+
+        _loss(plain(_images())).backward()
+        _loss(checkpointed(_images())).backward()
+
+        plain_buffers = dict(plain.named_buffers())
+        for name, buffer in checkpointed.named_buffers():
+            torch.testing.assert_close(buffer, plain_buffers[name], msg=name)
+        batch_counts = [
+            int(buffer) for name, buffer in checkpointed.named_buffers() if "num_batches" in name
+        ]
+        self.assertTrue(batch_counts)
+        self.assertEqual(set(batch_counts), {1})
+
+    def test_the_backbone_and_the_neck_are_one_segment_each(self) -> None:
+        """Test that a training forward checkpoints the backbone and then the neck.
+
+        Input: a training forward of a checkpointed encoder with the checkpoint helper spied on.
+        Expected: two segments, so the backward pass holds the activations of one at a time.
+        Check: the helper is called with the backbone, then with the neck.
+        """
+        _, checkpointed = _build_encoder_pair()
+
+        with patch.object(
+            multiview_image_encoder,
+            "checkpoint_block",
+            wraps=activation_checkpointing.checkpoint_block,
+        ) as checkpoint_call:
+            checkpointed(_images())
+
+        self.assertEqual(
+            [call.args[0] for call in checkpoint_call.call_args_list],
+            [checkpointed.img_backbone, checkpointed.img_neck],
+        )
+
+    def test_checkpoint_is_used_only_when_enabled_and_a_backward_follows(self) -> None:
+        """Test that the plain encoder, evaluation and a forward without gradients run directly.
+
+        Input: a training forward of the plain encoder, and of the checkpointed one an
+        evaluation forward, a training forward under ``no_grad`` and ``feature_size``.
+        Expected: nothing is recomputed without a backward pass, so none of them checkpoints.
+        Check: the checkpoint helper is never called.
+        """
+        plain, checkpointed = _build_encoder_pair()
+
+        with patch.object(
+            multiview_image_encoder,
+            "checkpoint_block",
+            wraps=activation_checkpointing.checkpoint_block,
+        ) as checkpoint_call:
+            plain(_images())
+            checkpointed.eval()
+            checkpointed(_images())
+            checkpointed.train()
+            with torch.no_grad():
+                checkpointed(_images())
+            checkpointed.feature_size((32, 48))
+
+        self.assertEqual(checkpoint_call.call_count, 0)
 
 
 class TestFeatureSize(unittest.TestCase):

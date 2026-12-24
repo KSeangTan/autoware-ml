@@ -110,6 +110,9 @@ model:
       out_channels: ${image_channels}
       num_outs: 4
     feature_strides: ${image_strides}
+    # Keeps the outputs of the image backbone and neck alone in training and runs the two again
+    # in the backward pass: less memory for the time of a second forward of the encoder.
+    activation_checkpointing: false
 
   # The experiments that train the auxiliary 2D head of the camera branch compose
   # focal2d_head.yaml.

@@ -44,6 +44,8 @@ The Sparse4D head starts from k-means anchors of the training boxes. The `Anchor
 
 The model trains in bf16 mixed precision. Positions, keypoints, sampling weights, matching costs, losses and every head output stay in fp32 under autocast, so far objects keep their metric resolution.
 
+The camera branch can checkpoint its activations: `model.camera_network.activation_checkpointing=true` makes the image encoder keep only the outputs of the backbone and of the neck in the forward pass and run the two again in the backward pass. The activations of the images are then not held while the head runs, at the price of a second forward of the encoder in every training step. It is off by default and has no effect in evaluation or export.
+
 ## Deployment
 
 The `lidar_encoder` and `seg3d_head` graphs are the PTv3 encoder and segmentation head graphs under the Sparse4D names, see [PointTransformerV3](ptv3.md#split-export-module-contract). The other graphs are:
