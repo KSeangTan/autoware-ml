@@ -33,6 +33,7 @@ from autoware_ml.databases.schemas.dataset_schemas import DatasetRecord
 from autoware_ml.databases.nuscenes.nuscenes_records_generator import (
     MAX_SWEEPS,
     NuScenesRecordsGenerator,
+    RECORD_COORDINATE_SYSTEMS,
 )
 from autoware_ml.databases.nuscenes.nuscenes_scenarios import NuScenesScenarios
 from autoware_ml.databases.box3d_pipelines.box3d_pipeline import Box3DPipeline
@@ -53,7 +54,7 @@ class NuScenesRecordsGeneratorWorkerParams:
       scenario_data: Scenario data.
       lidar_pointcloud_num_features: Number of features in the lidar pointcloud.
       box3d_pipelines: List of box 3D pipelines to process the box 3D annotations.
-      box3d_coordinate: Frame of the records.
+      box3d_coordinate: Frame of the parquet.
     """
 
     database_root_path: str
@@ -118,16 +119,24 @@ class NuScenesDataset(BaseDatabase):
           lidar_intensity_scale: Intensity value of the strongest return in the stored point
             clouds.
           box3d_coordinate: Frame the records keep their boxes, camera projections and frame
-            pose in: ``LIDAR_COMMON`` for the sensor frame of LIDAR_TOP, ``EGO`` for the ego
-            frame, as the T4 databases store theirs. See ``NuScenesRecordsGenerator``.
+            pose in: ``LIDAR_FORWARD`` for the sensor frame of LIDAR_TOP turned to x forward,
+            ``EGO`` for the ego frame, as the T4 databases store theirs. See
+            ``NuScenesRecordsGenerator``.
 
         Raises:
           TypeError: If the frame is not a member of ``CoordinateSystem``. A plain string is
             rejected too, so a config has to build the member.
+          ValueError: If the records cannot be kept in the given frame.
         """
         if not isinstance(box3d_coordinate, CoordinateSystem):
             raise TypeError(
                 f"box3d_coordinate must be a CoordinateSystem, got {box3d_coordinate!r}."
+            )
+        if box3d_coordinate not in RECORD_COORDINATE_SYSTEMS:
+            raise ValueError(
+                f"The nuScenes records are kept in one of "
+                f"{[coordinate.name for coordinate in RECORD_COORDINATE_SYSTEMS]}, "
+                f"got {box3d_coordinate!r}."
             )
 
         logger.info("Initializing NuScenes dataset...")

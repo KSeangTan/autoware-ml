@@ -318,7 +318,7 @@ class TestNuScenesDatabaseHash(unittest.TestCase):
         root_path: str = "/data/nuscenes",
         cache_path: str | None = None,
         lidar_pointcloud_num_features: int = 5,
-        box3d_coordinate: CoordinateSystem | str = CoordinateSystem.LIDAR_COMMON,
+        box3d_coordinate: CoordinateSystem | str = CoordinateSystem.LIDAR_FORWARD,
     ) -> NuScenesDataset:
         """Build a NuScenesDataset without scenarios, which need the devkit tables."""
         return NuScenesDataset(
@@ -339,16 +339,16 @@ class TestNuScenesDatabaseHash(unittest.TestCase):
         """
         Input: two nuScenes databases alike but for the frame they keep their records in.
         Expected: their hashes differ, so records in the ego frame are never read from the
-        cache of records in the sensor frame.
+        cache of records in the forward frame of the lidar.
         """
         self.assertNotEqual(
-            self._build_database().database_hash,
+            self._build_database(box3d_coordinate=CoordinateSystem.LIDAR_FORWARD).database_hash,
             self._build_database(box3d_coordinate=CoordinateSystem.EGO).database_hash,
         )
 
     def test_rejects_a_frame_that_is_not_an_enum_member(self) -> None:
         """
-        Input: the frame of the records given as the plain string a config would hold.
+        Input: the frame of the parquet given as the plain string a config would hold.
         Expected: the database raises, so a config has to build the enum member.
         """
         with self.assertRaisesRegex(TypeError, "must be a CoordinateSystem"):
