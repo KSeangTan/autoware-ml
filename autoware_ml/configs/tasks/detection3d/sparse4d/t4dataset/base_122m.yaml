@@ -43,11 +43,11 @@ temporal_metric_suites:
   - _target_: autoware_ml.metrics.tracking3d.suite.TrackingMetricSuite
     components:
       - _target_: autoware_ml.metrics.tracking3d.mota.Mota
-        stages: [test]
+        stages: [val, test]
       - _target_: autoware_ml.metrics.tracking3d.idf1.Idf1
-        stages: [test]
+        stages: [val, test]
       - _target_: autoware_ml.metrics.tracking3d.hota.Hota
-        stages: [test]
+        stages: [val, test]
     class_names: ${taxonomy.detection3d.class_names}
     # A track counts from the score that starts it at inference
     score_threshold: ${track_birth_score}
