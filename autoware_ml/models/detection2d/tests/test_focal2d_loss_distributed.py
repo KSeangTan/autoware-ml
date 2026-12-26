@@ -82,7 +82,7 @@ def _head_loss(
         The sum of the five losses of the batch.
     """
     images = [_image(box_counts[rank], seed=90 + rank) for rank in ranks]
-    outputs = forward(torch.cat([features for features, _, _ in images]), 96, 160)
+    outputs = forward([torch.cat([features for features, _, _ in images])], 96, 160)
     max_num_boxes = max(boxes.shape[0] for _, boxes, _ in images)
     rows = torch.zeros(len(images), 1, max_num_boxes, 6)
     labels = torch.full((len(images), 1, max_num_boxes), -1, dtype=torch.int32)
@@ -108,7 +108,7 @@ def _build_head() -> FocalHead2D:
         The head, with the same parameters on every call.
     """
     torch.manual_seed(0)
-    return FocalHead2D(class_names=_CLASS_NAMES, in_channels=32, embed_dims=32, stride=16)
+    return FocalHead2D(class_names=_CLASS_NAMES, in_channels=32, embed_dims=32, strides=[16])
 
 
 def _whole_batch_gradients(box_counts: tuple[int, ...]) -> list[Float32[torch.Tensor, "*shape"]]:

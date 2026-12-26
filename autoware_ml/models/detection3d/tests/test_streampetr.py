@@ -1411,7 +1411,7 @@ def _build_focal_head(class_names: Sequence[str] = CLASS_NAMES) -> FocalHead2D:
     Returns:
         The 2D head.
     """
-    return FocalHead2D(class_names=class_names, in_channels=128, embed_dims=32, stride=8)
+    return FocalHead2D(class_names=class_names, in_channels=128, embed_dims=32, strides=[8])
 
 
 def _with_2d_boxes(batch_inputs: ModelBatchInputs) -> ModelBatchInputs:
@@ -1673,8 +1673,7 @@ class TestStreamPETRAuxiliary2DHead(unittest.TestCase):
         outputs = model(batch_inputs)
         losses = model.compute_metrics(batch_inputs, outputs)
 
-        auxiliary = outputs.detection3d().streampetr_head().auxiliary_2d
-        self.assertIsNotNone(auxiliary)
+        (auxiliary,) = outputs.detection3d().streampetr_head().auxiliary_2d
         self.assertEqual(auxiliary.cls_scores.shape[0], 2 * NUM_CAMS)
         for key in AUXILIARY_2D_LOSS_KEYS:
             self.assertTrue(torch.isfinite(losses[key]), key)

@@ -83,11 +83,11 @@ def _camera_network(strides: tuple[int, ...] = IMAGE_STRIDES) -> Sparse4DCamera:
 
 
 def _focal_head(
-    stride: int = 8, class_names: tuple[str, ...] = ("car", "pedestrian")
+    strides: tuple[int, ...] = (8,), class_names: tuple[str, ...] = ("car", "pedestrian")
 ) -> FocalHead2D:
-    """A small auxiliary 2D head over one map of the stub camera branch."""
+    """A small auxiliary 2D head over maps of the stub camera branch."""
     return FocalHead2D(
-        class_names=class_names, in_channels=IMAGE_CHANNELS, embed_dims=32, stride=stride
+        class_names=class_names, in_channels=IMAGE_CHANNELS, embed_dims=32, strides=strides
     )
 
 
@@ -275,7 +275,7 @@ class TestSparse4DDetectionModel(unittest.TestCase):
         metrics = model.compute_metrics(batch, outputs)
         metrics["loss"].backward()
 
-        auxiliary_2d = outputs.detection3d().sparse4d_head().auxiliary_2d
+        (auxiliary_2d,) = outputs.detection3d().sparse4d_head().auxiliary_2d
         # Both cameras of the frame, every token of the 2 x 4 map at stride 8
         self.assertEqual(tuple(auxiliary_2d.cls_scores.shape), (2, 8, 2))
         self.assertLessEqual(AUXILIARY_2D_LOSSES, set(metrics))
@@ -283,6 +283,26 @@ class TestSparse4DDetectionModel(unittest.TestCase):
             self.assertTrue(torch.isfinite(metrics[name]), name)
         self.assertGreater(float(metrics["loss_bbox2d"]), 0.0)
         self.assertEqual(_parameters_without_gradient(model), [])
+
+    def test_auxiliary_2d_head_reads_the_map_of_each_of_its_strides(self) -> None:
+        """
+        Input: a training frame with one 2D box in the front camera and the auxiliary head on
+          the stride 8 and stride 4 maps, in that order.
+        Expected: 2D predictions for every token of both cameras on the 2 x 4 map and then on
+          the 4 x 8 map, and finite 2D losses.
+        """
+        model = _detector(_focal_head(strides=(8, 4))).train()
+        batch = _with_2d_boxes(_frame())
+
+        outputs = model(batch)
+        metrics = model.compute_metrics(batch, outputs)
+
+        auxiliary_2d = outputs.detection3d().sparse4d_head().auxiliary_2d
+        self.assertEqual(
+            [tuple(level.cls_scores.shape) for level in auxiliary_2d], [(2, 8, 2), (2, 32, 2)]
+        )
+        for name in AUXILIARY_2D_LOSSES:
+            self.assertTrue(torch.isfinite(metrics[name]), name)
 
     def test_auxiliary_2d_head_adds_its_losses_to_the_total(self) -> None:
         """
@@ -363,8 +383,8 @@ class TestSparse4DDetectionModel(unittest.TestCase):
         """
         with self.assertRaisesRegex(ValueError, "samples the image strides"):
             _detector(camera_network=_camera_network((8, 16)))
-        with self.assertRaisesRegex(ValueError, "one of the strides"):
-            _detector(_focal_head(stride=16))
+        with self.assertRaisesRegex(ValueError, "strides of the camera branch"):
+            _detector(_focal_head(strides=(8, 16)))
         with self.assertRaisesRegex(ValueError, "classes of bbox_head"):
             _detector(_focal_head(class_names=("car",)))
 

@@ -91,8 +91,8 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             bbox_head: Sparse4D query head with the image settings of a camera head.
             log_dict_configs: Logging configuration for training and validation.
             auxiliary_2d_head: Optional auxiliary 2D head that supervises the image features in
-                training, on the map of the camera branch at its stride; inference never runs
-                it. Its classes are those of ``bbox_head``, in the same order.
+                training, on the maps of the camera branch at its strides; inference never
+                runs it. Its classes are those of ``bbox_head``, in the same order.
             optimizer: Optimizer factory.
             scheduler: Scheduler factory.
             optimizer_group_overrides: Optimizer overrides keyed by the path of a module of
@@ -123,10 +123,10 @@ class Sparse4DDetectionModel(ModuleBaseModel):
                 f"the head samples the image strides {sampled}."
             )
         if auxiliary_2d_head is not None:
-            if auxiliary_2d_head.stride not in camera_network.feature_strides:
+            if not set(auxiliary_2d_head.strides) <= set(camera_network.feature_strides):
                 raise ValueError(
-                    f"auxiliary_2d_head.stride must be one of the strides of the camera branch "
-                    f"{camera_network.feature_strides}, got {auxiliary_2d_head.stride}."
+                    f"auxiliary_2d_head.strides must be strides of the camera branch "
+                    f"{camera_network.feature_strides}, got {auxiliary_2d_head.strides}."
                 )
             # The 2D labels are the labels of the projected 3D boxes, so the logits of the 2D
             # head follow the classes of the 3D head.
@@ -248,20 +248,23 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             time_offsets=self._image_time_offsets(multi_task_batch_inputs, frame_meta),
         )
 
-    def _auxiliary_2d_outputs(self, image_features: ImageFeatures) -> FocalHead2DOutputs:
-        """Run the auxiliary 2D head on the map of the image pyramid at its stride.
+    def _auxiliary_2d_outputs(
+        self, image_features: ImageFeatures
+    ) -> tuple[FocalHead2DOutputs, ...]:
+        """Run the auxiliary 2D head on the maps of the image pyramid at its strides.
 
         Args:
             image_features: Image pyramid of the camera branch.
 
         Returns:
-            The dense 2D predictions of every image of the batch.
+            The dense 2D predictions of every image of the batch, one per stride of the head.
         """
-        level = image_features.strides.index(self.auxiliary_2d_head.stride)
+        levels = [
+            image_features.levels[image_features.strides.index(stride)]
+            for stride in self.auxiliary_2d_head.strides
+        ]
         image_height, image_width = image_features.image_size
-        return self.auxiliary_2d_head(
-            image_features.levels[level], image_height=image_height, image_width=image_width
-        )
+        return self.auxiliary_2d_head(levels, image_height=image_height, image_width=image_width)
 
     @staticmethod
     def _image_time_offsets(

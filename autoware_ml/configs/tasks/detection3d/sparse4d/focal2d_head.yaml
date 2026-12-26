@@ -1,8 +1,12 @@
 # @package model.auxiliary_2d_head
 # Auxiliary 2D head of the camera branch of Sparse4D, composed after base.yaml. It trains the
-# image features on the 2D boxes of every camera and never runs in inference. The head reads one
-# map of the image neck, the one at `stride`, which must be one of `image_strides`, and the
-# images must be a multiple of it.
+# image features on the 2D boxes of every camera and never runs in inference. The head reads the
+# maps of the image neck at `strides`, each of which must be one of `image_strides`, and the
+# images must be a multiple of each. Every map is matched on its own to the boxes of at least its
+# `min_box_sizes` entry, the square root of the box area in pixels (null trains every map on every
+# box), and the losses are divided by the positives of all the maps. The convs are shared by the
+# maps, so the box distances and center offsets of a map are scaled by its stride over the largest
+# one: with [8, 16, 32] an edge predicted at stride 8 is at most a quarter of the image away.
 #
 # The training transforms of the experiment have to project the 3D boxes into the cameras with
 # autoware_ml.transforms.camera.annotations2d.LoadAnnotations2DFromBoxes3D, after the image and
@@ -13,7 +17,8 @@ _target_: autoware_ml.models.detection2d.heads.focal2d.FocalHead2D
 class_names: ${taxonomy.detection3d.class_names}
 in_channels: ${image_channels}
 embed_dims: 256
-stride: 16
+strides: [16]
+min_box_sizes: null
 loss_cls_weight: 2.0
 loss_bbox_weight: 5.0
 loss_iou_weight: 2.0

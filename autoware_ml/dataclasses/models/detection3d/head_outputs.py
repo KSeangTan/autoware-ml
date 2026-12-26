@@ -331,8 +331,9 @@ class Sparse4DHeadOutputs(BaseModel):
       observed: Per sample mask of the ground truth boxes whose instance was observed in the
         stream so far, the boxes the loss supervises. None when the head got no ground truth.
       auxiliary_2d: Outputs of the auxiliary 2D head that supervises the image features of a
-        camera model in training, over every image of the batch. None when the model has no
-        such head or does not train. ``select_samples`` leaves them out.
+        camera model in training, over every image of the batch, one per neck map the head
+        reads. None when the model has no such head or does not train. ``select_samples``
+        leaves them out.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -344,7 +345,7 @@ class Sparse4DHeadOutputs(BaseModel):
     instance_feature: Float[torch.Tensor, "batch_size num_queries embed_dims"]
     denoising: Sparse4DDenoisingOutputs | None
     observed: list[Bool[torch.Tensor, " _num_gt_boxes"]] | None
-    auxiliary_2d: FocalHead2DOutputs | None = None
+    auxiliary_2d: tuple[FocalHead2DOutputs, ...] | None = None
 
     @model_validator(mode="after")
     def _check_layers_and_queries(self) -> Sparse4DHeadOutputs:
@@ -471,7 +472,8 @@ class StreamPETRHeadOutputs(BaseModel):
       denoising: Outputs of the denoising queries, None outside training or when the batch
         carries no box.
       auxiliary_2d: Outputs of the auxiliary 2D head that supervises the image features in
-        training, None when the model has no such head or does not train.
+        training, one per neck map the head reads. None when the model has no such head or
+        does not train.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -479,7 +481,7 @@ class StreamPETRHeadOutputs(BaseModel):
     all_cls_scores: Float[torch.Tensor, "num_layers batch_size num_queries num_classes"]
     all_bbox_preds: Float[torch.Tensor, "num_layers batch_size num_queries 10"]
     denoising: StreamPETRDenoisingOutputs | None
-    auxiliary_2d: FocalHead2DOutputs | None = None
+    auxiliary_2d: tuple[FocalHead2DOutputs, ...] | None = None
 
     @model_validator(mode="after")
     def _check_layers_samples_and_queries(self) -> StreamPETRHeadOutputs:

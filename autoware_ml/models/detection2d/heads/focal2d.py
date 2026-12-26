@@ -15,8 +15,8 @@
 """Auxiliary 2D detection head of the camera 3D detectors.
 
 The head predicts a class, the distances to the four box edges, a projected 3D center and a
-center heatmap logit per class for every token of every camera's neck feature map. Its five
-losses train the image features; inference never runs it. The ground truth is the projection of
+center heatmap logit per class for every token of every camera's neck feature maps, one map
+per stride it reads. Its five losses train the image features; inference never runs it. The ground truth is the projection of
 the 3D boxes onto every camera
 (:class:`~autoware_ml.transforms.camera.annotations2d.LoadAnnotations2DFromBoxes3D`).
 """
@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from jaxtyping import Bool, Float, Float32, Int64
 import torch
@@ -89,6 +89,12 @@ class FocalHead2D(nn.Module):
     heatmap has one channel per class with a Gaussian around the projected 3D center of every
     box, so the classes a sample does not annotate can be left out of it like out of the
     classification.
+
+    The towers and the prediction convs are shared by the maps of every stride, and the box
+    distances and center offsets are scaled by the stride of the map over the largest one.
+    Every map is matched on its own to the boxes of at least its minimum size, so a box trains
+    every map that resolves it. Each loss is summed over the maps and divided by the positives
+    of all of them, so every matched token weighs the same whatever its map.
     """
 
     def __init__(
@@ -96,7 +102,8 @@ class FocalHead2D(nn.Module):
         class_names: Sequence[str],
         in_channels: int = 256,
         embed_dims: int = 256,
-        stride: int = 16,
+        strides: Sequence[int] = (16,),
+        min_box_sizes: Sequence[float] | None = None,
         assigner: HungarianAssigner2D = HungarianAssigner2D(),
         loss_cls_weight: float = 2.0,
         loss_bbox_weight: float = 5.0,
@@ -111,7 +118,13 @@ class FocalHead2D(nn.Module):
                 of classification channels.
             in_channels: Neck feature channels.
             embed_dims: Hidden channels of the shared conv towers.
-            stride: Feature-map stride relative to the image, which must be a multiple of it.
+            strides: Stride relative to the image of every neck map the head reads, in the
+                order the maps are given. The image must be a multiple of each. A box edge
+                predicted on a map is at most its stride over the largest one, as a fraction of
+                the image, away from its token.
+            min_box_sizes: Smallest box every map of ``strides`` trains on, as the square root
+                of the area of the box clipped to the image, in pixels. A map takes a smaller
+                box for background. None trains every map on every box.
             assigner: Hungarian assigner for proposal-target matching; the default matches
                 with the reference cost weights.
             loss_cls_weight: Quality-focal classification loss weight.
@@ -121,14 +134,26 @@ class FocalHead2D(nn.Module):
             loss_heatmap_weight: Gaussian center heatmap loss weight.
 
         Raises:
-            ValueError: If ``embed_dims`` is not a multiple of the 32 GroupNorm groups.
+            ValueError: If ``embed_dims`` is not a multiple of the 32 GroupNorm groups, or if
+                ``strides`` is empty or repeats a stride, or if ``min_box_sizes`` is not one
+                non-negative size per stride.
         """
         super().__init__()
         if embed_dims % 32 != 0:
             raise ValueError(f"embed_dims must be a multiple of 32 (GroupNorm), got {embed_dims}.")
+        if len(strides) == 0 or len(set(strides)) != len(strides):
+            raise ValueError(f"strides must list at least one stride, each once, got {strides}.")
+        if min_box_sizes is None:
+            min_box_sizes = [0.0] * len(strides)
+        if len(min_box_sizes) != len(strides) or any(size < 0 for size in min_box_sizes):
+            raise ValueError(
+                f"min_box_sizes must be one non-negative size per stride of {strides}, got "
+                f"{min_box_sizes}."
+            )
         self.class_names = list(class_names)
         self.num_classes = len(self.class_names)
-        self.stride = stride
+        self.strides = tuple(strides)
+        self.min_box_sizes = tuple(min_box_sizes)
         self.assigner = assigner
 
         self.shared_cls = nn.Sequential(
@@ -161,14 +186,47 @@ class FocalHead2D(nn.Module):
 
     def forward(
         self,
+        img_features: Sequence[Float[torch.Tensor, "batch_size num_cams channels height width"]],
+        image_height: int,
+        image_width: int,
+    ) -> tuple[FocalHead2DOutputs, ...]:
+        """Predict dense 2D outputs for every camera on the neck map of every stride.
+
+        Args:
+            img_features: Neck features ``(batch, num_cams, C, H, W)`` of every stride of
+                ``strides``, in that order.
+            image_height: Image height in pixels.
+            image_width: Image width in pixels.
+
+        Returns:
+            The dense predictions of every map, in the order of ``strides``.
+
+        Raises:
+            ValueError: If the maps are not one per stride, or if the token grid of a map times
+                its stride is not the image size, so the stride is not the neck's, the image
+                sides are swapped or the image is not a multiple of the stride.
+        """
+        if len(img_features) != len(self.strides):
+            raise ValueError(
+                f"The head reads one map per stride of {self.strides}, got {len(img_features)}."
+            )
+        return tuple(
+            self._forward_level(features, stride, image_height, image_width)
+            for features, stride in zip(img_features, self.strides, strict=True)
+        )
+
+    def _forward_level(
+        self,
         img_features: Float[torch.Tensor, "batch_size num_cams channels height width"],
+        stride: int,
         image_height: int,
         image_width: int,
     ) -> FocalHead2DOutputs:
-        """Predict dense 2D outputs for every camera.
+        """Predict dense 2D outputs for every camera on the neck map of one stride.
 
         Args:
             img_features: Neck features ``(batch, num_cams, C, H, W)``.
+            stride: Stride of the map relative to the image.
             image_height: Image height in pixels.
             image_width: Image width in pixels.
 
@@ -177,18 +235,13 @@ class FocalHead2D(nn.Module):
             with the token grid and the image size.
 
         Raises:
-            ValueError: If the token grid times the stride is not the image size, so the stride
-                is not the neck's, the image sides are swapped or the image is not a multiple of
-                the stride.
+            ValueError: If the token grid times the stride is not the image size.
         """
-        batch_size, num_cams, _, feature_height, feature_width = img_features.shape
-        if (feature_height * self.stride, feature_width * self.stride) != (
-            image_height,
-            image_width,
-        ):
+        feature_height, feature_width = img_features.shape[-2:]
+        if (feature_height * stride, feature_width * stride) != (image_height, image_width):
             raise ValueError(
-                f"The {feature_height} x {feature_width} token grid at stride {self.stride} "
-                f"covers {feature_height * self.stride} x {feature_width * self.stride} px but "
+                f"The {feature_height} x {feature_width} token grid at stride {stride} "
+                f"covers {feature_height * stride} x {feature_width * stride} px but "
                 f"the image is {image_height} x {image_width}; the stride must be the neck's "
                 "and the image a multiple of it."
             )
@@ -203,12 +256,20 @@ class FocalHead2D(nn.Module):
         )
 
         reg_feat = self.shared_reg(x)
-        bbox_distances = self.bbox(reg_feat).permute(0, 2, 3, 1).contiguous().sigmoid()
-        center_offset = self.center2d(reg_feat).permute(0, 2, 3, 1).contiguous()
+        # The convs are shared by the maps and see tokens, not pixels: an object of 4 tokens looks
+        # the same at strides 8 and 16 but is twice as large in the image at 16. The box distances
+        # and the center offset are relative to the image, so without this factor the same features
+        # would need another output on every map. Dividing by the largest stride keeps the factor
+        # at most 1, so the initial boxes do not outgrow the image, where the clamp of the decoding
+        # stops their gradient, and makes it 1 for a head of one stride. An edge is at most this
+        # fraction of the image away from its token.
+        stride_scale = stride / max(self.strides)
+        bbox_distances = (
+            self.bbox(reg_feat).permute(0, 2, 3, 1).contiguous().sigmoid() * stride_scale
+        )
+        center_offset = self.center2d(reg_feat).permute(0, 2, 3, 1).contiguous() * stride_scale
 
-        locations = self._token_locations(
-            feature_height, feature_width, image_height, image_width
-        ).unsqueeze(0)
+        locations = self._token_locations(stride, image_height, image_width).unsqueeze(0)
         bbox_preds = self._decode_bbox_distances(locations, bbox_distances).view(x.shape[0], -1, 4)
         pred_centers2d = self._decode_center_offset(locations, center_offset).view(
             x.shape[0], -1, 2
@@ -228,16 +289,14 @@ class FocalHead2D(nn.Module):
 
     def _token_locations(
         self,
-        feature_height: int,
-        feature_width: int,
+        stride: int,
         image_height: int,
         image_width: int,
     ) -> Float32[torch.Tensor, "feature_height feature_width 2"]:
         """Build the normalized pixel center of every token on the device of the head.
 
         Args:
-            feature_height: Rows of the token grid.
-            feature_width: Columns of the token grid.
+            stride: Stride of the token grid relative to the image.
             image_height: Image height in pixels.
             image_width: Image width in pixels.
 
@@ -246,12 +305,12 @@ class FocalHead2D(nn.Module):
         """
         device = self.cls.weight.device
         shifts_x = (
-            torch.arange(0, image_width, step=self.stride, dtype=torch.float32, device=device)
-            + self.stride // 2
+            torch.arange(0, image_width, step=stride, dtype=torch.float32, device=device)
+            + stride // 2
         ) / image_width
         shifts_y = (
-            torch.arange(0, image_height, step=self.stride, dtype=torch.float32, device=device)
-            + self.stride // 2
+            torch.arange(0, image_height, step=stride, dtype=torch.float32, device=device)
+            + stride // 2
         ) / image_height
         shift_y, shift_x = torch.meshgrid(shifts_y, shifts_x, indexing="ij")
         return torch.stack((shift_x, shift_y), dim=-1)
@@ -300,15 +359,16 @@ class FocalHead2D(nn.Module):
 
     def loss(
         self,
-        outputs: FocalHead2DOutputs,
+        outputs: Sequence[FocalHead2DOutputs],
         gt_detections_2d: Detection2DGTBatch,
         padding_mask: Bool[torch.Tensor, " batch_size"],
         gt_annotated_class_masks: Bool[torch.Tensor, "batch_size num_classes"] | None = None,
     ) -> dict[str, Float[torch.Tensor, ""]]:
-        """Compute the five auxiliary 2D losses.
+        """Compute the five auxiliary 2D losses over the maps of the head.
 
         Args:
-            outputs: Dense 2D predictions of the head.
+            outputs: Dense 2D predictions of the head on the map of every stride of
+                ``strides``, in that order.
             gt_detections_2d: The collated 2D boxes of every camera of every sample, padded
                 per camera, in pixels of the images the predictions are normalized by.
             padding_mask: Flags the padding samples of a streaming batch (see
@@ -325,9 +385,14 @@ class FocalHead2D(nn.Module):
             Loss dictionary with ``loss_*2d`` keys.
 
         Raises:
-            ValueError: If a box or center is not finite or lies outside the image.
+            ValueError: If the predictions are not one per stride, or if a box or center is not
+                finite or lies outside the image.
         """
-        num_images = outputs.cls_scores.shape[0]
+        if len(outputs) != len(self.strides):
+            raise ValueError(
+                f"The head predicts on one map per stride of {self.strides}, got {len(outputs)}."
+            )
+        num_images = outputs[0].cls_scores.shape[0]
         num_cams = num_images // padding_mask.shape[0]
         real_samples = ~padding_mask.view(-1, 1)
         gt_annotated_class_masks = (
@@ -335,20 +400,91 @@ class FocalHead2D(nn.Module):
             if gt_annotated_class_masks is None
             else gt_annotated_class_masks & real_samples
         )
+        # Every map predicts for the same images, so the ground truth is laid out once.
         ground_truth = self._flatten_ground_truth(
-            outputs, gt_detections_2d, padding_mask.repeat_interleave(num_cams)
+            outputs[0], gt_detections_2d, padding_mask.repeat_interleave(num_cams)
         )
-        targets = self._build_targets(outputs, ground_truth)
-        heatmap_targets = self._build_heatmaps(
-            ground_truth, outputs.feature_height, outputs.feature_width
+        level_ground_truths = [
+            self._drop_small_boxes(ground_truth, min_box_size)
+            for min_box_size in self.min_box_sizes
+        ]
+        level_targets = [
+            self._build_targets(level, level_ground_truth)
+            for level, level_ground_truth in zip(outputs, level_ground_truths, strict=True)
+        ]
+        # The positive count of the step over every map, averaged over the ranks and floored on
+        # its sum (see reduce_mean_count); evaluation averages no gradient, so it uses the count
+        # of the rank.
+        local_pos = torch.tensor(
+            float(sum(targets.num_pos for targets in level_targets)),
+            device=outputs[0].cls_scores.device,
         )
-        # The positive count of the step, averaged over the ranks and floored on its sum (see
-        # reduce_mean_count); evaluation averages no gradient, so it uses the count of the rank.
-        local_pos = torch.tensor(float(targets.num_pos), device=outputs.cls_scores.device)
         num_total_pos = (
             reduce_mean_count(local_pos) if self.training else local_pos.clamp(min=1.0)
         ).item()
+        level_losses = [
+            self._level_losses(
+                level,
+                stride,
+                level_ground_truth,
+                targets,
+                gt_annotated_class_masks,
+                num_cams,
+                num_total_pos,
+            )
+            for level, stride, level_ground_truth, targets in zip(
+                outputs, self.strides, level_ground_truths, level_targets, strict=True
+            )
+        ]
+        return {key: sum(losses[key] for losses in level_losses) for key in level_losses[0]}
 
+    @staticmethod
+    def _drop_small_boxes(ground_truth: _GroundTruth2D, min_box_size: float) -> _GroundTruth2D:
+        """Turn the boxes below a minimum size into padding.
+
+        Args:
+            ground_truth: Padded ground truth of every image.
+            min_box_size: Smallest square root of a box area kept, in pixels.
+
+        Returns:
+            The ground truth with the smaller boxes masked out, every box keeping its column.
+        """
+        sides = ground_truth.bboxes[..., 2:] - ground_truth.bboxes[..., :2]
+        valid_masks = ground_truth.valid_masks & (sides.prod(dim=-1) >= min_box_size**2)
+        return replace(
+            ground_truth,
+            labels=ground_truth.labels.masked_fill(~valid_masks, -1),
+            valid_masks=valid_masks,
+        )
+
+    def _level_losses(
+        self,
+        outputs: FocalHead2DOutputs,
+        stride: int,
+        ground_truth: _GroundTruth2D,
+        targets: _Targets2D,
+        gt_annotated_class_masks: Bool[torch.Tensor, "batch_size num_classes"],
+        num_cams: int,
+        num_total_pos: float,
+    ) -> dict[str, Float[torch.Tensor, ""]]:
+        """Compute the five auxiliary 2D losses of the map of one stride.
+
+        Args:
+            outputs: Dense 2D predictions of the head on the map.
+            stride: Stride of the map relative to the image.
+            ground_truth: Padded ground truth of every image the map trains on.
+            targets: Targets of every token of the map.
+            gt_annotated_class_masks: True where a class is annotated in a sample, False on
+                every class of a padding sample.
+            num_cams: Images per sample.
+            num_total_pos: Positive count over every map the losses are divided by.
+
+        Returns:
+            Loss dictionary with ``loss_*2d`` keys.
+        """
+        heatmap_targets = self._build_heatmaps(
+            ground_truth, stride, outputs.feature_height, outputs.feature_width
+        )
         box_losses, iou_scores = self._box_losses(outputs, targets, num_total_pos)
         losses = self._classification_losses(
             outputs,
@@ -467,6 +603,7 @@ class FocalHead2D(nn.Module):
     def _build_heatmaps(
         self,
         ground_truth: _GroundTruth2D,
+        stride: int,
         feature_height: int,
         feature_width: int,
     ) -> Float32[torch.Tensor, "num_images num_tokens num_classes"]:
@@ -479,6 +616,7 @@ class FocalHead2D(nn.Module):
 
         Args:
             ground_truth: Padded ground truth of every image.
+            stride: Stride of the token grid relative to the image.
             feature_height: Rows of the token grid.
             feature_width: Columns of the token grid.
 
@@ -498,9 +636,9 @@ class FocalHead2D(nn.Module):
             ],
             dim=-1,
         )
-        radii = torch.ceil(edge_distances.amin(dim=-1) / self.stride).clamp(min=1.0).int()
+        radii = torch.ceil(edge_distances.amin(dim=-1) / stride).clamp(min=1.0).int()
         grid_max = torch.tensor([feature_width - 1, feature_height - 1], device=device)
-        cells = torch.minimum((ground_truth.centers / self.stride).long(), grid_max)
+        cells = torch.minimum((ground_truth.centers / stride).long(), grid_max)
         heatmaps = create_gaussian_heatmaps(
             feature_width,
             feature_height,

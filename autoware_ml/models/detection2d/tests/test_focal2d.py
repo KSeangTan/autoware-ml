@@ -42,7 +42,19 @@ class TestFocalHead2D(unittest.TestCase):
     def setUp(self) -> None:
         """Build a small head of 32 hidden channels at stride 16, seeded."""
         torch.manual_seed(0)
-        self.head = FocalHead2D(class_names=CLASS_NAMES, in_channels=32, embed_dims=32, stride=16)
+        self.head = FocalHead2D(
+            class_names=CLASS_NAMES, in_channels=32, embed_dims=32, strides=[16]
+        )
+
+    def _forward(
+        self,
+        features: Float32[torch.Tensor, "batch_size num_cams channels height width"],
+        image_height: int,
+        image_width: int,
+    ) -> FocalHead2DOutputs:
+        """The predictions of the head on its one map, the stride 16 one."""
+        (outputs,) = self.head([features], image_height, image_width)
+        return outputs
 
     def _masks(self, status: list[bool]) -> Bool[torch.Tensor, "batch_size num_classes"]:
         """Annotated class masks from the traffic-cone and barrier status of every sample."""
@@ -69,7 +81,7 @@ class TestFocalHead2D(unittest.TestCase):
         images = [(box, label, center), (box[:0], label[:0], center[:0])]
         images = images[:1] + images[1:] * (num_cams - 1)
         return self.head.loss(
-            outputs,
+            [outputs],
             self._batch(images * batch_size, batch_size),
             padding_mask=torch.tensor(padding),
             gt_annotated_class_masks=masks,
@@ -125,13 +137,13 @@ class TestFocalHead2D(unittest.TestCase):
         centers: list[Float32[torch.Tensor, "num_boxes 2"]],
     ) -> Float32[torch.Tensor, "num_images num_classes feature_height feature_width"]:
         """The heatmaps of the given images on the 6 x 10 grid, one channel per class."""
-        outputs = self.head(torch.randn(1, 1, 32, 6, 10), IMAGE_HEIGHT, IMAGE_WIDTH)
+        outputs = self._forward(torch.randn(1, 1, 32, 6, 10), IMAGE_HEIGHT, IMAGE_WIDTH)
         ground_truth = self.head._flatten_ground_truth(
             outputs,
             self._batch(list(zip(boxes, labels, centers))),
             torch.zeros(len(boxes), dtype=torch.bool),
         )
-        heatmaps = self.head._build_heatmaps(ground_truth, FEATURE_HEIGHT, FEATURE_WIDTH)
+        heatmaps = self.head._build_heatmaps(ground_truth, 16, FEATURE_HEIGHT, FEATURE_WIDTH)
         return heatmaps.transpose(1, 2).reshape(len(boxes), -1, FEATURE_HEIGHT, FEATURE_WIDTH)
 
     def test_forward_predicts_every_token_of_every_image(self) -> None:
@@ -144,7 +156,7 @@ class TestFocalHead2D(unittest.TestCase):
         keeps the token grid and the image size the boxes and centers are normalized by.
         Check: the output shapes, the token grid and the image size.
         """
-        outputs = self.head(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
 
         self.assertEqual(outputs.cls_scores.shape, (4, 60, 7))
         self.assertEqual(outputs.bbox_preds.shape, (4, 60, 4))
@@ -171,7 +183,7 @@ class TestFocalHead2D(unittest.TestCase):
                 conv.weight.zero_()
             self.head.bbox.bias.copy_(torch.logit(torch.tensor([0.10, 0.10, 0.05, 0.20])))
             self.head.center2d.bias.copy_(torch.tensor([-1.0, 0.0]))
-        outputs = self.head(torch.randn(1, 1, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(1, 1, 32, 6, 10), image_height=96, image_width=160)
 
         token = 1 * 10 + 9
         torch.testing.assert_close(
@@ -203,7 +215,7 @@ class TestFocalHead2D(unittest.TestCase):
                 self.subTest(grid=(feature_height, feature_width)),
                 self.assertRaisesRegex(ValueError, "token grid at stride 16"),
             ):
-                self.head(
+                self._forward(
                     torch.randn(1, 1, 32, feature_height, feature_width),
                     image_height=image_height,
                     image_width=image_width,
@@ -221,7 +233,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the losses finite, the classification and heatmap losses with and without the
         mask, and the other losses unchanged.
         """
-        outputs = self.head(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
 
         masked = self._loss(outputs, [False, False], masks=self._masks([True, False]))
         unmasked = self._loss(outputs, [False, False], masks=self._masks([True, True]))
@@ -261,7 +273,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the gradient of the classification loss on the cone and barrier logits, non-zero
         on exactly one token of the first image of sample 1 and zero on its second image.
         """
-        outputs = self.head(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
         losses = self._loss(outputs, [False, False], masks=self._masks([True, False]))
 
         (grad,) = torch.autograd.grad(losses["loss_cls2d"], outputs.cls_scores)
@@ -283,7 +295,7 @@ class TestFocalHead2D(unittest.TestCase):
         zero for sample 1 and non-zero for sample 0, and non-zero on the car channel of
         sample 1.
         """
-        outputs = self.head(torch.randn(2, 1, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(2, 1, 32, 6, 10), image_height=96, image_width=160)
         heatmap_logits = torch.full_like(outputs.heatmap, math.log(0.8 / 0.2)).requires_grad_()
         outputs = FocalHead2DOutputs(
             cls_scores=outputs.cls_scores,
@@ -321,7 +333,9 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the set of parameters with a non-zero gradient of every loss.
         """
         features = torch.randn(2, 2, 32, 6, 10, requires_grad=True)
-        losses = self._loss(self.head(features, image_height=96, image_width=160), [False, False])
+        losses = self._loss(
+            self._forward(features, image_height=96, image_width=160), [False, False]
+        )
         parameters = {
             "shared_cls": self.head.shared_cls[0].weight,
             "shared_reg": self.head.shared_reg[0].weight,
@@ -359,7 +373,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the five losses of the copy against those of the head.
         """
         features = torch.randn(2, 2, 32, 6, 10)
-        reference = self._loss(self.head(features, 96, 160), [False, False])
+        reference = self._loss(self._forward(features, 96, 160), [False, False])
         weights = {
             "loss_cls2d": "loss_cls_weight",
             "loss_bbox2d": "loss_bbox_weight",
@@ -371,7 +385,7 @@ class TestFocalHead2D(unittest.TestCase):
             with self.subTest(key=key):
                 original = getattr(self.head, attribute)
                 setattr(self.head, attribute, 2.0 * original)
-                doubled = self._loss(self.head(features, 96, 160), [False, False])
+                doubled = self._loss(self._forward(features, 96, 160), [False, False])
                 setattr(self.head, attribute, original)
                 torch.testing.assert_close(doubled[key], 2.0 * reference[key])
                 for other in LOSS_KEYS:
@@ -389,9 +403,9 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the five losses of both batches.
         """
         features = torch.randn(1, 2, 32, 6, 10)
-        real = self._loss(self.head(features, image_height=96, image_width=160), [False])
+        real = self._loss(self._forward(features, image_height=96, image_width=160), [False])
         padded = self._loss(
-            self.head(features.repeat(2, 1, 1, 1, 1), image_height=96, image_width=160),
+            self._forward(features.repeat(2, 1, 1, 1, 1), image_height=96, image_width=160),
             [False, True],
         )
 
@@ -407,7 +421,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the five losses are zero and require a gradient, and every parameter has a
         gradient after backward.
         """
-        outputs = self.head(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(2, 2, 32, 6, 10), image_height=96, image_width=160)
 
         losses = self._loss(outputs, [True, True])
         sum(losses[key] for key in LOSS_KEYS).backward()
@@ -428,9 +442,11 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the five losses in both modes.
         """
         features = torch.randn(2, 2, 32, 6, 10)
-        training = self._loss(self.head.train()(features, 96, 160), [False, False])
+        self.head.train()
+        training = self._loss(self._forward(features, 96, 160), [False, False])
+        self.head.eval()
         with torch.no_grad():
-            evaluation = self._loss(self.head.eval()(features, 96, 160), [False, False])
+            evaluation = self._loss(self._forward(features, 96, 160), [False, False])
 
         for key in LOSS_KEYS:
             torch.testing.assert_close(evaluation[key], training[key].detach(), msg=key)
@@ -522,9 +538,9 @@ class TestFocalHead2D(unittest.TestCase):
         float32 loss, and a gradient on the classification layer.
         """
         features = torch.randn(2, 2, 32, 6, 10)
-        expected = self._loss(self.head(features, 96, 160), [False, False])
+        expected = self._loss(self._forward(features, 96, 160), [False, False])
         with torch.autocast("cpu", dtype=torch.bfloat16):
-            outputs = self.head(features, 96, 160)
+            outputs = self._forward(features, 96, 160)
             losses = self._loss(outputs, [False, False])
 
         self.assertEqual(outputs.cls_scores.dtype, torch.float32)
@@ -543,7 +559,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: the five losses finite and the classification gradient non-zero on every token
         of the first image.
         """
-        outputs = self.head(torch.randn(1, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(1, 2, 32, 6, 10), image_height=96, image_width=160)
         corners = torch.arange(61, dtype=torch.float32).unsqueeze(1) * torch.tensor([[2.0, 1.0]])
         box = torch.cat([corners, corners + 20.0], dim=1)
         losses = self._loss(
@@ -572,7 +588,7 @@ class TestFocalHead2D(unittest.TestCase):
         Check: a ValueError naming the annotation transform in the four cases, and the five
         losses finite on the edges.
         """
-        outputs = self.head(torch.randn(1, 2, 32, 6, 10), image_height=96, image_width=160)
+        outputs = self._forward(torch.randn(1, 2, 32, 6, 10), image_height=96, image_width=160)
 
         for center, box in (
             ([[35.0, math.nan]], None),
@@ -609,6 +625,213 @@ class TestFocalHead2D(unittest.TestCase):
         """
         with self.assertRaisesRegex(ValueError, "embed_dims"):
             FocalHead2D(class_names=CLASS_NAMES, in_channels=32, embed_dims=48)
+
+    def _head_of(self, strides: list[int], min_box_sizes: list[float] | None = None) -> FocalHead2D:
+        """A head on the maps of the given strides with the towers and convs of ``self.head``."""
+        head = FocalHead2D(
+            class_names=CLASS_NAMES,
+            in_channels=32,
+            embed_dims=32,
+            strides=strides,
+            min_box_sizes=min_box_sizes,
+        )
+        head.load_state_dict(self.head.state_dict())
+        return head
+
+    def _cone_batch(self) -> Detection2DGTBatch:
+        """One traffic cone on the first of the two cameras of two samples."""
+        box, label = torch.tensor([[10.0, 10.0, 60.0, 60.0]]), torch.tensor([5])
+        center = torch.tensor([[35.0, 35.0]])
+        return self._batch([(box, label, center), (box[:0], label[:0], center[:0])] * 2, 2)
+
+    def test_forward_predicts_on_the_map_of_every_stride(self) -> None:
+        """Test that a head of two strides predicts on both maps, each on its own grid.
+
+        Input: the 12 x 20 and 6 x 10 maps of one 96 x 160 image under a head of strides 8
+        and 16, with the center conv zeroed so that every token predicts its own location
+        as the projected center.
+        Expected: one output per stride in the order of the strides, of 240 and 60 tokens;
+        the first token of each sits at the pixel center of its cell, (4, 4) and (8, 8).
+        Check: the token grids and the center of the first token of both outputs.
+        """
+        head = self._head_of([8, 16])
+        with torch.no_grad():
+            head.center2d.weight.zero_()
+            head.center2d.bias.zero_()
+
+        outputs = head([torch.randn(1, 1, 32, 12, 20), torch.randn(1, 1, 32, 6, 10)], 96, 160)
+
+        self.assertEqual(len(outputs), 2)
+        for level, grid, pixel in zip(outputs, ((12, 20), (6, 10)), (4.0, 8.0)):
+            self.assertEqual((level.feature_height, level.feature_width), grid)
+            self.assertEqual(level.cls_scores.shape, (1, grid[0] * grid[1], 7))
+            torch.testing.assert_close(
+                level.centers_2d[0, 0], torch.tensor([pixel / 160.0, pixel / 96.0])
+            )
+
+    def test_the_distances_and_offsets_of_a_map_scale_with_its_stride(self) -> None:
+        """Test that one conv output reaches as many tokens on the map of every stride.
+
+        Input: the 12 x 20 and 6 x 10 maps of one 96 x 160 image under a head of strides 8
+        and 16, in both orders, with the prediction convs set to the distance 0.10 to every
+        edge and the center offset 0.4, read at a token whose box stays inside the image.
+        Expected: stride 16, the largest, keeps the outputs, so its box is 0.20 wide and high
+        and its center moves by 0.4 in inverse-sigmoid space; stride 8 halves both.
+        Check: the box size and the center offset of the token of both outputs.
+        """
+        features = {8: torch.randn(1, 1, 32, 12, 20), 16: torch.randn(1, 1, 32, 6, 10)}
+        # Row 5, column 9 of the 20 columns at stride 8; row 2, column 4 of the 10 at stride 16.
+        tokens = {8: 5 * 20 + 9, 16: 2 * 10 + 4}
+        locations = {
+            8: torch.tensor([76.0 / 160.0, 44.0 / 96.0]),
+            16: torch.tensor([72.0 / 160.0, 40.0 / 96.0]),
+        }
+        for strides in ([8, 16], [16, 8]):
+            head = self._head_of(strides)
+            with torch.no_grad():
+                for conv in (head.bbox, head.center2d):
+                    conv.weight.zero_()
+                head.bbox.bias.copy_(torch.logit(torch.full((4,), 0.10)))
+                head.center2d.bias.fill_(0.4)
+
+            outputs = head([features[stride] for stride in strides], 96, 160)
+
+            for stride, level in zip(strides, outputs, strict=True):
+                with self.subTest(strides=strides, stride=stride):
+                    scale = {8: 0.5, 16: 1.0}[stride]
+                    token = tokens[stride]
+                    torch.testing.assert_close(
+                        level.bbox_preds[0, token, 2:], torch.full((2,), 0.20 * scale)
+                    )
+                    torch.testing.assert_close(
+                        torch.logit(level.centers_2d[0, token]) - torch.logit(locations[stride]),
+                        torch.full((2,), 0.4 * scale),
+                        rtol=1e-4,
+                        atol=1e-5,
+                    )
+
+    def test_loss_averages_over_the_positives_of_every_map(self) -> None:
+        """Test that the losses of two maps are divided by the positives of both.
+
+        Input: the stride 8 and 16 maps of two samples of two cameras with one traffic cone
+        each, under a head of both strides and under heads of one stride with the same
+        weights.
+        Expected: every map matches the two cones, so the positives of both maps are twice
+        those of one and each loss is half the sum of the losses of the two maps alone.
+        Check: the five losses against half the sum of those of the heads of one stride.
+        """
+        head = self._head_of([8, 16])
+        outputs = head([torch.randn(2, 2, 32, 12, 20), torch.randn(2, 2, 32, 6, 10)], 96, 160)
+        padding_mask = torch.tensor([False, False])
+
+        losses = head.loss(outputs, self._cone_batch(), padding_mask=padding_mask)
+
+        per_stride = [
+            self._head_of([stride]).loss([level], self._cone_batch(), padding_mask=padding_mask)
+            for stride, level in zip((8, 16), outputs)
+        ]
+        self.assertEqual(set(losses), set(LOSS_KEYS))
+        for key in LOSS_KEYS:
+            torch.testing.assert_close(
+                losses[key], (per_stride[0][key] + per_stride[1][key]) / 2, msg=key
+            )
+            self.assertGreater(float(per_stride[0][key]), 0.0, key)
+
+    def test_the_maps_must_be_one_per_stride(self) -> None:
+        """Test that the head refuses maps or predictions that are not one per stride.
+
+        Input: a head of strides 8 and 16 given the stride 8 map alone, and its loss given
+        the predictions of that map alone.
+        Expected: the maps and the predictions follow the strides one to one, so a missing
+        map would otherwise shift the others to the wrong stride.
+        Check: a ValueError naming the strides in both cases.
+        """
+        head = self._head_of([8, 16])
+        features = [torch.randn(2, 2, 32, 12, 20), torch.randn(2, 2, 32, 6, 10)]
+        with self.assertRaisesRegex(ValueError, "one map per stride"):
+            head(features[:1], 96, 160)
+        outputs = head(features, 96, 160)
+        with self.assertRaisesRegex(ValueError, "one map per stride"):
+            head.loss(outputs[:1], self._cone_batch(), padding_mask=torch.tensor([False, False]))
+
+    def test_a_map_trains_on_the_boxes_of_its_minimum_size_alone(self) -> None:
+        """Test that a map leaves the boxes below its minimum size out of its targets.
+
+        Input: one image with a 10 x 10 car listed before a 32 x 32 pedestrian and a
+        16 x 64 bicycle, under a head of strides 8 and 16 with the minimum sizes 0 and 32.
+        Expected: the stride 8 map matches the three boxes and the stride 16 map the two
+        whose area is 32 squared, the size being inclusive and the square root of the area
+        rather than a side; the car also leaves the heatmap of the stride 16 map.
+        Check: the matched classes and the classes with a heatmap peak on both maps.
+        """
+        head = self._head_of([8, 16], [0.0, 32.0])
+        outputs = head([torch.randn(1, 1, 32, 12, 20), torch.randn(1, 1, 32, 6, 10)], 96, 160)
+        boxes = torch.tensor(
+            [[4.0, 4.0, 14.0, 14.0], [40.0, 40.0, 72.0, 72.0], [100.0, 10.0, 116.0, 74.0]]
+        )
+        labels = torch.tensor(
+            [CLASS_NAMES.index(name) for name in ("car", "pedestrian", "bicycle")]
+        )
+        batch = self._batch([(boxes, labels, (boxes[:, :2] + boxes[:, 2:]) / 2)])
+        ground_truth = head._flatten_ground_truth(outputs[0], batch, torch.tensor([False]))
+
+        for level, stride, min_box_size, expected in zip(
+            outputs, head.strides, head.min_box_sizes, (labels, labels[1:])
+        ):
+            with self.subTest(stride=stride):
+                kept = head._drop_small_boxes(ground_truth, min_box_size)
+                targets = head._build_targets(level, kept)
+                heatmaps = head._build_heatmaps(
+                    kept, stride, level.feature_height, level.feature_width
+                )
+                expected_classes = sorted(expected.tolist())
+                matched = targets.labels[targets.is_positive]
+                self.assertEqual(sorted(matched.tolist()), expected_classes)
+                peaks = (heatmaps[0].amax(dim=0) == 1.0).nonzero().flatten()
+                self.assertEqual(peaks.tolist(), expected_classes)
+
+    def test_boxes_below_every_minimum_size_give_no_box_loss(self) -> None:
+        """Test that a batch whose boxes are all too small trains the background alone.
+
+        Input: one 50 x 50 traffic cone per sample under a minimum size of 64.
+        Expected: no token is positive, so the box losses are zero and the classification
+        and heatmap losses are finite, divided by the floored count.
+        Check: the five losses.
+        """
+        head = self._head_of([16], [64.0])
+        outputs = head([torch.randn(2, 2, 32, 6, 10)], 96, 160)
+
+        losses = head.loss(outputs, self._cone_batch(), padding_mask=torch.tensor([False, False]))
+
+        for key in ("loss_bbox2d", "loss_iou2d", "loss_centers2d"):
+            self.assertEqual(float(losses[key]), 0.0, key)
+        for key in ("loss_cls2d", "loss_heatmap2d"):
+            self.assertTrue(torch.isfinite(losses[key]), key)
+
+    def test_min_box_sizes_must_be_one_per_stride(self) -> None:
+        """Test that the head refuses sizes that do not follow the strides.
+
+        Input: one size for two strides, and a negative size.
+        Expected: every map has its own minimum size, which is a length.
+        Check: a ValueError naming min_box_sizes in both cases.
+        """
+        for min_box_sizes in ([4.0], [4.0, -1.0]):
+            with (
+                self.subTest(min_box_sizes=min_box_sizes),
+                self.assertRaisesRegex(ValueError, "min_box_sizes"),
+            ):
+                self._head_of([8, 16], min_box_sizes)
+
+    def test_strides_must_list_every_stride_once(self) -> None:
+        """Test that the head refuses no stride and a repeated stride.
+
+        Input: heads of no stride and of the stride 16 twice.
+        Expected: a head reads at least one map, and each map once.
+        Check: a ValueError naming strides in both cases.
+        """
+        for strides in ([], [16, 16]):
+            with self.subTest(strides=strides), self.assertRaisesRegex(ValueError, "strides"):
+                self._head_of(strides)
 
 
 if __name__ == "__main__":

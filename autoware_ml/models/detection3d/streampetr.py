@@ -499,7 +499,9 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
                 all_bbox_preds=head_outputs.all_bbox_preds,
                 denoising=head_outputs.denoising,
                 auxiliary_2d=self.auxiliary_2d_head(
-                    img_features, image_height=int(img.shape[-2]), image_width=int(img.shape[-1])
+                    [img_features],
+                    image_height=int(img.shape[-2]),
+                    image_width=int(img.shape[-1]),
                 ),
             )
         return ModelOutputs(
