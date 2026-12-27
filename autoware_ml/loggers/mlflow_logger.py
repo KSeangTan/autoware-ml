@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Experiment logger backed by a local MLflow store."""
+"""Experiment logger backed by a local MLflow store or an MLflow server."""
 
 import json
 import logging
 import re
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -27,6 +28,7 @@ from lightning.fabric.utilities.logger import _convert_params, _flatten_dict
 from lightning.pytorch.loggers import MLFlowLogger
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from mlflow.entities import Param, RunTag
+from mlflow.exceptions import MlflowException
 from mlflow.system_metrics.system_metrics_monitor import SystemMetricsMonitor
 from mlflow.tracking import MlflowClient
 
@@ -49,16 +51,65 @@ MLFLOW_TAG_VALUE_LIMIT = 5000
 MLFLOW_PARAM_BATCH_SIZE = 100
 MLFLOW_CONFIG_PARAM_VALUE_LIMIT = 6000
 PARAM_DRIFT_TAG = "param_drift"
+SQLITE_URI_PREFIX = "sqlite:///"
+SERVER_URI_SCHEMES = ("http", "https")
+# HTTP status equivalents of the MLflow errors of a store that cannot be reached for now. A locked
+# database is a 503, a refused or timed out connection a 500.
+UNAVAILABLE_STORE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+# Attempts to write one set of metrics to a SQLite store. MLflow waits up to 20 s for the lock in
+# each. The HTTP client of MLflow retries by itself, so a server gets one attempt.
+SQLITE_METRIC_ATTEMPTS = 3
+SQLITE_METRIC_RETRY_DELAY_S = 5.0
 
 logger = logging.getLogger(__name__)
 
 
-class MlflowExperimentLogger(ExperimentLogger[MLFlowLogger]):
-    """Experiment logger backed by a local MLflow store.
+class SkippingMLFlowLogger(MLFlowLogger):
+    """Lightning ``MLFlowLogger`` that skips metrics while the store is unavailable.
 
-    The store is a SQLite database. The runs of an experiment keep their files in
-    ``<store>/<experiment_name>/<run_id>/artifacts``, the artifact directory MLflow assigns to the
-    run, so the MLflow UI lists them as the run artifacts. A run nests under the run it was made
+    The trainer logs the metrics inside the training loop, so an error would end the training.
+    Losing points of a curve is cheaper than losing the job. Every other error still raises.
+    """
+
+    @rank_zero_only
+    def log_metrics(self, metrics: Mapping[str, float], step: int | None = None) -> None:
+        """Log metrics, or skip them with a warning when the store stays unavailable.
+
+        Args:
+            metrics: Metric values by name.
+            step: Step the metrics belong to.
+
+        Raises:
+            MlflowException: If the store refuses the metrics for another reason.
+        """
+        is_sqlite = self._tracking_uri.startswith(SQLITE_URI_PREFIX)
+        attempts = SQLITE_METRIC_ATTEMPTS if is_sqlite else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                super().log_metrics(metrics, step)
+                return
+            except MlflowException as error:
+                if error.get_http_status_code() not in UNAVAILABLE_STORE_STATUS_CODES:
+                    raise
+                if attempt == attempts:
+                    logger.warning(
+                        "Skipped the metrics %s of step %s, the MLflow store is unavailable: %s",
+                        sorted(metrics),
+                        step,
+                        error,
+                    )
+                    return
+            time.sleep(SQLITE_METRIC_RETRY_DELAY_S)
+
+
+class MlflowExperimentLogger(ExperimentLogger[MLFlowLogger]):
+    """Experiment logger backed by a local MLflow store or an MLflow server.
+
+    The store is a SQLite database the process opens itself, or a server it reaches over HTTP.
+    The runs of an experiment keep their files in
+    ``<artifact_root>/<experiment_name>/<run_id>/artifacts``, the artifact directory MLflow
+    assigns to the run, so the MLflow UI lists them as the run artifacts. The files are written
+    directly to that directory with either store, never through the server. A run nests under the run it was made
     from, so a test or deploy run appears below its training run.
     """
 
@@ -70,24 +121,33 @@ class MlflowExperimentLogger(ExperimentLogger[MLFlowLogger]):
     reserved_tags = frozenset({PARAM_DRIFT_TAG})
     reserved_tag_prefixes = (MLFLOW_SYSTEM_TAG_PREFIX,)
 
-    def __init__(self, tags: Mapping[str, Any], trainer_logger: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        tags: Mapping[str, Any],
+        trainer_logger: Mapping[str, Any],
+        artifact_root: str | None = None,
+    ) -> None:
         """Initialize the logger.
 
         Args:
             tags: Tags of the config, added to every run the logger creates.
             trainer_logger: Arguments of the Lightning ``MLFlowLogger``. Its ``tracking_uri`` is
-                the ``sqlite:///`` URI of the store, a relative path resolves against the current
-                working directory.
+                the ``sqlite:///`` URI of a database, a relative path resolves against the current
+                working directory, or the ``http(s)://`` address of an MLflow server.
+            artifact_root: Directory that holds the files of all experiments. ``None`` uses the
+                directory of the SQLite database. A server needs it set, to a directory every
+                machine that runs a stage sees at the same path.
 
         Raises:
-            ValueError: If ``trainer_logger`` has no ``tracking_uri`` or sets an argument the
-                logger sets for every run, or ``tags`` sets a tag Autoware-ML or MLflow sets on
-                the runs.
+            ValueError: If ``trainer_logger`` has no or an unsupported ``tracking_uri`` or sets an
+                argument the logger sets for every run, ``tags`` sets a tag Autoware-ML or MLflow
+                sets on the runs, or ``artifact_root`` is missing for a server.
         """
         super().__init__(tags, trainer_logger)
         if "tracking_uri" not in self.trainer_logger_arguments:
             raise ValueError("logger.trainer_logger must set the tracking_uri of the MLflow store.")
         self.tracking_uri = resolve_tracking_uri(self.trainer_logger_arguments["tracking_uri"])
+        self.artifact_root = resolve_artifact_root(artifact_root, self.tracking_uri)
 
     def create_run(self, spec: RunSpec) -> RunContext:
         """Create a new MLflow run and its artifact directory.
@@ -102,7 +162,7 @@ class MlflowExperimentLogger(ExperimentLogger[MLFlowLogger]):
         experiment_id = ensure_experiment(
             client,
             spec.experiment_name,
-            generate_artifact_location(spec.experiment_name, self.tracking_uri),
+            generate_artifact_location(spec.experiment_name, self.artifact_root),
         )
         mlflow_run = client.create_run(
             experiment_id=experiment_id,
@@ -197,9 +257,10 @@ class MlflowExperimentLogger(ExperimentLogger[MLFlowLogger]):
             run: The run.
 
         Returns:
-            The logger. It never creates a run of its own.
+            The logger. It never creates a run of its own, and it skips metrics while the store is
+            unavailable.
         """
-        return MLFlowLogger(
+        return SkippingMLFlowLogger(
             **{**self.trainer_logger_arguments, "tracking_uri": self.tracking_uri},
             experiment_name=run.experiment_name,
             run_name=run.run_name,
@@ -371,44 +432,68 @@ def sanitize_mlflow_param_keys(value: Any) -> Any:
 
 
 def resolve_tracking_uri(tracking_uri: str) -> str:
-    """Resolve relative SQLite tracking URIs against the current working directory."""
-    sqlite_prefix = "sqlite:///"
-    if not tracking_uri.startswith(sqlite_prefix):
+    """Resolve the tracking URI of the config.
+
+    Args:
+        tracking_uri: ``sqlite:///`` path of a database or ``http(s)://`` address of an MLflow
+            server.
+
+    Returns:
+        The URI, a relative SQLite path made absolute against the current working directory.
+
+    Raises:
+        ValueError: If the URI has another scheme or an HTTP address has no host.
+    """
+    if tracking_uri.startswith(SQLITE_URI_PREFIX):
+        db_path = Path(tracking_uri.removeprefix(SQLITE_URI_PREFIX))
+        return f"{SQLITE_URI_PREFIX}{db_path.resolve()}"
+    parsed = urlparse(tracking_uri)
+    if parsed.scheme in SERVER_URI_SCHEMES and parsed.hostname:
         return tracking_uri
-
-    raw_path = tracking_uri.removeprefix(sqlite_prefix)
-    db_path = Path(raw_path)
-    if not db_path.is_absolute():
-        db_path = Path.cwd() / db_path
-    return f"{sqlite_prefix}{db_path.resolve()}"
+    raise ValueError(
+        f"Unsupported MLflow tracking URI '{tracking_uri}'. Use sqlite:///<path> for a local "
+        "database or http(s)://<host>:<port> for an MLflow server."
+    )
 
 
-def resolve_tracking_store_dir(tracking_uri: str) -> Path:
-    """Return the local filesystem directory backing the MLflow store."""
-    resolved_tracking_uri = resolve_tracking_uri(tracking_uri)
-    sqlite_prefix = "sqlite:///"
-    if not resolved_tracking_uri.startswith(sqlite_prefix):
+def resolve_artifact_root(artifact_root: str | None, tracking_uri: str) -> Path:
+    """Resolve the directory that holds the files of all experiments.
+
+    Args:
+        artifact_root: Directory from the config, or ``None`` for the directory of the SQLite
+            database.
+        tracking_uri: Resolved tracking URI.
+
+    Returns:
+        Absolute path of the directory.
+
+    Raises:
+        ValueError: If no directory is given for an MLflow server, whose address does not tell
+            where the files go.
+    """
+    if artifact_root is not None:
+        return Path(artifact_root).resolve()
+    if not tracking_uri.startswith(SQLITE_URI_PREFIX):
         raise ValueError(
-            "Autoware-ML requires a local SQLite MLflow tracking store for direct artifact writes."
+            f"logger.artifact_root must be set for the MLflow server '{tracking_uri}', the runs "
+            "write their files directly to that directory."
         )
-    db_path = Path(resolved_tracking_uri.removeprefix(sqlite_prefix))
-    return db_path.parent.resolve()
+    return Path(tracking_uri.removeprefix(SQLITE_URI_PREFIX)).parent
 
 
-def generate_artifact_location(experiment_name: str, tracking_uri: str) -> str:
+def generate_artifact_location(experiment_name: str, artifact_root: Path) -> str:
     """Return the artifact root URI of an experiment.
 
     Args:
         experiment_name: Experiment name from
             :func:`~autoware_ml.loggers.run.generate_experiment_name`.
-        tracking_uri: SQLite tracking URI whose directory holds the artifacts.
+        artifact_root: Directory that holds the files of all experiments.
 
     Returns:
-        ``<store>/<experiment_name>`` as a file URI. The root is keyed on the experiment name,
-        the same key as the experiment itself, so an experiment never meets a second root.
+        ``<artifact_root>/<experiment_name>`` as a file URI. The root is keyed on the experiment
+        name, the same key as the experiment itself, so an experiment never meets a second root.
     """
-    artifact_root = resolve_tracking_store_dir(tracking_uri) / experiment_name
-    return artifact_root.resolve().as_uri()
+    return (artifact_root / experiment_name).resolve().as_uri()
 
 
 def artifact_uri_to_path(artifact_uri: str) -> Path:
@@ -442,6 +527,7 @@ def ensure_experiment(
         raise RuntimeError(
             f"Experiment '{experiment_name}' already exists with artifact root "
             f"'{current_location}', expected '{target_location}'. "
-            "Remove or reset the local MLflow store before using the new artifact layout."
+            "Set logger.artifact_root to the root the MLflow store was created with, or use another "
+            "store."
         )
     return experiment.experiment_id

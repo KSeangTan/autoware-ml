@@ -4,7 +4,7 @@ icon: lucide/line-chart
 
 # MLflow
 
-Autoware-ML uses [MLflow](https://mlflow.org/) for experiment tracking. Training, testing, and deployment all log to a shared local MLflow backend.
+Autoware-ML uses [MLflow](https://mlflow.org/) for experiment tracking. Training, testing, and deployment all log to a shared local MLflow backend by default, or to an [MLflow server](#logging-to-an-mlflow-server).
 
 ## Launching the UI
 
@@ -32,6 +32,48 @@ Then open:
 ```text
 http://localhost:5000
 ```
+
+## Logging to an MLflow Server
+
+Jobs on several machines must not open one SQLite file over a network filesystem, where file
+locking is unreliable. Run one server on the machine that holds the database and let the jobs log
+to it over HTTP:
+
+```bash
+MLFLOW_SERVER_ALLOWED_HOSTS="<server-host>:5000,localhost:5000" autoware-ml mlflow ui
+```
+
+MLflow refuses requests by host name unless `MLFLOW_SERVER_ALLOWED_HOSTS` lists it. The server has
+no authentication, so expose it to a trusted network only.
+
+Point every stage at the server:
+
+```bash
+autoware-ml train --config-name <task>/<model>/<config> \
+    logger.trainer_logger.tracking_uri=http://<server-host>:5000 \
+    logger.artifact_root=/<shared-path>/mlruns
+```
+
+- `logger.artifact_root` is required. The jobs write checkpoints and other files directly to it,
+  so every machine must see it at the same path.
+- To continue with an existing database, set it to the absolute path of the directory that holds
+  the database.
+- Pass the same two overrides to `train`, `test` and `deploy`, and when resuming.
+- While the server runs, no job may log to its database through `sqlite:///`.
+
+## When the Store Is Unavailable
+
+A locked database or an unreachable server does not stop a running training. The metrics of that
+step are retried, then skipped with a `Skipped the metrics` warning, which leaves a gap in the
+curves:
+
+- **SQLite**: three attempts of up to 20 seconds each.
+- **Server**: the retries of the MLflow client, about four minutes when the connection is refused.
+  Training waits meanwhile, at every logging step. Set `MLFLOW_HTTP_REQUEST_MAX_RETRIES=3` to give
+  up after seconds.
+
+Creating a run, logging its parameters and setting its final status still raise, as does any other
+error of the store.
 
 ## What Gets Logged
 
@@ -121,7 +163,7 @@ that set the same two keys share one experiment. Runs are named
 `<stage>_<experiment_name>_<experiment_uid>`.
 
 Autoware-ML keeps both Hydra scratch outputs and MLflow-owned artifacts
-under the same `mlruns/` root:
+under the same root, `mlruns/` unless `logger.artifact_root` sets another:
 
 - `mlruns/mlflow.db`: Shared SQLite backend store
 - `mlruns/<experiment_group_name>/<experiment_name>/<run_id>/artifacts/hydra/`: Hydra scratch directory and local command outputs

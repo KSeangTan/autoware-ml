@@ -1,9 +1,12 @@
-# Records the runs in a local MLflow store. The runs keep their files next to the database.
+# Records the runs in a local MLflow store or on an MLflow server.
 defaults:
   - base
   - _self_
 
 _target_: autoware_ml.loggers.mlflow_logger.MlflowExperimentLogger
+# Directory of the run files. null means next to the SQLite database. Required for a server.
+artifact_root: null
 # Arguments of lightning.pytorch.loggers.MLFlowLogger.
 trainer_logger:
+  # sqlite:///<path> or http(s)://<host>:<port>
   tracking_uri: sqlite:///mlruns/mlflow.db

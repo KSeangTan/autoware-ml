@@ -12,25 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the MLflow experiment logger against a SQLite store in a temporary directory."""
+"""Tests for the MLflow experiment logger against stores in a temporary directory."""
 
 import os
 import shutil
+import signal
+import socket
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from lightning.pytorch.loggers import MLFlowLogger
 from lightning.pytorch.utilities.rank_zero import rank_zero_only
 from mlflow.entities import RunStatus
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import INVALID_PARAMETER_VALUE, TEMPORARILY_UNAVAILABLE
 from mlflow.tracking import MlflowClient
 
 from autoware_ml.loggers.mlflow_logger import (
     MLFLOW_PARENT_RUN_ID,
     MLFLOW_RUN_NAME,
+    SQLITE_METRIC_ATTEMPTS,
     MlflowExperimentLogger,
+    SkippingMLFlowLogger,
     generate_artifact_location,
+    resolve_artifact_root,
     resolve_tracking_uri,
     sanitize_mlflow_param_key,
     sanitize_mlflow_param_keys,
@@ -553,6 +564,101 @@ class TestReopenedParams(MlflowLoggerTestCase):
         trainer_logger.log_hyperparams.assert_called_once_with({"trainer": {"max_epochs": 50}})
 
 
+class TestUnavailableStore(MlflowLoggerTestCase):
+    """Metrics are skipped, not raised, while the store is unavailable."""
+
+    def setUp(self) -> None:
+        """Build the trainer logger of a run and skip the delay between attempts."""
+        super().setUp()
+        sleep_patch = patch("autoware_ml.loggers.mlflow_logger.time.sleep")
+        sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+        experiment_logger = self.logger()
+        self.run_context = experiment_logger.create_run(_spec())
+        self.trainer_logger = experiment_logger.build_trainer_logger(self.run_context)
+
+    def fail_log_batch(self, trainer_logger: MLFlowLogger, failures: list) -> MagicMock:
+        """Let the writes of a trainer logger fail in order, then pass through."""
+        client = trainer_logger._mlflow_client
+        log_batch = client.log_batch
+        remaining = iter(failures)
+
+        def write(*args, **kwargs):
+            error = next(remaining, None)
+            if error is not None:
+                raise error
+            return log_batch(*args, **kwargs)
+
+        client_patch = patch.object(client, "log_batch", side_effect=write)
+        self.addCleanup(client_patch.stop)
+        return client_patch.start()
+
+    def metrics(self) -> dict[str, float]:
+        """Metrics of the run read back from the store."""
+        client = MlflowClient(tracking_uri=self.tracking_uri())
+        return client.get_run(self.run_context.run_id).data.metrics
+
+    def test_metrics_are_written_once_the_lock_is_released(self) -> None:
+        """
+        Input: a database that is locked for all attempts but the last.
+        Expected: the metrics are not lost.
+        Check: the metrics read back from the store.
+        """
+        locked = MlflowException("database is locked", TEMPORARILY_UNAVAILABLE)
+        self.fail_log_batch(self.trainer_logger, [locked] * (SQLITE_METRIC_ATTEMPTS - 1))
+
+        self.trainer_logger.log_metrics({"loss": 1.0}, step=1)
+
+        self.assertEqual(self.metrics(), {"loss": 1.0})
+
+    def test_metrics_of_a_locked_database_are_skipped_and_later_ones_logged(self) -> None:
+        """
+        Input: a database that is locked for all attempts of one step, then free.
+        Expected: the step is skipped with a warning and the next step is logged.
+        Check: the warning and the metrics read back from the store.
+        """
+        locked = MlflowException("database is locked", TEMPORARILY_UNAVAILABLE)
+        self.fail_log_batch(self.trainer_logger, [locked] * SQLITE_METRIC_ATTEMPTS)
+
+        with self.assertLogs("autoware_ml.loggers.mlflow_logger", "WARNING") as logs:
+            self.trainer_logger.log_metrics({"skipped": 1.0}, step=1)
+        self.trainer_logger.log_metrics({"logged": 2.0}, step=2)
+
+        self.assertRegex(logs.output[0], "Skipped the metrics.*skipped.*step 1.*locked")
+        self.assertEqual(self.metrics(), {"logged": 2.0})
+
+    def test_metrics_the_store_refuses_raise(self) -> None:
+        """
+        Input: a write the store refuses as invalid.
+        Expected: the error is not hidden and not retried.
+        Check: the MlflowException and a single write.
+        """
+        invalid = MlflowException("bad metric", INVALID_PARAMETER_VALUE)
+        log_batch = self.fail_log_batch(self.trainer_logger, [invalid])
+
+        with self.assertRaisesRegex(MlflowException, "bad metric"):
+            self.trainer_logger.log_metrics({"loss": 1.0}, step=1)
+
+        self.assertEqual(log_batch.call_count, 1)
+
+    def test_metrics_of_an_unreachable_server_are_skipped(self) -> None:
+        """
+        Input: a server address nothing listens on, without retries of the MLflow client.
+        Expected: the metrics are skipped with a warning.
+        Check: the warning.
+        """
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        trainer_logger = SkippingMLFlowLogger(tracking_uri=f"http://127.0.0.1:{port}", run_id="x")
+
+        with patch.dict(os.environ, {"MLFLOW_HTTP_REQUEST_MAX_RETRIES": "0"}):
+            with self.assertLogs("autoware_ml.loggers.mlflow_logger", "WARNING") as logs:
+                trainer_logger.log_metrics({"loss": 1.0}, step=1)
+
+        self.assertIn("Skipped the metrics", logs.output[0])
+
+
 class TestParamKeys(unittest.TestCase):
     """Parameter keys are made valid for MLflow."""
 
@@ -621,12 +727,116 @@ class TestStoreLayout(MlflowLoggerTestCase):
 
     def test_generate_artifact_location_is_keyed_on_the_experiment_name(self) -> None:
         """
-        Input: an experiment name and the tracking URI of the store.
-        Expected: the artifact root is ``<store>/<experiment_name>``.
+        Input: an experiment name and the root of all experiments.
+        Expected: the artifact root is ``<artifact_root>/<experiment_name>``.
         Check: the artifact location URI.
         """
-        artifact_location = generate_artifact_location(EXPERIMENT_NAME, self.tracking_uri())
+        artifact_location = generate_artifact_location(EXPERIMENT_NAME, self.tmp_path / "mlruns")
 
         self.assertEqual(
             artifact_location, (self.tmp_path / "mlruns" / EXPERIMENT_NAME).resolve().as_uri()
         )
+
+    def test_artifact_root_defaults_to_the_directory_of_the_database(self) -> None:
+        """
+        Input: a SQLite tracking URI, without and with an artifact root.
+        Expected: the files go next to the database unless the config names a directory.
+        Check: the resolved root.
+        """
+        other_root = self.tmp_path / "files"
+
+        self.assertEqual(resolve_artifact_root(None, self.tracking_uri()), self.tmp_path / "mlruns")
+        self.assertEqual(
+            resolve_artifact_root(str(other_root), self.tracking_uri()), other_root.resolve()
+        )
+
+    def test_server_without_an_artifact_root_is_rejected(self) -> None:
+        """
+        Input: the address of an MLflow server and no artifact root.
+        Expected: the logger refuses the config, the address does not tell where the files go.
+        Check: a ValueError naming ``artifact_root``.
+        """
+        with self.assertRaisesRegex(ValueError, "artifact_root"):
+            MlflowExperimentLogger(
+                tags={}, trainer_logger={"tracking_uri": "http://localhost:5000"}
+            )
+
+    def test_unsupported_tracking_uri_is_rejected(self) -> None:
+        """
+        Input: tracking URIs that are neither a SQLite path nor a server address with a host.
+        Expected: the logger refuses them before any run is created.
+        Check: a ValueError naming the URI.
+        """
+        for uri in ("mlruns", "file:///mlruns", "http://", "postgresql://host/db"):
+            with self.subTest(uri=uri):
+                with self.assertRaisesRegex(ValueError, f"Unsupported.*'{uri}'"):
+                    resolve_tracking_uri(uri)
+
+
+class TestServer(MlflowLoggerTestCase):
+    """The logger records runs on an MLflow server."""
+
+    def setUp(self) -> None:
+        """Start an MLflow server on a database in the temporary directory."""
+        super().setUp()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        self.server_uri = f"http://127.0.0.1:{port}"
+        server = subprocess.Popen(
+            [sys.executable, "-m", "mlflow", "server", "--workers", "1"]
+            + ["--backend-store-uri", f"sqlite:///{self.tmp_path / 'server.db'}"]
+            + ["--host", "127.0.0.1", "--port", str(port)],
+            cwd=self.tmp_path,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(server.wait)
+        self.addCleanup(os.killpg, server.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 120
+        while not self.server_is_healthy():
+            self.assertIsNone(server.poll(), "The MLflow server exited during startup.")
+            self.assertLess(time.monotonic(), deadline, "The MLflow server did not start.")
+            time.sleep(0.5)
+
+    def server_is_healthy(self) -> bool:
+        """Whether the server answers its health endpoint."""
+        try:
+            with urllib.request.urlopen(f"{self.server_uri}/health", timeout=5) as response:
+                return response.status == 200
+        except OSError:
+            return False
+
+    def test_run_is_recorded_on_the_server_and_keeps_its_files_in_the_artifact_root(self) -> None:
+        """
+        Input: a run created, logged to, ended and reopened through a server address.
+        Expected: the server holds the metric and the status, and the files of the run go to
+            the artifact root of the config.
+        Check: the run read back from the server and its artifact directory.
+        """
+        artifact_root = self.tmp_path / "files"
+        experiment_logger = MlflowExperimentLogger(
+            tags={},
+            trainer_logger={"tracking_uri": self.server_uri},
+            artifact_root=str(artifact_root),
+        )
+        run = experiment_logger.create_run(_spec())
+        trainer_logger = experiment_logger.build_trainer_logger(run)
+        experiment_logger.log_hyperparameters(trainer_logger, {"model": {"depth": 18}})
+        trainer_logger.log_metrics({"val/loss": 0.5}, step=1)
+        experiment_logger.end_run(run, succeeded=True)
+
+        recorded = MlflowClient(tracking_uri=self.server_uri).get_run(run.run_id)
+        self.assertEqual(recorded.data.metrics, {"val/loss": 0.5})
+        self.assertEqual(recorded.data.params, {"model/depth": "18"})
+        self.assertEqual(recorded.info.status, FINISHED)
+        self.assertEqual(
+            run.artifact_dir,
+            (artifact_root / EXPERIMENT_NAME / run.run_id / "artifacts").resolve(),
+        )
+        self.assertTrue(run.artifact_dir.is_dir())
+
+        reopened = experiment_logger.reopen_run(EXPERIMENT_NAME, run.run_id)
+        self.assertEqual(reopened.artifact_dir, run.artifact_dir)
+        self.assertEqual(self.status(experiment_logger, run.run_id), RUNNING)
