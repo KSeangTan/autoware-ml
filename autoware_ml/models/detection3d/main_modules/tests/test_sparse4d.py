@@ -27,6 +27,9 @@ from autoware_ml.dataclasses.batch.detection2d import Detection2DGTBatch, Detect
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
 from autoware_ml.dataclasses.geometry.images import ImageGTBatch
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
+from autoware_ml.metrics.base import MetricSuite
+from autoware_ml.metrics.detection3d.mean_ap import MeanAP
+from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.sparse4d.ground_truth_encoders.denoising import (
     DenoisingQueryGenerator,
@@ -96,6 +99,7 @@ def _detector(
     time_offset_embed: str | None = None,
     camera_network: Sparse4DCamera | None = None,
     optimizer_group_overrides: dict[str, dict[str, float]] | None = None,
+    metric_suites: list[MetricSuite] | None = None,
 ) -> Sparse4DDetectionModel:
     """A small camera detector over the two cameras of the image fixtures."""
     torch.manual_seed(0)
@@ -111,6 +115,7 @@ def _detector(
         auxiliary_2d_head=auxiliary_2d_head,
         optimizer=partial(torch.optim.AdamW, lr=1.0e-3),
         optimizer_group_overrides=optimizer_group_overrides,
+        metric_suites=metric_suites,
     )
     # Outside a trainer there is nothing to log to
     model.log_dict = Mock()
@@ -458,8 +463,9 @@ class TestSparse4DDetectionModel(unittest.TestCase):
 
         with torch.no_grad():
             outputs = model(batch)
-        eval_output = model.build_eval_output(batch, outputs)
-        predictions = model.decode_outputs(batch, outputs).detection3d_predictions
+        decoded = model.decode_outputs(batch, outputs)
+        eval_output = model.build_eval_output(batch, decoded)
+        predictions = decoded.detection3d_predictions
 
         frames = eval_output.detection3d.frames
         self.assertEqual(len(frames), 1)
@@ -469,3 +475,21 @@ class TestSparse4DDetectionModel(unittest.TestCase):
         self.assertTrue(
             torch.equal(frames[0].frame_meta.lidar2images, batch.image_data.lidar2images[0])
         )
+
+    def test_validation_hooks_score_the_raw_outputs_of_a_step(self) -> None:
+        """
+        Input: the raw outputs of an evaluation frame, given to the validation hooks as Lightning
+          gives them.
+        Expected: the detection suite takes the frame and the epoch end logs its mAP.
+        """
+        suite = Detection3DMetricSuite(components=[MeanAP(thresholds=(0.5,))])
+        model = _detector(metric_suites=[suite]).eval()
+        batch = _frame()
+
+        with torch.no_grad():
+            outputs = model(batch)
+        model.on_validation_epoch_start()
+        model.on_validation_batch_end({"model_outputs": outputs}, batch, batch_idx=0)
+        model.on_validation_epoch_end()
+
+        self.assertIn("val/det3d/mAP", model.log_dict.call_args.args[0])

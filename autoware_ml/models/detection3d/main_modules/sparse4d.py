@@ -38,7 +38,6 @@ from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.metrics.base import MetricSuite
-from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.models.common.anchors import empty_anchors
 from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
@@ -433,26 +432,26 @@ class Sparse4DDetectionModel(ModuleBaseModel):
             batch_size=self.get_log_batch_size(multi_task_batch_inputs),
         )
 
-    def build_eval_output(self, batch: ModelBatchInputs, outputs: ModelOutputs) -> EvalOutput:
-        """Decode the detections and pair them with the ground truth for the metrics.
+    def build_eval_output(
+        self, batch: ModelBatchInputs, predictions: ModelPredictions
+    ) -> EvalOutput:
+        """Pair the detections with the ground truth for the metrics.
 
         Frames without detection supervision contribute empty predictions.
 
         Args:
             batch: Model inputs of the evaluation step.
-            outputs: Raw outputs returned by :meth:`forward`.
+            predictions: Predictions :meth:`decode_outputs` gave for the batch.
 
         Returns:
             Eval output consumed by the detection and the tracking metrics.
         """
         det3d_mask = detection3d_frame_mask(detection3d_gt_batch(batch))
-        predictions = empty_unsupervised_predictions(
-            self.decode_outputs(batch, outputs).detection3d_predictions, det3d_mask
+        scored_detection3d = empty_unsupervised_predictions(
+            predictions.detection3d_predictions, det3d_mask
         )
-        return EvalOutput(
-            detection3d=detection3d_eval_output(
-                ModelPredictions(detection3d_predictions=predictions), batch
-            )
+        return super().build_eval_output(
+            batch, predictions.model_copy(update={"detection3d_predictions": scored_detection3d})
         )
 
     def decode_outputs(
