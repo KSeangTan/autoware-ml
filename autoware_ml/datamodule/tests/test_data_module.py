@@ -19,7 +19,6 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
-import logging
 import os
 from types import SimpleNamespace
 import tempfile
@@ -62,8 +61,6 @@ from autoware_ml.transforms.base import TransformsCompose
 from autoware_ml.transforms.camera.loading import LoadImagesFromFile
 from autoware_ml.types.dataset import SplitType
 
-
-logger = logging.getLogger(__name__)
 
 # Detection taxonomy of the runs, the pedestrian is a class without boxes in the corpora
 DETECTION3D_TAXONOMY = LabelTaxonomy(VOCABULARY, ("car", "pedestrian"), {"car": "car"}, -1)
@@ -146,7 +143,6 @@ class FakeDatabase(BaseDatabase):
 
     def process_scenario_records(self) -> None:
         """Note the calling process in a file, which outlives it."""
-        logger.info(f"Building the table of {self._version}")
         with (self._root_path / f"{self._version}.calls").open("a") as calls:
             calls.write(f"{os.getpid()}\n")
 
@@ -489,19 +485,15 @@ class TestDataModuleSources(MultiSourceTestCase):
         """
         Input: a database without a cached record table.
         Expected: the table is built in another process, so this one keeps none of the memory
-        of the records, and the log of the build still reaches the loggers of this one.
-        Check: the noted process ID differs from this one and the log line is captured.
+        of the records.
+        Check: one process ID is noted and it differs from this one.
         """
         data_module = self.build_data_module({"main": build_source(self.main_database)})
 
-        with self.assertLogs(level="INFO") as logs:
-            data_module.prepare_data()
+        data_module.prepare_data()
 
-        self.assertNotEqual(self.main_database.builder_pids, [os.getpid()])
-        self.assertEqual(
-            [record.getMessage() for record in logs.records if record.name == logger.name],
-            [f"Building the table of {self.main_database.version}"],
-        )
+        self.assertEqual(len(self.main_database.builder_pids), 1)
+        self.assertNotIn(os.getpid(), self.main_database.builder_pids)
 
     def test_a_cached_record_table_is_not_built_again(self) -> None:
         """

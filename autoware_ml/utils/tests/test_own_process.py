@@ -16,12 +16,18 @@
 
 import logging
 import os
+import tempfile
 import unittest
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+from unittest import mock
 
 from autoware_ml.utils.own_process import run_in_own_process
 
 logger = logging.getLogger(__name__)
+
+# Set by a test after the import, like the settings a launcher changes
+_setting = "imported"
 
 
 def _log_index(index: int) -> int:
@@ -36,6 +42,11 @@ def _run_pool() -> tuple[int, set[int]]:
         return os.getpid(), set(executor.map(_log_index, range(4)))
 
 
+def _read_setting() -> str:
+    """Return the setting the current process holds."""
+    return _setting
+
+
 def _fail() -> None:
     """Raise an error."""
     raise ValueError("no records")
@@ -48,17 +59,31 @@ class TestRunInOwnProcess(unittest.TestCase):
         """
         Input: a function mapping four logging tasks over a pool of its own.
         Expected: the function runs outside this process, its workers outside both, and the
-        log records of the workers reach the logger of this process.
+        log records of the workers reach the log file this process has set up.
         """
-        with self.assertLogs(level="INFO") as logs:
+        with tempfile.TemporaryDirectory() as directory:
+            log_file = Path(directory) / "run.log"
+            handler = logging.FileHandler(log_file)
+            self.addCleanup(handler.close)
+            self.addCleanup(logger.removeHandler, handler)
+            self.addCleanup(logger.setLevel, logger.level)
+            logger.addHandler(handler)
+            logger.setLevel(logging.INFO)
+
             process, workers = run_in_own_process(_run_pool)
+            lines = log_file.read_text().splitlines()
 
         self.assertNotEqual(process, os.getpid())
         self.assertTrue(workers.isdisjoint({process, os.getpid()}))
-        self.assertEqual(
-            sorted(record.getMessage() for record in logs.records if record.name == logger.name),
-            [f"worker task {index}" for index in range(4)],
-        )
+        self.assertEqual(sorted(lines), [f"worker task {index}" for index in range(4)])
+
+    def test_the_function_keeps_what_the_caller_has_set_up(self) -> None:
+        """
+        Input: a function reading a module setting this process changed after the import.
+        Expected: the function reads the changed value, as the module is not imported again.
+        """
+        with mock.patch(f"{__name__}._setting", "changed"):
+            self.assertEqual(run_in_own_process(_read_setting), "changed")
 
     def test_an_error_reaches_the_caller(self) -> None:
         """

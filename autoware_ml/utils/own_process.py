@@ -14,42 +14,12 @@
 
 """Running memory heavy work in a process of its own."""
 
-import logging
 import multiprocessing
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
-from logging.handlers import QueueHandler, QueueListener
-from queue import Queue
 from typing import TypeVar
 
 Result = TypeVar("Result")
-
-
-class _RecordForwarder(logging.Handler):
-    """Hands a log record of another process to the logger of the same name in this one."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        """Log the record as if this process had raised it.
-
-        Args:
-            record: Record received from the other process.
-        """
-        logging.getLogger(record.name).handle(record)
-
-
-def _set_up_process(start_method: str, queue: Queue, level: int) -> None:
-    """Start workers like the calling process does and send every log record to a queue.
-
-    Args:
-        start_method: Start method of the worker processes in the starting process.
-        queue: Queue the starting process reads the records from.
-        level: Level of the root logger in the starting process.
-    """
-    # A spawned process spawns its workers by default, and those would start without the handler
-    multiprocessing.set_start_method(start_method, force=True)
-    root = logging.getLogger()
-    root.setLevel(level)
-    root.addHandler(QueueHandler(queue))
 
 
 def run_in_own_process(function: Callable[[], Result]) -> Result:
@@ -57,8 +27,8 @@ def run_in_own_process(function: Callable[[], Result]) -> Result:
 
     Python keeps much of the memory of freed objects for reuse, and every process forked later,
     such as a dataloader worker, inherits it. Only the exit of a process returns all of it. The
-    function may start worker processes itself. An error it raises is raised here, and its log
-    records go through the loggers of the calling process.
+    function may start worker processes itself, but must not use CUDA. An error it raises is
+    raised here.
 
     Args:
         function: Function to run. It and its result must be picklable.
@@ -66,25 +36,8 @@ def run_in_own_process(function: Callable[[], Result]) -> Result:
     Returns:
         The result of the function.
     """
-    # A forked process would inherit the threads and the CUDA state of a training process
-    context = multiprocessing.get_context("spawn")
-    # The queue of a manager sends every record at once. A multiprocessing queue sends from a
-    # thread, which the workers the function forks do not have, so their records would be lost.
-    with context.Manager() as manager:
-        queue = manager.Queue()
-        listener = QueueListener(queue, _RecordForwarder())
-        listener.start()
-        try:
-            with ProcessPoolExecutor(
-                max_workers=1,
-                mp_context=context,
-                initializer=_set_up_process,
-                initargs=(
-                    multiprocessing.get_start_method(),
-                    queue,
-                    logging.getLogger().level,
-                ),
-            ) as executor:
-                return executor.submit(function).result()
-        finally:
-            listener.stop()
+    # A spawned process would import the main script again, without the logging and the settings
+    # the calling process has set up since. A forked one keeps them.
+    context = multiprocessing.get_context("fork")
+    with ProcessPoolExecutor(max_workers=1, mp_context=context) as executor:
+        return executor.submit(function).result()
