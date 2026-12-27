@@ -37,6 +37,7 @@ from autoware_ml.resume.data_loader import (
     ResumableTrainLoaderMixin,
 )
 from autoware_ml.types.dataset import SplitType
+from autoware_ml.utils.own_process import run_in_own_process
 
 logger = logging.getLogger(__name__)
 
@@ -299,11 +300,16 @@ class DataModule(ResumableTrainLoaderMixin, L.LightningDataModule):
         """
         Build the record table of every database that has no cache yet.
 
-        Lightning calls this in a single process of the main node.
+        Lightning calls this in a single process of the main node. Each table is built in a
+        process of its own: the records of a large database take hundreds of GB, which this
+        process would keep and hand to every dataloader worker it forks.
         """
         logger.info("Preparing the record tables of every database...")
         for database in self.databases():
-            database.process_scenario_records()
+            if database.cache_file_path.exists():
+                logger.info(f"The record table {database.cache_file_path} exists, skip building it")
+                continue
+            run_in_own_process(database.process_scenario_records)
         logger.info("Finished preparing the record tables.")
 
     def build_dataloader(self, split: SplitType, config: DataLoaderConfig | None) -> DataLoader:

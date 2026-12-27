@@ -248,8 +248,13 @@ on the main node before `setup()`:
 ```python
 def prepare_data(self) -> None:
     for database in self.databases():
-        database.process_scenario_records()
+        if database.cache_file_path.exists():
+            continue
+        run_in_own_process(database.process_scenario_records)
 ```
+
+Each table is built in a process of its own, which returns the memory of the records when it
+exits. The database must therefore be picklable.
 
 So the first `train` or `test` run over a database generates its records, and later runs load
 the cached table. Override the generation parameters from the command line with Hydra syntax:

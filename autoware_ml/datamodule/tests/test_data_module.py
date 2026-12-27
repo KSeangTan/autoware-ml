@@ -19,6 +19,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from functools import partial
 from pathlib import Path
+import logging
+import os
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -61,6 +63,8 @@ from autoware_ml.transforms.camera.loading import LoadImagesFromFile
 from autoware_ml.types.dataset import SplitType
 
 
+logger = logging.getLogger(__name__)
+
 # Detection taxonomy of the runs, the pedestrian is a class without boxes in the corpora
 DETECTION3D_TAXONOMY = LabelTaxonomy(VOCABULARY, ("car", "pedestrian"), {"car": "car"}, -1)
 
@@ -92,7 +96,6 @@ class FakeDatabase(BaseDatabase):
         self._records = records
         self._version = version
         self._lidar_intensity_scale = 255.0
-        self.processed = 0
 
     def __str__(self) -> str:
         """String representation of the database."""
@@ -126,13 +129,26 @@ class FakeDatabase(BaseDatabase):
         """Scenario groups of the database."""
         return {}
 
+    @property
+    def cache_file_path(self) -> Path:
+        """Path of the record table cache, not written by the corpus."""
+        return self._root_path / f"{self._version}.parquet"
+
+    @property
+    def builder_pids(self) -> list[int]:
+        """Process ID of every call that built the record table, in call order."""
+        calls = self._root_path / f"{self._version}.calls"
+        return [int(line) for line in calls.read_text().splitlines()] if calls.exists() else []
+
     def load_polars_scenario_dataframe(self) -> pl.DataFrame:
         """Return the record table of the corpus."""
         return self._records
 
     def process_scenario_records(self) -> None:
-        """Count the calls, the datamodule prepares every database once."""
-        self.processed += 1
+        """Note the calling process in a file, which outlives it."""
+        logger.info(f"Building the table of {self._version}")
+        with (self._root_path / f"{self._version}.calls").open("a") as calls:
+            calls.write(f"{os.getpid()}\n")
 
 
 class SingleSplitSplitter:
@@ -456,7 +472,7 @@ class TestDataModuleSources(MultiSourceTestCase):
         Input: one corpus declared by two sources with different supervision.
         Expected: the record table of a database is generated once however many splits and
         sources read it.
-        Check: the database counted one preparation call.
+        Check: the database noted one preparation call.
         """
         data_module = self.build_data_module(
             {
@@ -467,7 +483,39 @@ class TestDataModuleSources(MultiSourceTestCase):
 
         data_module.prepare_data()
 
-        self.assertEqual(self.main_database.processed, 1)
+        self.assertEqual(len(self.main_database.builder_pids), 1)
+
+    def test_a_record_table_is_built_in_another_process(self) -> None:
+        """
+        Input: a database without a cached record table.
+        Expected: the table is built in another process, so this one keeps none of the memory
+        of the records, and the log of the build still reaches the loggers of this one.
+        Check: the noted process ID differs from this one and the log line is captured.
+        """
+        data_module = self.build_data_module({"main": build_source(self.main_database)})
+
+        with self.assertLogs(level="INFO") as logs:
+            data_module.prepare_data()
+
+        self.assertNotEqual(self.main_database.builder_pids, [os.getpid()])
+        self.assertEqual(
+            [record.getMessage() for record in logs.records if record.name == logger.name],
+            [f"Building the table of {self.main_database.version}"],
+        )
+
+    def test_a_cached_record_table_is_not_built_again(self) -> None:
+        """
+        Input: a database whose record table is cached.
+        Expected: no process is started to build it.
+        Check: the database noted no preparation call.
+        """
+        self.main_database.cache_file_path.touch()
+        self.addCleanup(self.main_database.cache_file_path.unlink)
+        data_module = self.build_data_module({"main": build_source(self.main_database)})
+
+        data_module.prepare_data()
+
+        self.assertEqual(self.main_database.builder_pids, [])
 
     def test_a_split_the_stage_needs_without_records_stops_the_run(self) -> None:
         """
