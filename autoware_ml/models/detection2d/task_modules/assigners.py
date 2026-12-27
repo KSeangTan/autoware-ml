@@ -19,6 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from jaxtyping import Bool, Float32, Int64
+import numpy as np
 import torch
 
 from autoware_ml.geometry.bbox_2d.base_bbox2d import BaseBBoxes2D
@@ -27,7 +28,7 @@ from autoware_ml.models.detection2d.task_modules.match_costs import (
     Center2DL1Cost,
     IoUCost2D,
 )
-from autoware_ml.models.detection3d.task_modules.assigners import hungarian_match
+from autoware_ml.models.detection3d.task_modules.assigners import hungarian_match_host
 from autoware_ml.models.detection3d.task_modules.match_costs import ClassificationCost
 
 
@@ -134,16 +135,18 @@ class HungarianAssigner2D:
         )
         # The classification cost puts the float32 maximum on the padded columns, which the sum
         # turns infinite; the solver needs finite values.
-        cost = torch.nan_to_num(cost, nan=1e6, posinf=1e6, neginf=-1e6).detach().cpu()
-        host_valid_masks = valid_masks.cpu()
+        cost = torch.nan_to_num(cost, nan=1e6, posinf=1e6, neginf=-1e6).detach()
+        # Only the costs of the real boxes go to the host and into the solver, one row per box over
+        # all images: a padding column would cost both as much time as a box.
+        box_costs = cost.transpose(1, 2)[valid_masks].cpu().numpy()
+        box_images, box_columns = (index.numpy() for index in valid_masks.cpu().nonzero().T)
         host_gt_inds = torch.zeros((batch_size, num_queries), dtype=torch.long)
-        for image_index in range(batch_size):
-            if not bool(host_valid_masks[image_index].any()):
-                continue
-            matched_rows, matched_cols = hungarian_match(cost[image_index])
-            # The solver fills min(num_queries, max_num_gts) pairs, padding columns included.
-            valid_pairs = host_valid_masks[image_index, matched_cols]
-            host_gt_inds[image_index, matched_rows[valid_pairs]] = matched_cols[valid_pairs] + 1
+        for image_index in np.unique(box_images):
+            in_image = box_images == image_index
+            matched_rows, matched_boxes = hungarian_match_host(box_costs[in_image].T)
+            # The padding may lie between the boxes, so the matches go back to their column.
+            matched_columns = box_columns[in_image][matched_boxes]
+            host_gt_inds[image_index, matched_rows] = torch.from_numpy(matched_columns) + 1
         assigned_gt_inds = host_gt_inds.to(bbox_pred.device)
         is_matched = assigned_gt_inds > 0
         matched_labels = gt_labels.gather(1, (assigned_gt_inds - 1).clamp(min=0))

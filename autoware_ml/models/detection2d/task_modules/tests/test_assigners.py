@@ -17,10 +17,12 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from jaxtyping import Bool, Float32, Int64
 import torch
 
+from autoware_ml.models.detection2d.task_modules import assigners
 from autoware_ml.models.detection2d.task_modules.assigners import (
     AssignResult2D,
     HungarianAssigner2D,
@@ -243,6 +245,46 @@ class TestHungarianAssigner2D(unittest.TestCase):
         self.assertEqual(result.num_gts.tolist(), [1])
         self.assertEqual(result.gt_inds.shape, (1, 0))
         self.assertEqual(result.labels.shape, (1, 0))
+
+    def test_padding_between_the_boxes_does_not_change_the_matching(self) -> None:
+        """Test that the solver gets the real boxes only and the matches keep their column.
+
+        Input: three boxes with a proposal on top of each, and the same boxes with a padding
+        column before, between and after them, as a box too small for a map leaves one.
+        Expected: every proposal gets the column of its box in the padded ground truth, and the
+        solver is called on three columns.
+        Check: the box indices, the labels and the shape of the cost block.
+        """
+        bbox_pred, cls_pred, centers = self._proposals_at(
+            [(30.0, 30.0), (150.0, 60.0), (100.0, 80.0), (60.0, 20.0)]
+        )
+        columns = torch.tensor([1, 3, 4])
+        gt_bboxes = torch.zeros(1, 6, 4)
+        gt_bboxes[0, columns] = torch.tensor(
+            [[140.0, 50.0, 160.0, 70.0], [20.0, 20.0, 40.0, 40.0], [90.0, 70.0, 110.0, 90.0]]
+        )
+        gt_labels = torch.full((1, 6), -1, dtype=torch.long)
+        gt_labels[0, columns] = torch.tensor([2, 0, 1])
+        valid_masks = gt_labels >= 0
+
+        with patch.object(
+            assigners, "hungarian_match_host", wraps=assigners.hungarian_match_host
+        ) as solver:
+            result = HungarianAssigner2D().assign(
+                bbox_pred.unsqueeze(0),
+                cls_pred.unsqueeze(0),
+                centers.unsqueeze(0),
+                gt_bboxes,
+                gt_labels,
+                (gt_bboxes[..., :2] + gt_bboxes[..., 2:]) / 2,
+                valid_masks,
+                IMAGE_HEIGHT,
+                IMAGE_WIDTH,
+            )
+
+        self.assertEqual(result.gt_inds.tolist(), [[4, 2, 5, 0]])
+        self.assertEqual(result.labels.tolist(), [[0, 2, 1, -1]])
+        self.assertEqual(tuple(solver.call_args.args[0].shape), (4, 3))
 
     def test_more_ground_truth_than_proposals_matches_every_proposal(self) -> None:
         """Test that more boxes than proposals match every proposal and leave a box out.
