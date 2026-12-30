@@ -181,6 +181,31 @@ class TestAnchorFilling(_TempDirTestCase):
         self.assertEqual(trainer.barriers, 0)
         torch.testing.assert_close(model.head.anchor.anchors.detach(), torch.full((2, 3), 7.0))
 
+    def test_rebuild_filled_replaces_the_anchors_of_the_weights(self) -> None:
+        """
+        Input: a model whose anchors the weights filled, set up with ``rebuild_filled``.
+        Expected: one build, the anchors of the split in place of the loaded ones, still ready
+        and the same parameter, and a log naming the replaced anchors.
+        """
+        builder = _CountingBuilder(seed=4)
+        model = _model()
+        model.head.anchor.fill(np.full((2, 3), 7.0, dtype=np.float32))
+        parameter = model.head.anchor.anchors
+
+        with self.assertLogs("autoware_ml.callbacks.anchor_filling", level="INFO") as logs:
+            self.callback(builder, rebuild_filled=True).setup(
+                _trainer(_detection("db-a")), model, "fit"
+            )
+
+        self.assertEqual(builder.builds, 1)
+        self.assertIs(model.head.anchor.anchors, parameter)
+        torch.testing.assert_close(parameter.detach(), torch.full((2, 3), 4.0))
+        self.assertTrue(bool(model.head.anchor.ready))
+        self.assertEqual(
+            logs.records[0].getMessage(),
+            "Replacing the head.anchor anchors filled by the weights",
+        )
+
     def test_a_resumed_run_and_other_stages_read_no_data(self) -> None:
         """
         Input: a resumed run set up for fitting, and a new run set up for validation and testing.
@@ -190,11 +215,20 @@ class TestAnchorFilling(_TempDirTestCase):
         builder = _CountingBuilder()
         cases = [
             (self.callback(builder, resume_checkpoint="last.ckpt"), "fit"),
+            (
+                self.callback(builder, resume_checkpoint="last.ckpt", rebuild_filled=True),
+                "fit",
+            ),
             (self.callback(builder), "validate"),
             (self.callback(builder), "test"),
+            (self.callback(builder, rebuild_filled=True), "test"),
         ]
         for callback, stage in cases:
-            with self.subTest(stage=stage, resume=callback.resume_checkpoint):
+            with self.subTest(
+                stage=stage,
+                resume=callback.resume_checkpoint,
+                rebuild_filled=callback.rebuild_filled,
+            ):
                 model = _model()
                 callback.setup(_trainer(None), model, stage)
                 self.assertFalse(bool(model.head.anchor.ready))

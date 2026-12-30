@@ -45,10 +45,11 @@ class AnchorFilling(Callback):
     Lightning calls :meth:`setup` after the datamodule bound its datasets and before it
     configures, restores and wraps the model, so every rank fills the same anchors before
     training. A weight averaging callback copies the model in its own setup, so it comes after
-    this one. Anchors filled by weights are left alone, and a resumed run takes its anchors from
-    the checkpoint. The anchors are cached under ``cache_path``, keyed by the builder settings,
-    the split, the splitter, and every database with the settings of the dataset tasks the
-    builder reads, and built on the first rank of every node only.
+    this one. Anchors filled by weights are left alone unless ``rebuild_filled`` is set, and a
+    resumed run takes its anchors from the checkpoint. The anchors are cached under
+    ``cache_path``, keyed by the builder settings, the split, the splitter, and every database
+    with the settings of the dataset tasks the builder reads, and built on the first rank of
+    every node only.
     """
 
     def __init__(
@@ -57,6 +58,7 @@ class AnchorFilling(Callback):
         builders: Mapping[str, AnchorBuilder],
         split: SplitType = SplitType.TRAIN,
         resume_checkpoint: str | None = None,
+        rebuild_filled: bool = False,
     ) -> None:
         """Initialize the callback.
 
@@ -66,14 +68,17 @@ class AnchorFilling(Callback):
                 ``bbox_head.instance_bank.anchor``.
             split: Split whose datasets the anchors are derived from.
             resume_checkpoint: Checkpoint the run resumes from, None for a new run.
+            rebuild_filled: Whether the anchors of the split replace those filled by weights, such
+                as to fine-tune on other data than the weights were trained on.
         """
         self.cache_path = Path(cache_path)
         self.builders = dict(builders)
         self.split = SplitType(split)
         self.resume_checkpoint = resume_checkpoint
+        self.rebuild_filled = rebuild_filled
 
     def setup(self, trainer: Trainer, pl_module: LightningModule, stage: str) -> None:
-        """Fill every anchor module of the model that is still empty.
+        """Fill every anchor module that is still empty, or all of them with ``rebuild_filled``.
 
         Args:
             trainer: Trainer running the model.
@@ -111,6 +116,9 @@ class AnchorFilling(Callback):
             if not isinstance(anchors, Anchors):
                 raise TypeError(f"{path} is a {type(anchors).__name__}, not an Anchors module.")
             if not bool(anchors.ready):
+                pending.append((path, anchors, builder))
+            elif self.rebuild_filled:
+                logger.info(f"Replacing the {path} anchors filled by the weights")
                 pending.append((path, anchors, builder))
             else:
                 logger.info(f"The {path} anchors are already filled, skip building them")
