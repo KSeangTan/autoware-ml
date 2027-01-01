@@ -89,6 +89,7 @@ def _block(
     camera_embed: bool = True,
     time_offset_embed: str | None = None,
     time_offset_shift: bool = False,
+    detach_sampling_anchor: bool = False,
 ) -> ImageDeformableAggregation:
     """An image sampling block with one fixed keypoint at the anchor center and two learned."""
     torch.manual_seed(0)
@@ -103,6 +104,7 @@ def _block(
         camera_embed=camera_embed,
         time_offset_embed=time_offset_embed,
         time_offset_shift=time_offset_shift,
+        detach_sampling_anchor=detach_sampling_anchor,
     )
 
 
@@ -359,6 +361,32 @@ class TestImageDeformableAggregation(unittest.TestCase):
         self.assertTrue(velocity.grad is None or float(velocity.grad.abs().sum()) == 0.0)
         self.assertTrue(torch.equal(anchor.detach(), before))
 
+    def test_a_detached_sampling_anchor_gets_no_gradient(self) -> None:
+        """
+        Input: an anchor that tracks gradients, sampled with and without detaching it.
+        Expected: the same features either way, a gradient on the anchor only without the detach,
+          and one on the learnable keypoint offsets and on the image features either way.
+        """
+        outputs = {}
+        for detach in (False, True):
+            with self.subTest(detach_sampling_anchor=detach):
+                block = _block(detach_sampling_anchor=detach).eval()
+                anchor = _anchor(4.0, 4.0).requires_grad_()
+                images = image_features(views=(1.0, -1.0))
+                torch.manual_seed(1)
+
+                outputs[detach] = block(
+                    torch.randn(1, 1, EMBED_DIMS), anchor, torch.zeros(1, 1, EMBED_DIMS), images
+                )
+                outputs[detach].sum().backward()
+
+                self.assertEqual(anchor.grad is None, detach)
+                offsets = block.kps_generator.learnable_fc.weight.grad
+                self.assertGreater(float(offsets.abs().sum()), 0.0)
+                for level in images.levels:
+                    self.assertGreater(float(level.grad.abs().sum()), 0.0)
+        self.assertTrue(torch.equal(outputs[False], outputs[True]))
+
     def test_checks_the_number_of_strides(self) -> None:
         """
         Input: a block of two strides and a pyramid of one.
@@ -399,6 +427,19 @@ class TestSparse4DCameraHead(unittest.TestCase):
         for block in head.blocks:
             self.assertIsInstance(block.image_deformable, ImageDeformableAggregation)
             self.assertIsNone(block.bev_deformable)
+
+    def test_every_block_takes_the_detach_of_the_sampling_anchor(self) -> None:
+        """
+        Input: camera heads with the default image settings and with the detach set.
+        Expected: no block detaches its sampling anchor by default, and every block does when set.
+        """
+        for head, expected in (
+            (build_camera_head(), False),
+            (build_camera_head(detach_sampling_anchor=True), True),
+        ):
+            with self.subTest(detach_sampling_anchor=expected):
+                for block in head.blocks:
+                    self.assertEqual(block.image_deformable.detach_sampling_anchor, expected)
 
     def test_trains_on_the_images(self) -> None:
         """

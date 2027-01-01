@@ -187,6 +187,9 @@ model:
       # offset of the camera, to where the object is in that image. The anchor itself stays at
       # the time of the frame.
       time_offset_shift: false
+      # Whether the samples of a decoder block train no anchor. The gradient through the sampling
+      # positions passes every later block on its way to the first ones and can spike there.
+      detach_sampling_anchor: false
 
   optimizer: ${optimizer}
   # Warmup and decay are spread over the optimizer steps of the run.

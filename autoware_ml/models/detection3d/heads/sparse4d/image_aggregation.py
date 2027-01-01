@@ -56,6 +56,8 @@ class Sparse4DImageConfig(BaseModel):
         time_offset_scale: Seconds the time offset is divided by before it is encoded.
         time_offset_shift: Whether the keypoints of an anchor move in every camera by its
             velocity times the time offset of the camera.
+        detach_sampling_anchor: Whether the sampling of a block trains no anchor, see
+            :class:`ImageDeformableAggregation`.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -66,6 +68,7 @@ class Sparse4DImageConfig(BaseModel):
     time_offset_embed: str | None = None
     time_offset_scale: float = Field(default=0.1, gt=0.0)
     time_offset_shift: bool = False
+    detach_sampling_anchor: bool = False
 
 
 def _embedding_encoder(in_dims: int, embed_dims: int) -> nn.Sequential:
@@ -111,6 +114,12 @@ class ImageDeformableAggregation(nn.Module):
     labeled. The velocity is detached, the box loss trains it and the samples of the images do
     not.
 
+    The anchor a block samples at is the one the block before it refined, so the samples of every
+    later block train the refinement of the earlier ones. That gradient passes through one
+    sampling per block and can grow on the way. With ``detach_sampling_anchor`` the keypoints
+    take the anchor as a constant: the box loss of a block trains its refinement, and the samples
+    still train the learnable keypoint offsets, the weights and the image features.
+
     The samples are aggregated by :func:`image_deformable_aggregation`, on CUDA the kernel of
     Sparse4D over the flattened maps of every camera and stride.
 
@@ -134,6 +143,7 @@ class ImageDeformableAggregation(nn.Module):
         time_offset_embed: str | None = None,
         time_offset_scale: float = 0.1,
         time_offset_shift: bool = False,
+        detach_sampling_anchor: bool = False,
     ) -> None:
         """Initialize the image block.
 
@@ -154,6 +164,8 @@ class ImageDeformableAggregation(nn.Module):
                 frame period puts the usual offsets within one.
             time_offset_shift: Whether the keypoints of an anchor move in every camera by its
                 velocity times the time offset of the camera.
+            detach_sampling_anchor: Whether the keypoints take the anchor as a constant, so the
+                samples train no anchor.
 
         Raises:
             ValueError: If the image channels do not split into the groups, without a level,
@@ -183,6 +195,7 @@ class ImageDeformableAggregation(nn.Module):
         self.time_offset_embed = time_offset_embed
         self.time_offset_shift = time_offset_shift
         self.time_offset_scale = time_offset_scale
+        self.detach_sampling_anchor = detach_sampling_anchor
         self.kps_generator = kps_generator
         self.num_pts = kps_generator.num_pts
         self.attn_drop = attn_drop
@@ -231,7 +244,8 @@ class ImageDeformableAggregation(nn.Module):
                 "The image block reads the time offsets of the cameras, the image features "
                 "carry none."
             )
-        key_points = self.kps_generator(anchor, instance_feature)
+        sampling_anchor = anchor.detach() if self.detach_sampling_anchor else anchor
+        key_points = self.kps_generator(sampling_anchor, instance_feature)
         shifts = self._camera_shifts(anchor, image_features) if self.time_offset_shift else None
         # A camera sees a keypoint where it samples it, after the shift of that camera
         grid, visible = project_key_points(

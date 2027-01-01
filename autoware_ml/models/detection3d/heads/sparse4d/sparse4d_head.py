@@ -360,6 +360,7 @@ class Sparse4DHead(nn.Module):
             time_offset_embed=image.time_offset_embed,
             time_offset_scale=image.time_offset_scale,
             time_offset_shift=image.time_offset_shift,
+            detach_sampling_anchor=image.detach_sampling_anchor,
         )
 
     def check_voxels(self, stages: Sequence[SparseStage]) -> None:

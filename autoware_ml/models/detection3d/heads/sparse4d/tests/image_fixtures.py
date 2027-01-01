@@ -98,6 +98,7 @@ def image_features(
 def build_camera_head(
     time_offset_embed: str | None = None,
     time_offset_shift: bool = False,
+    detach_sampling_anchor: bool = False,
     num_temp_instances: int = 2,
     denoising: DenoisingQueryGenerator | None = None,
 ) -> Sparse4DHead:
@@ -130,6 +131,7 @@ def build_camera_head(
                 channels=IMAGE_CHANNELS,
                 time_offset_embed=time_offset_embed,
                 time_offset_shift=time_offset_shift,
+                detach_sampling_anchor=detach_sampling_anchor,
             ),
         )
     )
