@@ -146,7 +146,7 @@ class StoredResultsTestCase(unittest.TestCase):
             clone.compute_local(writer, log)
             log.write(writer)
             writer.finish(epoch=0, global_step=0)
-        return clone.finalize(ResultReader(directory, stage, world_size, num_expected_frames))
+        return clone.aggregate(ResultReader(directory, stage, world_size, num_expected_frames))
 
     def in_memory(
         self,

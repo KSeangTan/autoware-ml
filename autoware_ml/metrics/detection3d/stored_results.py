@@ -43,28 +43,31 @@ class StoredDetectionResults(DetectionResults):
     """
 
     def __init__(
-        self, reader: ResultReader, bucket: MatchBucket, class_names: tuple[str, ...] | None
+        self,
+        reader: ResultReader,
+        bucket: MatchBucket,
+        covered_slice: str | None,
+        class_names: tuple[str, ...] | None,
     ) -> None:
         """Point at a bucket, nothing is read yet.
 
         Args:
             reader: Reader of the result files.
             bucket: Suite, slice and range window.
+            covered_slice: Name of the slice in the ``frames`` table, ``None`` for the whole scene.
             class_names: Class names in label order, or ``None``.
         """
         self.class_names = class_names
         self._reader = reader
         self._bucket = bucket
+        self._covered_slice = covered_slice
         self._counts: BoxCountsByLabel | None = None
         self._ap_metrics: dict[tuple[int, float], ApMetrics] = {}
 
     @property
     def num_frames(self) -> int:
         """Frames of the slice, the ones without a box included."""
-        bucket = self._bucket
-        return self._reader.num_scored_frames(
-            covered_slice_key(bucket.suite, bucket.slice_name) if bucket.slice_name else None
-        )
+        return self._reader.num_scored_frames(self._covered_slice)
 
     def box_counts(self) -> BoxCountsByLabel:
         """Count the boxes of every label, memoized.
@@ -76,7 +79,7 @@ class StoredDetectionResults(DetectionResults):
             counts = BoxCountsByLabel(Counter(), Counter())
             for label in self._reader.labels(self._bucket):
                 rows = self._reader.read_matches(self._bucket, label, ["kind"])
-                num_gt = _count(rows["kind"], BoxKind.GROUND_TRUTH)
+                num_gt = self._count(rows["kind"], BoxKind.GROUND_TRUTH)
                 counts.gt[label] = num_gt
                 counts.pred[label] = rows.num_rows - num_gt
             self._counts = counts
@@ -110,8 +113,8 @@ class StoredDetectionResults(DetectionResults):
         rows = self._reader.read_matches(
             self._bucket, label, ["kind", "pred_id", "score", status_name]
         )
-        num_gt = _count(rows["kind"], BoxKind.GROUND_TRUTH)
-        status = _as_text(rows[status_name])
+        num_gt = self._count(rows["kind"], BoxKind.GROUND_TRUTH)
+        status = self._as_text(rows[status_name])
         is_tp = pc.equal(status, MatchStatus.TRUE_POSITIVE.value)
         is_fp = pc.equal(status, MatchStatus.FALSE_POSITIVE.value)
         counted = rows.append_column("is_tp", is_tp).filter(pc.or_(is_tp, is_fp))
@@ -140,23 +143,10 @@ class StoredDetectionResults(DetectionResults):
             self._ap_metrics[key] = ap_metrics(self.scored_matches(label, threshold))
         return self._ap_metrics[key]
 
+    @staticmethod
+    def _as_text(column: pa.ChunkedArray) -> pa.ChunkedArray:
+        return column.cast(pa.string())
 
-def covered_slice_key(suite: str, slice_name: str) -> str:
-    """Name of a filtered slice in the ``covered_slices`` column of the ``frames`` table.
-
-    Args:
-        suite: Log prefix of the suite.
-        slice_name: Name of the filter.
-
-    Returns:
-        The name.
-    """
-    return f"{suite}/{slice_name}"
-
-
-def _as_text(column: pa.ChunkedArray) -> pa.ChunkedArray:
-    return column.cast(pa.string())
-
-
-def _count(column: pa.ChunkedArray, value: BoxKind) -> int:
-    return int(pc.sum(pc.equal(_as_text(column), value.value)).as_py() or 0)
+    @classmethod
+    def _count(cls, column: pa.ChunkedArray, value: BoxKind) -> int:
+        return int(pc.sum(pc.equal(cls._as_text(column), value.value)).as_py() or 0)

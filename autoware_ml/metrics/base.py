@@ -37,7 +37,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
+from typing import Any, ClassVar, Generic, TypeVar
 
 from jaxtyping import Bool, Float
 import numpy as np
@@ -48,11 +48,6 @@ import torchmetrics
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
-
-if TYPE_CHECKING:
-    from autoware_ml.metrics.results.frame_log import FrameLog
-    from autoware_ml.metrics.results.reader import ResultReader
-    from autoware_ml.metrics.results.writer import ResultWriter
 
 logger = logging.getLogger(__name__)
 
@@ -553,31 +548,22 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
     def stores_results(self) -> bool:
         """Whether the suite goes through the result files at its stage.
 
-        Every rank then evaluates only its own frames in :meth:`compute_local` and rank 0 reads
-        the files of all ranks in :meth:`finalize`. Any other suite gathers its state in
+        Only a detection suite can: every rank then evaluates its own frames and rank 0 computes
+        the metrics from the files of all ranks. Any other suite gathers its state in
         :meth:`result`.
         """
         return False
 
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
-        """Evaluate the frames of this rank and write the outcome. Called on every rank.
+    def covered_slice_key(self, slice_name: str) -> str:
+        """Name of a filtered slice in the ``covered_slices`` column of the ``frames`` table.
 
         Args:
-            writer: Writer of the result files of this rank.
-            frames: Frames this rank evaluated.
-        """
-        raise NotImplementedError(f"{type(self).__name__} writes no result files.")
-
-    def finalize(self, reader: ResultReader) -> MetricReport:
-        """Compute the metrics from the result files of every rank. Called on rank 0 only.
-
-        Args:
-            reader: Reader of the result files.
+            slice_name: Name of the filter.
 
         Returns:
-            The suite's report.
+            The name, which starts with the log prefix of the suite.
         """
-        raise NotImplementedError(f"{type(self).__name__} reads no result files.")
+        return f"{self.prefix}/{slice_name}"
 
     def compute(self) -> MetricReport:
         """Build state and run metrics across the filter and range axes.

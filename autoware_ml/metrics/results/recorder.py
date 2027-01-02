@@ -22,7 +22,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from autoware_ml.metrics.base import EvalStage, MetricSuite
-from autoware_ml.metrics.detection3d.box_tables import append_box_tables
+from autoware_ml.metrics.detection3d.box_tables import BoxTableWriter
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.report import MetricReport
@@ -84,13 +84,13 @@ class ResultRecorder:
         """
         self.directory = directory
         self._stage = stage
-        self._suites = [suite for suite in suites if suite.stores_results]
+        self._suites = [
+            suite
+            for suite in suites
+            if isinstance(suite, Detection3DMetricSuite) and suite.stores_results
+        ]
         self._exchange = exchange
         self._frames = FrameLog(is_streaming)
-        self._box_class_names = next(
-            (suite.class_names for suite in suites if isinstance(suite, Detection3DMetricSuite)),
-            None,
-        )
         thresholds = {
             threshold
             for suite in self._suites
@@ -105,6 +105,11 @@ class ResultRecorder:
             tables,
             sorted(thresholds),
         )
+        box_class_names = next(
+            (suite.class_names for suite in suites if isinstance(suite, Detection3DMetricSuite)),
+            None,
+        )
+        self._box_writer = BoxTableWriter(self._writer, box_class_names)
 
     def update(self, eval_output: EvalOutput) -> None:
         """Note the frames of a batch and write their boxes when asked to.
@@ -123,7 +128,7 @@ class ResultRecorder:
             if (record := self._frames.add(lane, frame)) is not None
         ]
         if ResultTable.BBOX_PREDICTIONS in self._writer.tables:
-            append_box_tables(self._writer, added, self._box_class_names)
+            self._box_writer.append(added)
 
     def reports(
         self, epoch: int, global_step: int, num_expected_frames: int | None
@@ -162,6 +167,6 @@ class ResultRecorder:
         reader = ResultReader(
             self.directory, self._stage, self._exchange.world_size, num_expected_frames
         )
-        reports = {suite.prefix: suite.finalize(reader) for suite in self._suites}
+        reports = {suite.prefix: suite.aggregate(reader) for suite in self._suites}
         reader.close()
         return reports

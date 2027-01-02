@@ -44,7 +44,7 @@ from autoware_ml.metrics.base import (
 )
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.class_groups import fold_labels_tensor
-from autoware_ml.metrics.detection3d.box_matches import write_box_matches
+from autoware_ml.metrics.detection3d.box_matches import BoxMatchWriter
 from autoware_ml.metrics.detection3d.matching import (
     Detection3DState,
     clip_to_range,
@@ -53,10 +53,7 @@ from autoware_ml.metrics.detection3d.matching import (
 )
 from autoware_ml.metrics.detection3d.naming import metric_token
 from autoware_ml.metrics.detection3d.observation import StreamObserver
-from autoware_ml.metrics.detection3d.stored_results import (
-    StoredDetectionResults,
-    covered_slice_key,
-)
+from autoware_ml.metrics.detection3d.stored_results import StoredDetectionResults
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
@@ -215,28 +212,25 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
         """
+        match_writer = BoxMatchWriter(writer, frames, self._report_names, self.match_cost)
         for metric_filter, components in self._filter_groups(self.active_components()):
             samples = self._collect_samples(metric_filter, with_ids=True)
             if metric_filter.name:
                 frames.cover(
-                    covered_slice_key(self.prefix, metric_filter.name),
+                    self.covered_slice_key(metric_filter.name),
                     [sample.frame_id for sample in samples],
                 )
             if all(component.range_invariant for component in components):
                 continue
             thresholds = sorted({t for c in components for t in c.match_thresholds})
             for metric_range, suffix in self._stage_windows():
-                write_box_matches(
-                    writer,
-                    frames,
+                match_writer.write(
                     MatchBucket(self.prefix, metric_filter.name, suffix),
                     samples if metric_range is None else clip_to_range(samples, metric_range),
-                    self._report_names,
                     thresholds,
-                    self.match_cost,
                 )
 
-    def finalize(self, reader: ResultReader) -> MetricReport:
+    def aggregate(self, reader: ResultReader) -> MetricReport:
         """Compute the metrics from the matches of every rank.
 
         Args:
@@ -247,7 +241,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         """
         for metric_filter, _ in self._filter_groups(self.active_components()):
             if metric_filter.name:
-                key = covered_slice_key(self.prefix, metric_filter.name)
+                key = self.covered_slice_key(metric_filter.name)
                 self._log_filter_coverage(
                     metric_filter, reader.num_scored_frames(key), reader.num_scored_frames()
                 )
@@ -260,6 +254,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                     metric_filter.name,
                     "" if metric_range is None else range_suffix(metric_range),
                 ),
+                self.covered_slice_key(metric_filter.name) if metric_filter.name else None,
                 self._report_names,
             ),
         )
