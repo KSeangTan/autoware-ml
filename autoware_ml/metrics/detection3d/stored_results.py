@@ -32,6 +32,7 @@ from autoware_ml.metrics.detection3d.matching import (
     curve_metrics,
     match_curve,
 )
+from autoware_ml.metrics.detection3d.schemas import BoxKind, DetectionMatchesTable
 from autoware_ml.metrics.detection3d.structures import (
     ApMetrics,
     BoxTtc,
@@ -42,16 +43,7 @@ from autoware_ml.metrics.detection3d.structures import (
     ScoredMatches,
 )
 from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
-from autoware_ml.metrics.results.schemas import (
-    BoxKind,
-    MatchStatus,
-    class_agnostic_column,
-    error_column,
-    matched_id_column,
-    matched_label_column,
-    matched_score_column,
-    status_column,
-)
+from autoware_ml.metrics.results.schemas import MatchStatus
 from autoware_ml.types.metrics import MatchCost
 
 
@@ -183,7 +175,10 @@ class StoredDetectionResults(DetectionResults):
         if key not in self._curves:
             predictions = self._predictions_of(label)
             is_tp, counted = self._outcome(label, threshold)
-            names = [error_column(error, threshold) for error in MatchErrors._fields]
+            names = [
+                DetectionMatchesTable.error_column(error, threshold)
+                for error in MatchErrors._fields
+            ]
             rows = self._reader.read_matches(self._bucket, label, names)
             order = predictions.rows[counted]
             self._curves[key] = match_curve(
@@ -227,7 +222,7 @@ class StoredDetectionResults(DetectionResults):
         self, label: int, threshold: float
     ) -> tuple[Bool[np.ndarray, " num_predictions"], Bool[np.ndarray, " num_predictions"]]:
         """Which predictions are true positives and which count at all, in score order."""
-        name = status_column(threshold)
+        name = DetectionMatchesTable.status_column(threshold)
         status = self._reader.read_matches(self._bucket, label, [name])[name]
         order = self._predictions_of(label).rows
         is_tp = self._equals(status, MatchStatus.TRUE_POSITIVE)[order]
@@ -244,7 +239,7 @@ class StoredDetectionResults(DetectionResults):
             Seconds to the collision of the matched ground truth box of a true positive, and of
             the prediction itself for a false positive.
         """
-        id_name = matched_id_column(threshold)
+        id_name = DetectionMatchesTable.matched_id_column(threshold)
         rows = self._reader.read_matches(self._bucket, label, ["kind", "gt_id", id_name, "ttc"])
         is_tp, counted = self._outcome(label, threshold)
         order = self._predictions_of(label).rows
@@ -286,9 +281,13 @@ class StoredDetectionResults(DetectionResults):
         Returns:
             The outcome of every prediction and ground truth box of the class.
         """
-        status = class_agnostic_column(status_column(threshold))
-        matched_score = class_agnostic_column(matched_score_column(threshold))
-        matched_label = matched_label_column(threshold)
+        status = DetectionMatchesTable.class_agnostic_column(
+            DetectionMatchesTable.status_column(threshold)
+        )
+        matched_score = DetectionMatchesTable.class_agnostic_column(
+            DetectionMatchesTable.matched_score_column(threshold)
+        )
+        matched_label = DetectionMatchesTable.matched_label_column(threshold)
         rows = self._reader.read_matches(
             self._bucket, label, ["kind", "score", status, matched_score, matched_label]
         )

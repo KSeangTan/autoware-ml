@@ -45,6 +45,7 @@ from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tracking3d.results import StoredTrackingResults, TrackingState
+from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import TrackingFrame
 from autoware_ml.metrics.tracking3d.tracking_tables import TrackingTableWriter
@@ -283,8 +284,8 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             The tables.
         """
         if writes_boxes:
-            return [ResultTable.TRACKING_COUNTS, ResultTable.TRACKING_MATCHES]
-        return [ResultTable.TRACKING_COUNTS]
+            return [TrackingCountsTable(), TrackingMatchesTable()]
+        return [TrackingCountsTable()]
 
     def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
         """Match every stream of this rank and write what the metrics count.
@@ -307,7 +308,7 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             tables.append_counts(
                 stream_id, stream, match, self.score_threshold, with_identity, with_hota
             )
-            if ResultTable.TRACKING_MATCHES in writer.tables:
+            if TrackingMatchesTable in writer.tables:
                 tables.append_matches(match)
             for score_threshold in sweep:
                 match = TrackingStreamMatch(stream, self.match_distance, score_threshold)

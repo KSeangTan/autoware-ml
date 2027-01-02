@@ -60,6 +60,9 @@ the number of rows of every table.
 | `bbox_predictions`  | predicted box, before any filter of a suite             | at the `evaluation.box_table_stages`                         |
 | `bbox_gt`           | ground truth box, before any filter of a suite          | at the `evaluation.box_table_stages`                         |
 
+Every table is a class in the `schemas.py` of its task, `metrics/detection3d/schemas.py` and
+`metrics/tracking3d/schemas.py`. `metrics/results/schemas.py` holds their base classes and `frames`.
+
 Every table but `tracking_counts` starts with the same columns, so each file can be read on its
 own:
 

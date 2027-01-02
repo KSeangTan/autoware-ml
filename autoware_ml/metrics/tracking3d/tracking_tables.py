@@ -25,8 +25,9 @@ import pyarrow as pa
 from jaxtyping import Bool, Float, Int64, Shaped
 
 from autoware_ml.metrics.results.frame_log import FrameLog
-from autoware_ml.metrics.results.schemas import MatchStatus, ResultTable, hota_column
+from autoware_ml.metrics.results.schemas import MatchStatus
 from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.stream_counts import ClassFrameMatch, TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import HotaCounts, IdentityCounts, TrackingFrame
 
@@ -167,7 +168,7 @@ class TrackingTableWriter:
                     **match.clear_mot_counts(label).model_dump(),
                     **{name: identity.get(name) for name in IdentityCounts.model_fields},
                     **{
-                        hota_column(name): None
+                        TrackingCountsTable.hota_column(name): None
                         if curve is None
                         else [getattr(counts, name) for counts in curve]
                         for name in HotaCounts.model_fields
@@ -175,7 +176,7 @@ class TrackingTableWriter:
                 }
             )
         self._writer.append(
-            ResultTable.TRACKING_COUNTS,
+            TrackingCountsTable,
             {name: pa.array([row[name] for row in rows]) for name in rows[0]},
         )
 
@@ -195,7 +196,7 @@ class TrackingTableWriter:
         rows = _MatchRows(*(np.concatenate(column) for column in zip(*frame_rows, strict=True)))
         no_gt, no_pred = ~rows.has_gt, ~rows.has_pred
         self._writer.append(
-            ResultTable.TRACKING_MATCHES,
+            TrackingMatchesTable,
             {
                 **self._frames.columns_of(rows.frame_id.tolist()),
                 "suite": pa.array([self._suite] * len(no_gt)),

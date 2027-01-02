@@ -31,21 +31,11 @@ from autoware_ml.metrics.detection3d.matching import (
     sample_ttc,
 )
 from autoware_ml.metrics.detection3d.naming import label_metric_name
+from autoware_ml.metrics.detection3d.schemas import BoxKind, DetectionMatchesTable
 from autoware_ml.metrics.detection3d.structures import Detection3DSample, MatchErrors
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket
-from autoware_ml.metrics.results.schemas import (
-    BoxKind,
-    MatchLayout,
-    MatchStatus,
-    ResultTable,
-    class_agnostic_column,
-    error_column,
-    matched_id_column,
-    matched_label_column,
-    matched_score_column,
-    status_column,
-)
+from autoware_ml.metrics.results.schemas import MatchStatus
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
@@ -159,14 +149,14 @@ class BoxMatchWriter:
         self,
         bucket: MatchBucket,
         samples: Sequence[Detection3DSample],
-        layout: MatchLayout,
+        table: DetectionMatchesTable,
     ) -> None:
         """Match the samples of one bucket and write a row for every box.
 
         Args:
             bucket: Suite, slice and range window of the samples.
             samples: The boxes of the bucket, with their ids.
-            layout: Match columns the metrics of the bucket read.
+            table: The table with the match columns the metrics of the bucket read.
 
         Raises:
             ValueError: If a metric reads the time-to-collision and the samples carry none.
@@ -188,11 +178,11 @@ class BoxMatchWriter:
             [sample.ignored_gt_boxes for sample in samples],
             [sample.ignored_gt_labels for sample in samples],
         )
-        ttc = [sample_ttc(sample) for sample in samples] if layout.ttc else []
+        ttc = [sample_ttc(sample) for sample in samples] if table.ttc else []
         pred_ttc = np.concatenate([np.zeros(0), *(frame.pred for frame in ttc)])
         gt_ttc = np.concatenate([np.zeros(0), *(frame.gt for frame in ttc)])
         class_agnostic = self._match(
-            pred, gt, ignored, layout.class_agnostic_thresholds, MatchCost.CENTER
+            pred, gt, ignored, table.class_agnostic_thresholds, MatchCost.CENTER
         )
         frame_ids = np.array([sample.frame_id for sample in samples], dtype=np.int64)
         # A label outside the class names gets rows too, the box totals count it
@@ -203,7 +193,7 @@ class BoxMatchWriter:
                 label_pred,
                 label_gt,
                 ignored.select(ignored.labels == label),
-                layout.thresholds,
+                table.thresholds,
                 self._match_cost,
             )
             is_named = self._class_names is not None and 0 <= label < len(self._class_names)
@@ -230,23 +220,25 @@ class BoxMatchWriter:
                     mask=~is_pred,
                 ),
             }
-            if layout.ttc:
+            if table.ttc:
                 row_ttc = np.concatenate([pred_ttc[pred_mask], gt_ttc[gt_mask]])
                 columns["ttc"] = pa.array(row_ttc.astype(np.float32))
-            for threshold, outcome in zip(layout.thresholds, outcomes, strict=True):
+            for threshold, outcome in zip(table.thresholds, outcomes, strict=True):
                 columns |= self._match_columns(threshold, outcome, label_pred, label_gt)
-                if threshold in layout.error_thresholds:
+                if threshold in table.error_thresholds:
                     columns |= self._error_columns(threshold, outcome, label_pred, label_gt)
             for threshold, every_class in zip(
-                layout.class_agnostic_thresholds, class_agnostic, strict=True
+                table.class_agnostic_thresholds, class_agnostic, strict=True
             ):
                 outcome = every_class.select(pred_mask, gt_mask)
                 columns |= {
-                    class_agnostic_column(name): column
+                    DetectionMatchesTable.class_agnostic_column(name): column
                     for name, column in self._match_columns(threshold, outcome, pred, gt).items()
                 }
-                columns[matched_label_column(threshold)] = self._matched_labels(outcome, pred, gt)
-            self._writer.write(ResultTable.DETECTION_MATCHES, columns)
+                columns[DetectionMatchesTable.matched_label_column(threshold)] = (
+                    self._matched_labels(outcome, pred, gt)
+                )
+            self._writer.write(DetectionMatchesTable, columns)
 
     @staticmethod
     def _match(
@@ -321,13 +313,13 @@ class BoxMatchWriter:
         matched_scores = np.zeros(len(matched_ids), dtype=np.float32)
         matched_scores[len(pred_hit) :][gt_hit] = pred.scores[outcome.gt_match[gt_hit]]
         return {
-            status_column(threshold): self._coded(
+            DetectionMatchesTable.status_column(threshold): self._coded(
                 np.concatenate([outcome.pred_status, outcome.gt_status]), _STATUSES
             ),
-            matched_id_column(threshold): pa.array(
+            DetectionMatchesTable.matched_id_column(threshold): pa.array(
                 matched_ids, pa.int32(), mask=~np.concatenate([pred_hit, gt_hit])
             ),
-            matched_score_column(threshold): pa.array(
+            DetectionMatchesTable.matched_score_column(threshold): pa.array(
                 matched_scores,
                 pa.float32(),
                 mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
@@ -346,7 +338,9 @@ class BoxMatchWriter:
         for name, values in zip(MatchErrors._fields, errors, strict=True):
             column = np.zeros(len(hit))
             column[hit] = values
-            columns[error_column(name, threshold)] = pa.array(column, mask=~hit)
+            columns[DetectionMatchesTable.error_column(name, threshold)] = pa.array(
+                column, mask=~hit
+            )
         return columns
 
     @staticmethod

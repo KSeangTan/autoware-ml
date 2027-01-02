@@ -48,7 +48,7 @@ from autoware_ml.metrics.filters import CorridorFilter
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.schemas import FramesTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
@@ -200,8 +200,7 @@ class StoredResultsTestCase(unittest.TestCase):
                 stage,
                 rank,
                 world_size,
-                [ResultTable.FRAMES, ResultTable.DETECTION_MATCHES],
-                MatchLayout.of_metrics(clone.active_components()),
+                [FramesTable(), *clone.result_tables(writes_boxes=False)],
             )
             for lane, frame in enumerate(frames):
                 log.add(lane, frame)

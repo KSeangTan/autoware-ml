@@ -22,13 +22,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from autoware_ml.metrics.results.schemas import (
-    FORMAT_VERSION,
-    MatchLayout,
-    RankMarker,
-    ResultTable,
-    table_schema,
-)
+from autoware_ml.metrics.results.schemas import FORMAT_VERSION, RankMarker, ResultTable
 from autoware_ml.metrics.base import EvalStage
 
 
@@ -50,7 +44,6 @@ class ResultWriter:
         rank: int,
         world_size: int,
         tables: Sequence[ResultTable],
-        match_layout: MatchLayout,
     ) -> None:
         """Delete what an earlier attempt of this rank left behind and open the files.
 
@@ -59,8 +52,7 @@ class ResultWriter:
             stage: Evaluation stage.
             rank: This rank.
             world_size: Number of ranks.
-            tables: Tables this evaluation writes, the same on every rank.
-            match_layout: Match columns of ``detection_matches``, the same on every rank.
+            tables: Tables this evaluation writes with their columns, the same on every rank.
         """
         self.directory = directory
         self.stage = stage
@@ -68,18 +60,20 @@ class ResultWriter:
         self.world_size = world_size
         directory.mkdir(parents=True, exist_ok=True)
         self._delete_stale_files()
-        self._schemas = {table: table_schema(table, match_layout) for table in tables}
+        self._schemas = {type(table): table.schema() for table in tables}
         self._files = {
             table: pq.ParquetWriter(self._temporary_path(table), schema, compression="zstd")
             for table, schema in self._schemas.items()
         }
-        self._num_rows = dict.fromkeys(tables, 0)
-        self._pending: dict[ResultTable, list[pa.Table]] = {table: [] for table in tables}
+        self._num_rows = dict.fromkeys(self._schemas, 0)
+        self._pending: dict[type[ResultTable], list[pa.Table]] = {
+            table: [] for table in self._schemas
+        }
 
-    def _path(self, table: ResultTable) -> Path:
+    def _path(self, table: type[ResultTable]) -> Path:
         return self.directory / table.file_name(self.stage, self.rank)
 
-    def _temporary_path(self, table: ResultTable) -> Path:
+    def _temporary_path(self, table: type[ResultTable]) -> Path:
         return self.directory / f".{table.file_name(self.stage, self.rank)}.tmp"
 
     def _delete_stale_files(self) -> None:
@@ -95,15 +89,15 @@ class ResultWriter:
         for rank in ranks:
             # The marker first: without it nobody takes the remaining files for complete
             (self.directory / RankMarker.file_name(rank)).unlink(missing_ok=True)
-            for table in ResultTable:
-                (self.directory / table.file_name(self.stage, rank)).unlink(missing_ok=True)
+            for path in ResultTable.files_of_rank(self.directory, self.stage, rank):
+                path.unlink(missing_ok=True)
 
     @property
-    def tables(self) -> tuple[ResultTable, ...]:
+    def tables(self) -> tuple[type[ResultTable], ...]:
         """Tables this evaluation writes."""
         return tuple(self._schemas)
 
-    def write(self, table: ResultTable, columns: Mapping[str, pa.Array]) -> None:
+    def write(self, table: type[ResultTable], columns: Mapping[str, pa.Array]) -> None:
         """Write rows as row groups of their own.
 
         The reader skips the row groups of other classes and windows, so the rows of one call
@@ -115,7 +109,7 @@ class ResultWriter:
         """
         self._write_rows(table, self._to_rows(table, columns))
 
-    def append(self, table: ResultTable, columns: Mapping[str, pa.Array]) -> None:
+    def append(self, table: type[ResultTable], columns: Mapping[str, pa.Array]) -> None:
         """Write rows that come in small pieces, buffered into larger row groups.
 
         Args:
@@ -127,14 +121,14 @@ class ResultWriter:
         if sum(rows.num_rows for rows in pending) >= self.APPEND_ROWS:
             self._flush(table)
 
-    def _to_rows(self, table: ResultTable, columns: Mapping[str, pa.Array]) -> pa.Table:
+    def _to_rows(self, table: type[ResultTable], columns: Mapping[str, pa.Array]) -> pa.Table:
         schema = self._schemas[table]
         unknown = sorted(set(columns) - set(schema.names))
         missing = sorted(
             field.name for field in schema if not field.nullable and field.name not in columns
         )
         if unknown or missing:
-            raise ValueError(f"Table {table.value} misses {missing} and does not hold {unknown}.")
+            raise ValueError(f"Table {table.name} misses {missing} and does not hold {unknown}.")
         num_rows = len(next(iter(columns.values())))
         return pa.table(
             [
@@ -146,13 +140,13 @@ class ResultWriter:
             schema=schema,
         )
 
-    def _write_rows(self, table: ResultTable, rows: pa.Table) -> None:
+    def _write_rows(self, table: type[ResultTable], rows: pa.Table) -> None:
         if rows.num_rows == 0:
             return
         self._files[table].write_table(rows)
         self._num_rows[table] += rows.num_rows
 
-    def _flush(self, table: ResultTable) -> None:
+    def _flush(self, table: type[ResultTable]) -> None:
         pending = self._pending[table]
         if pending:
             self._write_rows(
@@ -178,7 +172,7 @@ class ResultWriter:
             world_size=self.world_size,
             epoch=epoch,
             global_step=global_step,
-            num_rows=self._num_rows,
+            num_rows={table.name: count for table, count in self._num_rows.items()},
         )
         path = self.directory / RankMarker.file_name(self.rank)
         temporary_path = path.with_name(f".{path.name}.tmp")
