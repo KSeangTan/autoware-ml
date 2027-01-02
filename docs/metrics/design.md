@@ -250,7 +250,9 @@ velocity error instead of failing.
 Every metric can be reported over orthogonal, purely configurational axes.
 
 **Ranges.** Radial distance windows. Every key a metric emits is also emitted per range with a
-distance suffix. Detection clips boxes per range, segmentation buckets points.
+distance suffix. Detection clips boxes per range, segmentation buckets points. A range is reported
+at its `stages`, validation and test by default. The 0-121 m window of T4Dataset detection is test
+only: it holds nearly every box of the unclipped metrics, so validation would match them twice.
 
 ![Concentric radial distance bins around ego. Every object or point falls into the bin of its distance from ego, and every metric key is emitted once per bin in addition to the unbinned value.](figures/design/range.svg)
 

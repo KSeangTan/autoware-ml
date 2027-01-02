@@ -56,6 +56,11 @@ autoware-ml train --config-name <task>/<model>/<config> \
     --resume-checkpoint mlruns/<experiment_group_name>/<experiment_name>/<run_id>/artifacts/checkpoints/last.ckpt
 ```
 
+`last.ckpt` is written when a validation starts and again when it has finished. After a validation
+that failed, hung or ran into the time limit, the resumed run therefore continues with the epoch
+after it. The interrupted validation is not repeated, evaluate `last.ckpt` with `autoware-ml test`
+when you need its metrics.
+
 ## Testing
 
 Evaluate a trained checkpoint with the same task config:

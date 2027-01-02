@@ -26,6 +26,13 @@ callbacks:
     enable_version_counter: false
     save_on_train_epoch_end: false
 
+  # Writes last.ckpt when validation starts, model_checkpoint_last writes it again after the
+  # validation. A validation that fails or hangs then does not cost the epoch it follows.
+  pre_validation_checkpoint:
+    _target_: autoware_ml.callbacks.pre_validation_checkpoint.PreValidationCheckpoint
+    dirpath: ${hydra:run.dir}/checkpoints
+    filename: last
+
   early_stopping:
     _target_: autoware_ml.callbacks.early_stopping.EarlyStopping
     monitor: val/loss
