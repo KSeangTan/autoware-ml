@@ -17,35 +17,36 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 
 import numpy as np
 
-from autoware_ml.metrics.base import EvalStage, Metric
+from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.report import MetricReport
-from autoware_ml.metrics.tracking3d.structures import ClearMotCounts, TrackingState
-from autoware_ml.metrics.tracking3d.tracking_matcher import ClearMotMatch, ClearMotStreamMatcher
+from autoware_ml.metrics.tracking3d.results import TrackingMetric, TrackingResults
+from autoware_ml.metrics.tracking3d.structures import ClearMotCounts
 from autoware_ml.utils.arithmetic import safe_division
 
 
-class Mota(Metric[TrackingState]):
+class Mota(TrackingMetric):
     """MOTA, MOTP and ID switches overall and per class, fragmentations overall.
 
     MOTP is the mean BEV center distance of the matches in meters. A metric is NaN where the count
     it divides by is zero.
     """
 
-    def evaluate(self, state: TrackingState, stage: EvalStage) -> MetricReport:
-        """Run the CLEAR MOT matching over every stream.
+    needs_score_sweep = True
+
+    def evaluate(self, state: TrackingResults, stage: EvalStage) -> MetricReport:
+        """Report the CLEAR MOT metrics from the counts of every class.
 
         Args:
-            state: Frames of every stream.
+            state: Tracking results of every stream.
             stage: Evaluation stage being reported.
 
         Returns:
             The tracking report.
         """
-        counts = self._clear_mot_counts(state, state.score_threshold)
+        counts = state.clear_mot_counts(state.score_threshold)
         report = MetricReport()
         totals = ClearMotCounts.total(counts.values())
         for label, label_counts in counts.items():
@@ -67,7 +68,7 @@ class Mota(Metric[TrackingState]):
         report.record("num_gt", float(totals.num_gt))
         # Best MOTA over the sweep, independent of the score calibration
         sweep = {
-            threshold: ClearMotCounts.total(self._clear_mot_counts(state, threshold).values()).mota
+            threshold: ClearMotCounts.total(state.clear_mot_counts(threshold).values()).mota
             for threshold in state.sweep_score_thresholds
         }
         sweep[state.score_threshold] = mota
@@ -80,67 +81,3 @@ class Mota(Metric[TrackingState]):
             math.nan if math.isnan(sweep[best_threshold]) else best_threshold,
         )
         return report
-
-    def _clear_mot_counts(
-        self, state: TrackingState, score_threshold: float
-    ) -> dict[int, ClearMotCounts]:
-        """Match the tracked boxes from ``score_threshold`` on and count the events per class.
-
-        Args:
-            state: Frames of every stream.
-            score_threshold: Score from which a tracked box counts.
-
-        Returns:
-            Event counts of every class.
-        """
-        counts: dict[int, ClearMotCounts] = defaultdict(ClearMotCounts)
-        for stream in state.streams:
-            last_match: dict[int, int] = {}
-            tracked: dict[int, bool] = {}
-            for matches in ClearMotStreamMatcher.match_stream(
-                stream, state.match_distance, score_threshold
-            ):
-                for label, match in matches.items():
-                    self._count_events(match, last_match, tracked, counts[label])
-        return counts
-
-    @staticmethod
-    def _count_events(
-        match: ClearMotMatch,
-        last_match: dict[int, int],
-        tracked: dict[int, bool],
-        counts: ClearMotCounts,
-    ) -> None:
-        """Count the CLEAR MOT events of one class in one frame.
-
-        A tracked box left out of the match counts as neither a match nor a false positive.
-
-        Args:
-            match: CLEAR MOT match of the class in the frame.
-            last_match: Track every ground truth instance was last matched to, updated in place.
-            tracked: Whether every ground truth instance was matched in its previous frame, updated
-                in place.
-            counts: Event counts of the class, updated in place.
-        """
-        matcher, pairs = match.matcher, match.pairs
-        gt_ids, pred_ids = matcher.gt_ids, matcher.pred_ids
-
-        for gt_index, gt_id in enumerate(gt_ids.tolist()):
-            if gt_id not in tracked:
-                counts.num_gt_tracks += 1
-            matched = gt_index in pairs
-            if matched:
-                track_id = int(pred_ids[pairs[gt_index]])
-                if gt_id in last_match and last_match[gt_id] != track_id:
-                    counts.id_switches += 1
-                if gt_id in tracked and not tracked[gt_id] and gt_id in last_match:
-                    counts.fragmentations += 1
-                last_match[gt_id] = track_id
-            tracked[gt_id] = matched
-        matched_gt = np.fromiter(pairs.keys(), dtype=np.int64, count=len(pairs))
-        matched_pred = np.fromiter(pairs.values(), dtype=np.int64, count=len(pairs))
-        counts.num_gt += int(gt_ids.shape[0])
-        counts.tp += len(pairs)
-        counts.match_distance_sum += float(matcher.distance[matched_gt, matched_pred].sum())
-        counts.fn += int(gt_ids.shape[0]) - len(pairs)
-        counts.fp += int(match.unpaired.size) - int(match.left_out.size)

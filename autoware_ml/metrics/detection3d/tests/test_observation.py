@@ -27,6 +27,8 @@ from autoware_ml.metrics.detection3d.observation import StreamObserver
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame, Detection3DEvalOutput, EvalOutput
 from autoware_ml.metrics.report import MetricKey
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 
 def _boxes(*xs: float) -> torch.Tensor:
@@ -43,8 +45,10 @@ def _frame(
     instance_ids: list[int],
     num_points: list[int],
     pred_xs: tuple[float, ...] = (),
+    time: float = 0.0,
+    key_frame: bool = True,
 ) -> Detection3DEvalFrame:
-    """One key frame of cars of a scene."""
+    """One frame of cars of a scene, a key frame by default."""
     return Detection3DEvalFrame(
         predictions=Detection3DSamplePredictions(
             bboxes_3d=_boxes(*pred_xs),
@@ -55,12 +59,12 @@ def _frame(
         gt_labels=torch.zeros(len(gt_xs), dtype=torch.long),
         gt_num_points=torch.tensor(num_points, dtype=torch.long),
         gt_instance_ids=torch.tensor(instance_ids, dtype=torch.long),
-        key_frame=True,
+        key_frame=key_frame,
         frame_meta=FrameMetaSample(
             ego2global=torch.eye(4),
             scene_token=scene,
-            timestamp=0.0,
-            key_frame=True,
+            timestamp=time,
+            key_frame=key_frame,
         ),
     )
 
@@ -75,8 +79,8 @@ class TestStreamObserver(unittest.TestCase):
         observer = StreamObserver(min_observed_points=2)
 
         observed = [
-            observer.observe(0, _frame("a", (10.0,), [7], [points])).tolist()
-            for points in (1, 3, 0)
+            observer.observe(0, _frame("a", (10.0,), [7], [points], time=time)).tolist()
+            for time, points in enumerate((1, 3, 0))
         ]
 
         self.assertEqual(observed, [[False], [True], [True]])
@@ -101,12 +105,71 @@ class TestStreamObserver(unittest.TestCase):
         """
         observer = StreamObserver(min_observed_points=1)
         stream_ids = []
-        for lane, scene in ((0, "a"), (0, "a"), (1, "a"), (0, "b")):
-            observer.observe(lane, _frame(scene, (10.0,), [7], [5]))
+        for lane, scene, time in ((0, "a", 0.0), (0, "a", 1.0), (1, "a", 2.0), (0, "b", 0.0)):
+            observer.observe(lane, _frame(scene, (10.0,), [7], [5], time=time))
             stream_ids.append(observer.stream_id(lane))
 
         self.assertEqual(stream_ids[0], stream_ids[1])
         self.assertEqual(len(set(stream_ids)), 3)
+
+    def test_a_gap_the_memory_does_not_survive_starts_a_new_stream(self) -> None:
+        """
+        Input: a model whose memory survives 1 s, a lane with frames of one scene at 0, 1 and 3 s,
+          the object with points in the first alone.
+        Expected: the frame at 1 s continues the stream, the one at 3 s starts a new one that has
+          not observed the object.
+        """
+        observer = StreamObserver(1, StreamContinuity(max_stream_gap=1.0))
+        stream_ids, observed = [], []
+        for time, points in ((0.0, 5), (1.0, 0), (3.0, 0)):
+            observed += observer.observe(0, _frame("a", (10.0,), [7], [points], time=time)).tolist()
+            stream_ids.append(observer.stream_id(0))
+
+        self.assertEqual(observed, [True, True, False])
+        self.assertEqual(stream_ids, [0, 0, 1])
+
+    def test_the_frames_between_key_frames_bridge_the_gap(self) -> None:
+        """
+        Input: a model whose memory survives 1 s, key frames at 0 and 2 s, without and with a
+          followed frame at 1 s.
+        Expected: two streams without the frame, one with it, as the model passes through it.
+        """
+        for follows, num_streams in ((False, 2), (True, 1)):
+            with self.subTest(follows=follows):
+                observer = StreamObserver(1)
+                observer.follow_model(StreamContinuity(max_stream_gap=1.0))
+                observer.observe(0, _frame("a", (10.0,), [7], [5]))
+                first = observer.stream_id(0)
+                if follows:
+                    observer.follow(0, _frame("a", (), [], [], time=1.0, key_frame=False))
+                observer.observe(0, _frame("a", (10.0,), [7], [5], time=2.0))
+
+                self.assertEqual(len({first, observer.stream_id(0)}), num_streams)
+
+    def test_a_followed_frame_shows_no_object(self) -> None:
+        """
+        Input: a followed frame that holds the object with points, then a frame without points.
+        Expected: the object stays unobserved, only the scored frames observe.
+        """
+        observer = StreamObserver(min_observed_points=1)
+        observer.follow(0, _frame("a", (10.0,), [7], [5]))
+
+        observed = observer.observe(0, _frame("a", (10.0,), [7], [0], time=1.0))
+
+        self.assertEqual(observed.tolist(), [False])
+
+    def test_frames_out_of_time_order_are_refused(self) -> None:
+        """
+        Input: a lane serving a frame of its scene at the time of the previous one, and before it.
+        Expected: ValueError naming the lane and the scene, and no error in another scene.
+        """
+        for time in (5.0, 4.0):
+            with self.subTest(time=time):
+                observer = StreamObserver(min_observed_points=1)
+                observer.observe(0, _frame("a", (), [], [], time=5.0))
+                with self.assertRaisesRegex(ValueError, "position 0 .* scene 'a' .* time order"):
+                    observer.observe(0, _frame("a", (), [], [], time=time))
+                observer.observe(0, _frame("b", (), [], [], time=time))
 
     def test_the_stream_of_a_lane_without_frames_is_unknown(self) -> None:
         """
@@ -149,6 +212,38 @@ class TestObservedDetectionSuite(unittest.TestCase):
         self.assertEqual(report.metric_value(MetricKey(name="num_gts_car")), 1.0)
         self.assertAlmostEqual(report.metric_value(MetricKey(name="mAP_car")), 1.0)
         self.assertTrue(suite.requirements().gt_instance_ids)
+
+    def test_the_suite_follows_the_frames_between_key_frames(self) -> None:
+        """
+        Input: a model whose memory survives 1 s, a car seen at 0 s, a frame between key frames at
+          1 s, a padding slot repeating it and the car without points at 2 s.
+        Expected: the car stays observed, and the frame log gives the stream the same number.
+        """
+        continuity = StreamContinuity(max_stream_gap=1.0)
+        suite = Detection3DMetricSuite(
+            components=[BoxCounts()], class_names=("car",), min_observed_points=1
+        )
+        suite.observer.follow_model(continuity)
+        log = FrameLog(continuity)
+        between = _frame("a", (), [], [], time=1.0, key_frame=False)
+        frames = (
+            _frame("a", (10.0,), [1], [5]),
+            between,
+            between.model_copy(update={"is_padding": True}),
+            _frame("a", (10.0,), [1], [0], time=2.0),
+        )
+        records = []
+        for frame_id, frame in enumerate(frames):
+            records.append(log.add(0, frame.model_copy(update={"frame_id": frame_id})))
+            suite.update(EvalOutput(detection3d=Detection3DEvalOutput(frames=[frame])))
+
+        report = suite.result(EvalStage.VAL)
+
+        self.assertEqual(report.metric_value(MetricKey(name="num_gts_car")), 2.0)
+        self.assertIsNone(records[2])
+        self.assertEqual(
+            {record.stream_id for record in records if record}, {suite.observer.stream_id(0)}
+        )
 
     def test_a_fresh_epoch_forgets_what_the_streams_observed(self) -> None:
         """

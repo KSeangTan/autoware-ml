@@ -90,8 +90,8 @@ sequenceDiagram
 
 The diagram shows a suite that gathers its state. A suite whose active metrics all read stored
 results goes through [result files](result_files.md) instead: every rank matches its own frames and
-writes the matches, and rank 0 computes the metrics from the files. `stores_results` tells which
-way a suite goes. Nothing in the config selects it.
+writes the matches, or the counts of its streams, and rank 0 computes the metrics from the files.
+`stores_results` tells which way a suite goes. Nothing in the config selects it.
 
 ## Built-in suites
 
@@ -478,6 +478,10 @@ write nothing else: `match_thresholds` for the matches, `error_thresholds` for t
 their errors, `class_agnostic_thresholds` for the matching that ignores the classes, and
 `needs_ttc` for the time-to-collision. One metric without the flag makes its whole suite gather at
 the stages that metric runs in.
+
+A tracking metric that reads only the counts of `TrackingResults` derives from `TrackingMetric`. It
+names the counts it reads beside the CLEAR MOT counts at the score threshold: `needs_score_sweep`,
+`needs_identity_counts` and `needs_hota_curves`.
 
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
 new metric family that needs new state is a new suite, which implements `update` and `state_for`.

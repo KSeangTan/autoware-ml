@@ -26,20 +26,31 @@ localization thresholds.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from typing import Any
 
+import numpy as np
 import torch
-from jaxtyping import Float
+from jaxtyping import Float, Int64
 
-from autoware_ml.metrics.base import Metric, MetricFilter, MetricRange, MetricSuite
+from autoware_ml.metrics.base import Metric, MetricFilter, MetricRange
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.detection3d.matching import gt_keep_mask, labels_outside_classes
 from autoware_ml.metrics.detection3d.observation import StreamObserver
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
-from autoware_ml.metrics.tracking3d.structures import TrackingFrame, TrackingState
+from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.reader import ResultReader
+from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.metrics.tracking3d.results import StoredTrackingResults, TrackingState
+from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
+from autoware_ml.metrics.tracking3d.structures import TrackingFrame
+from autoware_ml.metrics.tracking3d.tracking_tables import TrackingTableWriter
 
 
-class TrackingMetricSuite(MetricSuite[TrackingState]):
+class TrackingMetricSuite(StoredResultSuite[TrackingState]):
     """Accumulate the tracked boxes of a temporal detector per stream."""
 
     prefix = "track"
@@ -92,7 +103,6 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
         for name in (
             "unscored",
             "stream_ids",
-            "timestamps",
             "gt_xy",
             "gt_labels",
             "gt_ids",
@@ -104,10 +114,22 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
             "ignored_labels",
         ):
             self.add_state(name, default=[], dist_reduce_fx=None)
+        self._forget_rows()
+
+    def _forget_rows(self) -> None:
+        """Clear the identities of the frames and boxes of this rank.
+
+        They are aligned with the list states and only go to the result files, so they are no
+        synced state.
+        """
+        self._frame_ids: list[int | None] = []
+        self._gt_rows: list[Int64[np.ndarray, " num_gts"]] = []
+        self._pred_rows: list[Int64[np.ndarray, " num_preds"]] = []
 
     def reset(self) -> None:
         """Clear the accumulated frames and forget what every stream observed."""
         super().reset()
+        self._forget_rows()
         self.observer.reset()
 
     def requirements(self) -> MetricRequirements:
@@ -133,14 +155,17 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
 
         Raises:
             ValueError: If the output carries no detection frames, a frame lacks its tracks or
-                timestamp, a label lies outside the classes, or a track holds two boxes of one
-                frame.
+                timestamp, is not later than the frame before it in its stream, a label lies
+                outside the classes, or a track holds two boxes of one frame.
         """
         output = eval_output.detection3d
         if output is None:
             raise ValueError(
                 "The tracking suite needs the detection3d frames, the eval output carries none."
             )
+        # The matching of the result files runs on the host. A state that is gathered stays on the
+        # device of the model, where the collectives of the GPUs need it.
+        host = torch.device("cpu") if self.stores_results else None
         for index, frame in enumerate(output.frames):
             prediction = frame.predictions
             if prediction.instance_ids is None:
@@ -149,19 +174,20 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
                 raise ValueError(
                     f"Frame {index} lacks its object identities or its scene and timestamp."
                 )
-            boxes = frame.gt_boxes.detach().float()
+            boxes = frame.gt_boxes.detach().to(device=host, dtype=torch.float32)
             device = boxes.device
             self.unscored.append(torch.tensor([not frame.scored], device=device))
-            self.timestamps.append(
-                torch.tensor([frame.frame_meta.timestamp], dtype=torch.float64, device=device)
-            )
             if not frame.scored:
+                if not frame.is_padding:
+                    self.observer.follow(index, frame)
                 # An unscored frame keeps empty entries so every rank gathers as many
                 self.stream_ids.append(torch.tensor([-1], dtype=torch.long, device=device))
-                self._append_empty_frame(boxes, prediction.bboxes_3d)
+                self._append_empty_frame(boxes, prediction.bboxes_3d.to(device=host))
+                no_rows = torch.zeros(0, dtype=torch.long)
+                self._note_rows(frame.frame_id, no_rows, no_rows)
                 continue
             self._note_frame()
-            labels = frame.gt_labels.long()
+            labels = frame.gt_labels.to(device=device, dtype=torch.long)
             num_classes = len(self.class_names)
             for name, frame_labels in (("ground truth", labels), ("tracked", prediction.labels_3d)):
                 if labels_outside_classes(frame_labels, num_classes):
@@ -181,26 +207,50 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
                     f"Frame {index} gives a track more than one box, a query decodes into one box."
                 )
             keep = tracked & (prediction.scores_3d >= self.min_score_threshold)
-            pred_boxes = prediction.bboxes_3d[keep].detach().float()
-            pred_labels = prediction.labels_3d[keep].long()
+            pred_boxes = prediction.bboxes_3d.detach().to(device=host, dtype=torch.float32)
+            keep = keep.to(pred_boxes.device)
+            pred_boxes = pred_boxes[keep]
+            pred_labels = prediction.labels_3d.to(pred_boxes.device)[keep].long()
             # The class distance bounds the tracked boxes as it bounds the ground truth
             near = gt_keep_mask(pred_boxes, pred_labels, None, self.max_distances, 0)
             pred_boxes = pred_boxes[near]
             pred_labels = pred_labels[near]
-            pred_scores = prediction.scores_3d[keep][near].detach().float()
-            pred_ids = prediction.instance_ids[keep][near].long()
+            pred_scores = prediction.scores_3d.detach().to(pred_boxes.device)[keep][near].float()
+            pred_ids = prediction.instance_ids.to(pred_boxes.device)[keep][near].long()
             # A box beyond the distance of its class, or one the stream has not observed, is
             # ignored, the matching lets an unmatched tracked box claim it
             ignored = ~observed
             self.gt_xy.append(boxes[observed, :2])
             self.gt_labels.append(labels[observed])
-            self.gt_ids.append(frame.gt_instance_ids[observed].long())
+            self.gt_ids.append(frame.gt_instance_ids.to(device)[observed].long())
             self.pred_xy.append(pred_boxes[:, :2])
             self.pred_labels.append(pred_labels)
             self.pred_ids.append(pred_ids)
             self.pred_scores.append(pred_scores)
             self.ignored_xy.append(boxes[ignored, :2])
             self.ignored_labels.append(labels[ignored])
+            self._note_rows(
+                frame.frame_id,
+                torch.nonzero(observed).flatten(),
+                torch.nonzero(keep).flatten()[near],
+            )
+
+    def _note_rows(
+        self,
+        frame_id: int | None,
+        gt_rows: Int64[torch.Tensor, " num_gts"],
+        pred_rows: Int64[torch.Tensor, " num_preds"],
+    ) -> None:
+        """Keep the identities of a frame and its boxes for the result files.
+
+        Args:
+            frame_id: Index of the frame in the evaluated split.
+            gt_rows: Rows of the counted ground truth boxes in the frame.
+            pred_rows: Rows of the kept tracked boxes among the predictions of the frame.
+        """
+        self._frame_ids.append(frame_id)
+        self._gt_rows.append(gt_rows.cpu().numpy())
+        self._pred_rows.append(pred_rows.cpu().numpy())
 
     def _append_empty_frame(
         self,
@@ -223,10 +273,70 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
         self.ignored_xy.append(gt_boxes[:0, :2])
         self.ignored_labels.append(torch.zeros(0, dtype=torch.long, device=gt_boxes.device))
 
+    def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
+        """The counts of every stream, and every match when the boxes are written too.
+
+        Args:
+            writes_boxes: Whether the evaluation writes the tables for analysis as well.
+
+        Returns:
+            The tables.
+        """
+        if writes_boxes:
+            return [ResultTable.TRACKING_COUNTS, ResultTable.TRACKING_MATCHES]
+        return [ResultTable.TRACKING_COUNTS]
+
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Match every stream of this rank and write what the metrics count.
+
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+        """
+        metrics = self.active_components()
+        with_identity = any(metric.needs_identity_counts for metric in metrics)
+        with_hota = any(metric.needs_hota_curves for metric in metrics)
+        sweep = (
+            sorted({*self.sweep_score_thresholds} - {self.score_threshold})
+            if any(metric.needs_score_sweep for metric in metrics)
+            else []
+        )
+        tables = TrackingTableWriter(writer, frames, self.prefix, self.class_names)
+        for stream_id, stream in self._collect_streams(with_rows=True).items():
+            match = TrackingStreamMatch(stream, self.match_distance, self.score_threshold)
+            tables.append_counts(
+                stream_id, stream, match, self.score_threshold, with_identity, with_hota
+            )
+            if ResultTable.TRACKING_MATCHES in writer.tables:
+                tables.append_matches(match)
+            for score_threshold in sweep:
+                match = TrackingStreamMatch(stream, self.match_distance, score_threshold)
+                tables.append_counts(stream_id, stream, match, score_threshold)
+
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        """Compute the metrics from the counts of every rank.
+
+        Args:
+            reader: Reader of the result files.
+
+        Returns:
+            The suite's report.
+        """
+        results = StoredTrackingResults(
+            reader,
+            self.prefix,
+            self.class_names,
+            self.score_threshold,
+            self.sweep_score_thresholds,
+        )
+        return self._compute_report(
+            self.active_components(), lambda metric_range, metric_filter: results
+        )
+
     def state_for(
         self, metric_range: MetricRange | None, metric_filter: MetricFilter
     ) -> TrackingState:
-        """Group the frames by stream and order every stream in time, without unscored frames.
+        """Group the frames by stream, without unscored frames.
 
         Args:
             metric_range: Unused, the suite refuses range windows.
@@ -234,40 +344,53 @@ class TrackingMetricSuite(MetricSuite[TrackingState]):
 
         Returns:
             Frames of every stream.
-
-        Raises:
-            ValueError: If a stream holds two frames of one timestamp.
         """
-        streams: dict[int, list[tuple[float, TrackingFrame]]] = defaultdict(list)
-        for index in range(len(self.stream_ids)):
-            if bool(self.unscored[index]):
-                continue
-            frame = TrackingFrame(
-                gt_xy=self.gt_xy[index].cpu().numpy(),
-                gt_labels=self.gt_labels[index].cpu().numpy(),
-                gt_ids=self.gt_ids[index].cpu().numpy(),
-                pred_xy=self.pred_xy[index].cpu().numpy(),
-                pred_labels=self.pred_labels[index].cpu().numpy(),
-                pred_ids=self.pred_ids[index].cpu().numpy(),
-                pred_scores=self.pred_scores[index].cpu().numpy(),
-                ignored_xy=self.ignored_xy[index].cpu().numpy(),
-                ignored_labels=self.ignored_labels[index].cpu().numpy(),
-            )
-            streams[int(self.stream_ids[index])].append((float(self.timestamps[index]), frame))
-        for stream_id, frames in streams.items():
-            timestamps = [timestamp for timestamp, _ in frames]
-            if len(set(timestamps)) != len(timestamps):
-                raise ValueError(
-                    f"Stream {stream_id} holds two frames of one timestamp, the sampler serves "
-                    "every frame of a stream once."
-                )
         return TrackingState(
-            streams=[
-                [frame for _, frame in sorted(frames, key=lambda item: item[0])]
-                for frames in streams.values()
-            ],
+            streams=list(self._collect_streams().values()),
             class_names=self.class_names,
             match_distance=self.match_distance,
             score_threshold=self.score_threshold,
             sweep_score_thresholds=self.sweep_score_thresholds,
         )
+
+    def _collect_streams(self, with_rows: bool = False) -> dict[int, list[TrackingFrame]]:
+        """The scored frames of every stream in time order.
+
+        The observer refuses a stream out of time order, and a stream lies on one rank, so the
+        frames of a stream come in the order they were added.
+
+        Args:
+            with_rows: Whether the frames name themselves and their boxes for the result files.
+                Only the frames of this rank have ids, so the state must not be gathered.
+
+        Returns:
+            The frames by stream.
+        """
+        streams: dict[int, list[TrackingFrame]] = defaultdict(list)
+        for index in range(len(self.stream_ids)):
+            if bool(self.unscored[index]):
+                continue
+            rows = (
+                {
+                    "frame_id": self._frame_ids[index],
+                    "gt_rows": self._gt_rows[index],
+                    "pred_rows": self._pred_rows[index],
+                }
+                if with_rows
+                else {}
+            )
+            streams[int(self.stream_ids[index])].append(
+                TrackingFrame(
+                    gt_xy=self.gt_xy[index].cpu().numpy(),
+                    gt_labels=self.gt_labels[index].cpu().numpy(),
+                    gt_ids=self.gt_ids[index].cpu().numpy(),
+                    pred_xy=self.pred_xy[index].cpu().numpy(),
+                    pred_labels=self.pred_labels[index].cpu().numpy(),
+                    pred_ids=self.pred_ids[index].cpu().numpy(),
+                    pred_scores=self.pred_scores[index].cpu().numpy(),
+                    ignored_xy=self.ignored_xy[index].cpu().numpy(),
+                    ignored_labels=self.ignored_labels[index].cpu().numpy(),
+                    **rows,
+                )
+            )
+        return dict(streams)

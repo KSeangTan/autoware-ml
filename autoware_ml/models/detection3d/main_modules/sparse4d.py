@@ -46,6 +46,7 @@ from autoware_ml.models.detection3d.heads.sparse4d.sparse4d_head import Sparse4D
 from autoware_ml.models.detection3d.main_modules.sparse4d_modules.sparse4d_camera import (
     Sparse4DCamera,
 )
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 from autoware_ml.models.module_base_model import LogDictConfigs, ModuleBaseModel
 from autoware_ml.models.multi.detection3d_frames import (
     detection3d_frame_mask,
@@ -137,6 +138,11 @@ class Sparse4DDetectionModel(ModuleBaseModel):
         self.camera_network = camera_network
         self.bbox_head = bbox_head
         self.auxiliary_2d_head = auxiliary_2d_head
+
+    @property
+    def stream_continuity(self) -> StreamContinuity:
+        """Rule by which the instance bank carries its memory from one frame to the next."""
+        return self.bbox_head.instance_bank.stream_continuity
 
     def reset_streams(self) -> None:
         """Forget the temporal state of every lane, so the next frame of a lane starts a stream.

@@ -233,6 +233,15 @@ def _three_frame_step(
 
 
 class TestSparse4DModel(unittest.TestCase):
+    def test_the_metrics_follow_the_memory_of_the_model(self) -> None:
+        """
+        Input: a small model.
+        Expected: the metrics get the very rule the instance bank resets its memory by.
+        """
+        model = _build_model()
+
+        self.assertIs(model.stream_continuity, model.bbox_head.instance_bank.stream_continuity)
+
     def test_the_losses_leave_out_padding_and_non_key_frames(self) -> None:
         """
         Input: a key frame, its padding copy and a non-key frame, each with one box, then three

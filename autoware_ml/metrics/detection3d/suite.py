@@ -26,6 +26,7 @@ the map at compute time, DDP gathers only tensors.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -38,7 +39,6 @@ from autoware_ml.metrics.base import (
     Metric,
     MetricFilter,
     MetricRange,
-    MetricSuite,
     range_suffix,
     rank_zero,
 )
@@ -59,7 +59,8 @@ from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
-from autoware_ml.metrics.results.schemas import MatchLayout
+from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
@@ -79,7 +80,7 @@ def _validate_name_tokens(names: tuple[str, ...] | None) -> None:
         )
 
 
-class Detection3DMetricSuite(MetricSuite[Detection3DState]):
+class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
     """Center-distance 3D detection suite. Accumulates per-frame samples, applies
     GT filters at update, and exposes a ``Detection3DState`` (clipped per range) to
     the injected metrics.
@@ -200,11 +201,16 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         self._frame_ids: list[int | None] = []
         self._gt_ids: list[Int64[torch.Tensor, " num_gt_boxes"]] = []
 
-    @property
-    def stores_results(self) -> bool:
-        """Whether every metric of the stage reads only what the result files hold."""
-        components = self.active_components()
-        return bool(components) and all(c.reads_stored_results for c in components)
+    def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
+        """Tables the suite writes, the recorder adds the boxes themselves.
+
+        Args:
+            writes_boxes: Unused, the matches are the only table of the suite.
+
+        Returns:
+            The table of the matches.
+        """
+        return [ResultTable.DETECTION_MATCHES]
 
     def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
         """Match the frames of this rank and write a row for every box.
@@ -392,6 +398,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             self._frame_ids.append(frame.frame_id)
             self.unscored.append(torch.tensor([not frame.scored], device=frame_boxes.device))
             if not frame.scored:
+                if self.observer is not None and not frame.is_padding:
+                    self.observer.follow(i, frame)
                 self._append_unscored_frame(frame_boxes, prediction.bboxes_3d.to(device=device))
                 self._gt_ids.append(torch.zeros(0, dtype=torch.long))
                 continue

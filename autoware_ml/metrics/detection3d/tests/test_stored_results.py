@@ -194,7 +194,7 @@ class StoredResultsTestCase(unittest.TestCase):
             clone = suite.clone()
             clone.bind_stage(stage)
             self.assertTrue(clone.stores_results)
-            log = FrameLog(is_streaming=False)
+            log = FrameLog(stream_continuity=None)
             writer = ResultWriter(
                 directory,
                 stage,

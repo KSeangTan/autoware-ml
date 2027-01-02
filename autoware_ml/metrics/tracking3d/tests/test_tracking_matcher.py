@@ -363,26 +363,6 @@ class TestClearMotStreamMatcher(unittest.TestCase):
         self.assertEqual(matches[1][0].pairs, {0: 1})
         self.assertEqual(matches[1][0].unpaired.tolist(), [0])
 
-    def test_the_matches_of_a_stream_are_gathered_by_class_in_time_order(self) -> None:
-        """
-        Input: a stream of a car on its only track, then on the second of two tracks, with a bus
-          in the second frame alone.
-        Expected: two matches of the cars in the order of the frames and one of the buses, the
-          bus has none in the frame without a box of its class, and no entry for another class.
-        """
-        stream = [
-            tracking_frame([0.0], [1], [0.0], [7]),
-            tracking_frame([0.0, 50.0], [1, 2], [40.0, 0.0], [8, 7], gt_labels=[0, 1]),
-        ]
-        class_matches = ClearMotStreamMatcher.match_classes(stream, 2.0, 0.5)
-
-        self.assertEqual(sorted(class_matches), [0, 1])
-        self.assertEqual([match.pairs for match in class_matches[0]], [{0: 0}, {0: 1}])
-        self.assertEqual([match.pairs for match in class_matches[1]], [{}])
-        self.assertNotIn(2, class_matches)
-        with self.assertRaises(KeyError):
-            class_matches[2]
-
     def test_a_stream_without_frames_gives_no_match(self) -> None:
         """
         Input: a stream without a frame.

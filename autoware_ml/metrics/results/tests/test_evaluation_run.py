@@ -93,7 +93,7 @@ def _record(rank: int, world_size: int, directory: str, expected_map: float) -> 
         [suite],
         result_tables([suite], EvalStage.VAL, config.box_table_stages),
         RankExchange(config.sync_timeout),
-        is_streaming=False,
+        stream_continuity=None,
     )
     for frame_id in range(rank, _NUM_FRAMES, world_size):
         eval_output = detection_eval_output([_frame(frame_id, 4.0)])
@@ -114,7 +114,7 @@ def _record_without_a_frame(rank: int, world_size: int, directory: str) -> None:
         [suite],
         result_tables([suite], EvalStage.VAL, ()),
         RankExchange(EvaluationConfig().sync_timeout),
-        is_streaming=False,
+        stream_continuity=None,
     )
     frame_ids = list(range(rank, _NUM_FRAMES, world_size))
     for frame_id in frame_ids[:-1] if rank == 1 else frame_ids:

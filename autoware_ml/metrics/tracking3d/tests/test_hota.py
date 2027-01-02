@@ -21,7 +21,8 @@ import unittest
 
 from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.tracking3d.hota import Hota
-from autoware_ml.metrics.tracking3d.structures import TrackingFrame, TrackingState
+from autoware_ml.metrics.tracking3d.results import TrackingState
+from autoware_ml.metrics.tracking3d.structures import TrackingFrame
 from autoware_ml.metrics.tracking3d.tests.tracking_frame_fixtures import tracking_frame
 
 _METRIC_NAMES = ("hota", "deta", "assa", "detre", "detpr", "assre", "asspr", "loca")

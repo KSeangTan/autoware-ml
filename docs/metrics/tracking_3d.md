@@ -21,16 +21,19 @@ flowchart LR
     frames --> streams --> boxes --> match
 ```
 
-- **Streams** - The frames are grouped by stream and ordered by timestamp. A stream is the run of
-  frames one batch position serves of one scene, see
-  [Boxes a stream has not observed](detection_3d.md#boxes-a-stream-has-not-observed).
+- **Streams** - The frames are grouped by stream. A stream is the run of frames one batch position
+  serves of one scene while the model keeps its memory, see
+  [Boxes a stream has not observed](detection_3d.md#boxes-a-stream-has-not-observed). The suite
+  needs a `StreamingDataModule`, the setup of a run without one stops with an error.
 - **Tracked boxes kept** - Those with a track id of 0 or more, a score from `score_threshold` on
   and a center within the distance of their class.
 - **Ignored boxes** - A ground truth box the stream has not observed yet, or beyond the distance
   of its class, is no miss. A tracked box that claims it is no false positive.
-- **Refused** - Two frames of one timestamp in a stream, two boxes of one track in a frame, a
-  label outside the class list, range windows and a component with a filter. The suite matches
-  every stream whole.
+- **Refused** - A frame that is not later than the one before it in its stream, two boxes of one
+  track in a frame, a label outside the class list, range windows and a component with a filter. The
+  suite matches every stream whole.
+- **Several GPUs** - Every rank matches its own streams and writes their counts, and rank 0 adds
+  them up, see [Result files](result_files.md#tracking_counts).
 - **Values** - Overall values sum the counts of every class and stream, they are not the mean of
   the values per class. A value is NaN where the count it divides by is zero, and
   `mota_best_score_threshold` is NaN without ground truth.
@@ -76,6 +79,8 @@ flowchart TD
   of its class, nearest first and in score order as in detection. Such a box is a false positive
   in none of the three metrics. It is no match in `Mota`, and it can still be an identity match
   in `Idf1` and a match in `Hota`.
+
+Each stream is matched once per score threshold, and the three metrics count from the same match.
 
 ## How the matching differs from 3D detection
 

@@ -375,6 +375,15 @@ def _collated_box(*values: float) -> Float32[torch.Tensor, "1 10"]:
 class TestStreamPETRModel(unittest.TestCase):
     """The forward pass, the ground truth, the steps, the checkpoint keys and the stream memory."""
 
+    def test_the_metrics_follow_the_memory_of_the_model(self) -> None:
+        """
+        Input: a small model.
+        Expected: the metrics get the very rule the head resets its memory by.
+        """
+        model = _build_model()
+
+        self.assertIs(model.stream_continuity, model.bbox_head.stream_continuity)
+
     def test_streampetr_forward_returns_per_layer_decoder_outputs(self) -> None:
         """Test that the forward returns the logits and boxes of every decoder layer and query.
 
