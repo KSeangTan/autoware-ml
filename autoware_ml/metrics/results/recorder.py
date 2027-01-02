@@ -167,6 +167,6 @@ class ResultRecorder:
         reader = ResultReader(
             self.directory, self._stage, self._exchange.world_size, num_expected_frames
         )
-        reports = {suite.prefix: suite.aggregate(reader) for suite in self._suites}
+        reports = {suite.prefix: suite.finalize(reader) for suite in self._suites}
         reader.close()
         return reports
