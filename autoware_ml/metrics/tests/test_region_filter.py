@@ -66,6 +66,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
     segmentation_frame,
 )
+from autoware_ml.metrics.tests.point_metric_fixtures import RecordPoints
 
 # Ego body in vehicle description terms, measured from the rear axle: 2.0 m wide,
 # 3.79 m ahead of the reference point and 1.1 m behind it.
@@ -562,8 +563,8 @@ def test_confusion_suite_frame_count_follows_filter_coverage() -> None:
 
 
 def test_point_cloud_suite_frame_count_follows_filter_coverage() -> None:
-    # The point cache keeps every frame, but a filtered slice omits the frames
-    # its filter could not cover, so its count matches the confusion suite's.
+    # A filtered slice omits the frames its filter could not cover, so its count matches
+    # the confusion suite's.
     region = _region_filter(["road"], _road_map())
     suite = Segmentation3DPointCloudMetricSuite(
         components=[FrameCount(stages=["test"]), FrameCount(stages=["test"], filter=region)],
@@ -574,7 +575,7 @@ def test_point_cloud_suite_frame_count_follows_filter_coverage() -> None:
     report = suite.result(EvalStage.TEST)
     assert report.metric_value(MetricKey(name="num_frames")) == 2.0
     assert report.metric_value(MetricKey(name="num_frames", filter_name="region_road")) == 1.0
-    assert len(suite.state_for(None, region).frames) == 1
+    assert suite.state_for(None, region).num_frames == 1
 
 
 def test_detection3d_suite_frame_count_follows_filter_coverage() -> None:
@@ -661,14 +662,12 @@ def test_point_cloud_suite_excludes_scene_without_lanelet_map() -> None:
 
 
 def test_point_cloud_suite_region_filter_clips_boxes() -> None:
-    # A GT box off the road region is omitted from the filtered state, box
+    # A GT box off the road region is omitted from the filtered frame, box
     # membership is resolved through the same filter as the points.
     region = _region_filter(["road"], _road_map())
+    whole, filtered = RecordPoints(), RecordPoints(filter=region)
     suite = Segmentation3DPointCloudMetricSuite(
-        components=[
-            ErrorClusters(stages=["test"]),
-            ErrorClusters(stages=["test"], filter=region),
-        ],
+        components=[whole, filtered],
         num_classes=2,
         ranges=(),
     )
@@ -687,8 +686,8 @@ def test_point_cloud_suite_region_filter_clips_boxes() -> None:
             ]
         )
     )
-    assert suite.state_for(None, region).frames[0].gt_boxes.shape[0] == 1
-    assert suite.state_for(None).frames[0].gt_boxes.shape[0] == 2
+    assert filtered.frames[0].gt_boxes.shape[0] == 1
+    assert whole.frames[0].gt_boxes.shape[0] == 2
 
 
 def test_load_lanelet_speeds_parses_km_h_to_mps(tmp_path) -> None:

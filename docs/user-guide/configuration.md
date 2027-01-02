@@ -282,6 +282,7 @@ evaluation:
   sync_timeout_minutes: 60
   keep_validation_files: best_and_latest
   box_table_stages: [test]
+  point_table_scenes: []
 ```
 
 - `sync_timeout_minutes`: longest time a rank waits for the files of the others, and then for the
@@ -294,6 +295,8 @@ evaluation:
   config sets. The files of a test run are never deleted.
 - `box_table_stages`: stages that also write every predicted and ground truth box, and every match
   of a tracking suite. No metric reads them.
+- `point_table_scenes`: scene identifiers of which every evaluated point is written as well, with
+  its predicted and its true class, at the `box_table_stages`. No metric reads them.
 
 ### `logger`
 

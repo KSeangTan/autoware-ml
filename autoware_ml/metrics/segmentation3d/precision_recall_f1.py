@@ -32,6 +32,8 @@ class PrecisionRecallF1(Metric[ConfusionState]):
     adds macro precision and F1 and the per-class breakdown.
     """
 
+    reads_stored_results = True
+
     def evaluate(self, state: ConfusionState, stage: EvalStage) -> MetricReport:
         """Compute precision, recall, and F1 metrics from a confusion state.
 

@@ -12,41 +12,67 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Test-only point-cache segmentation suite for spatial metrics.
+"""Segmentation suite for the metrics that need the points themselves.
 
 The confusion matrix is enough for IoU, accuracy and precision-recall, but not for the
 driving-aware metrics: they need where the errors are (spatial clusters, neighbourhood
 tolerance, points inside a detection box) and how confident the model was.
 
-The suite caches per point, per frame: coordinates, predicted and target labels as int16,
-the probability of the reported prediction and the normalized entropy, plus the frame's
-detection GT boxes. The two uncertainty scalars are reduced from the softmax at update, the
-full ``(N, C)`` distribution never reaches the cache. Every metric on top is a stateless
-:class:`~autoware_ml.metrics.base.Metric` reading these frames.
+The suite hands every frame to the metrics as it is evaluated: the points with their predicted
+and target labels, the probability of the reported prediction and the normalized entropy, plus the
+frame's detection GT boxes. Each metric
+(:class:`~autoware_ml.metrics.segmentation3d.point_results.PointMetric`) keeps sums only, so the
+points are freed with the batch. Every rank writes its sums to the result files, and rank 0 turns
+the sums of all ranks into values.
 
-A grouped view folds the cached labels onto the behaviour taxonomy at state build and reads
-its own uncertainty scalars, reduced at update from the group-marginalized distribution,
-under a ``grouped/`` key prefix.
+A grouped view folds the labels onto the behaviour taxonomy and reads its own uncertainty scalars,
+reduced from the group-marginalized distribution, under a ``grouped/`` key prefix.
 
-Test only and single process, the cache is CPU held. Validation uses the confusion suite.
+The metrics search neighbours in every frame, which makes them slow, so configs run them at test.
+Validation uses the confusion suite.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
+from typing import Any, NamedTuple
 
 import numpy as np
+import pyarrow as pa
 import torch
 from jaxtyping import Bool, Float, Int
-from pydantic import BaseModel, ConfigDict, model_validator
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
-from autoware_ml.metrics.base import IDENTITY, Metric, MetricFilter, MetricRange, MetricSuite
+from autoware_ml.metrics.base import (
+    IDENTITY,
+    EvalStage,
+    Metric,
+    MetricFilter,
+    MetricRange,
+    range_suffix,
+)
 from autoware_ml.metrics.class_catalog import Segmentation3DClassTable
 from autoware_ml.metrics.class_groups import fold_labels, fold_labels_tensor
-from autoware_ml.metrics.eval_output import MIN_BOX_PARAMS, EvalOutput, MetricRequirements
+from autoware_ml.metrics.eval_output import (
+    MIN_BOX_PARAMS,
+    EvalOutput,
+    MetricRequirements,
+    Segmentation3DEvalFrame,
+)
 from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.reader import ResultReader
+from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.metrics.segmentation3d.point_results import PointResults, PointTotals
+from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
+from autoware_ml.metrics.segmentation3d.schemas import SegmentationStatsTable
+from autoware_ml.metrics.segmentation3d.stored_results import StoredPointResults, StoredPointStats
+from autoware_ml.metrics.segmentation3d.stored_suite import StoredSegmentationSuite
+
+# View of the behaviour groups, the trained classes have an empty one
+_GROUPED_VIEW = "grouped"
 
 
 def _reduce_scores(
@@ -72,84 +98,22 @@ def _reduce_scores(
     return confidence, entropy
 
 
-class FramePoints(BaseModel):
-    """
-    The cached points of one frame, with the detection ground truth boxes of that frame.
+class _Bucket(NamedTuple):
+    """What the sums of one set of metrics cover.
 
     Attributes:
-      coord: Point coordinates in the frame of the points, ``x``, ``y``, ``z`` first.
-      pred: Predicted class of every point.
-      target: Ground truth class of every point, the ignore index included.
-      confidence: Probability the model gives the reported class of every point, reduced from
-        the full distribution at update.
-      entropy: Predictive entropy of every point normalized to ``[0, 1]``, reduced likewise.
-      gt_boxes: Detection ground truth boxes of the frame, 7 or more parameters each. Empty
-        for a frame without objects.
-      gt_box_labels: Class index of every detection ground truth box.
+        view: ``grouped`` for the behaviour groups, empty for the trained classes.
+        slice_name: Name of the filter, empty for the whole scene.
+        window: Suffix of the range window, empty for the unclipped one.
     """
 
-    model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
-
-    coord: Float[np.ndarray, "num_points num_coord"]
-    pred: Int[np.ndarray, " num_points"]
-    target: Int[np.ndarray, " num_points"]
-    confidence: Float[np.ndarray, " num_points"]
-    entropy: Float[np.ndarray, " num_points"]
-    gt_boxes: Float[np.ndarray, "num_gt_boxes num_box_params"]
-    gt_box_labels: Int[np.ndarray, " num_gt_boxes"]
-
-    @model_validator(mode="after")
-    def _check_points_and_boxes(self) -> FramePoints:
-        """Check that every per-point array describes the same points, and the boxes agree."""
-        num_points = self.coord.shape[0]
-        if self.coord.shape[1] < 3:
-            raise ValueError(
-                f"coord needs x, y and z per point, got {self.coord.shape[1]} columns."
-            )
-        for name, array in (
-            ("pred", self.pred),
-            ("target", self.target),
-            ("confidence", self.confidence),
-            ("entropy", self.entropy),
-        ):
-            if array.shape[0] != num_points:
-                raise ValueError(
-                    f"{name} carries {array.shape[0]} rows for {num_points} points, every "
-                    "per-point array must describe the same points."
-                )
-        if self.gt_boxes.shape[1] < MIN_BOX_PARAMS:
-            raise ValueError(
-                f"gt_boxes need at least {MIN_BOX_PARAMS} parameters per box, got "
-                f"{self.gt_boxes.shape[1]}."
-            )
-        if self.gt_box_labels.shape[0] != self.gt_boxes.shape[0]:
-            raise ValueError(
-                f"gt_box_labels describe {self.gt_box_labels.shape[0]} boxes, gt_boxes "
-                f"{self.gt_boxes.shape[0]}."
-            )
-        return self
+    view: str
+    slice_name: str
+    window: str
 
 
-@dataclass
-class PointCloudSeg3DState:
-    """Synced per-frame point cache handed to each point-level metric.
-
-    In a grouped suite the cached per-point labels and uncertainty scalars are
-    already folded onto the behaviour taxonomy, so ``class_names`` are the
-    grouped names and metrics read the frames unchanged. ``num_frames`` is the
-    suite's frame count for the bucket's filter, which equals ``len(frames)``
-    because an uncovered frame is left out of the slice.
-    """
-
-    frames: list[FramePoints]
-    num_classes: int
-    ignore_index: int
-    class_names: tuple[str, ...] | None
-    num_frames: int
-
-
-class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
-    """Caches raw per-point segmentation data at test and exposes it per range.
+class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults]):
+    """Hands every frame's points to the injected metrics, per view, filter and range.
 
     Point-level metrics (error clusters, neighbourhood-tolerant error, partial
     detection, calibration, entropy) are injected as stateless components.
@@ -157,19 +121,9 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
 
     prefix = "seg3d_pt"
 
-    _FRAME_FIELDS = (
-        "coord",
-        "pred",
-        "target",
-        "confidence",
-        "entropy",
-        "gt_boxes",
-        "gt_box_labels",
-    )
-
     def __init__(
         self,
-        components: list[Metric[PointCloudSeg3DState]],
+        components: list[Metric[PointResults]],
         num_classes: int,
         ignore_index: int = -1,
         class_names: tuple[str, ...] | None = None,
@@ -180,10 +134,10 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
             MetricRange("0-121m", 0.0, 121.0),
         ),
         class_table: Segmentation3DClassTable | None = None,
-        grouped_components: list[Metric[PointCloudSeg3DState]] | None = None,
+        grouped_components: list[Metric[PointResults]] | None = None,
         **kwargs: Any,
     ) -> None:
-        """Validate the taxonomy setup and register the point-cache states.
+        """Validate the taxonomy setup and register the filters.
 
         Args:
             components: Injected point-level metrics, as in :class:`MetricSuite`.
@@ -198,65 +152,74 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
                 ``grouped/`` key prefix.
             **kwargs: Forwarded to :class:`MetricSuite`.
         """
-        super().__init__(components=components, ranges=ranges, **kwargs)
-        self.num_classes = int(num_classes)
+        super().__init__(
+            components=components,
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            class_names=class_names,
+            class_table=class_table,
+            ranges=ranges,
+            **kwargs,
+        )
         if self.num_classes < 2:
             raise ValueError("num_classes must be >= 2 (entropy is normalized by log C).")
-        self.ignore_index = int(ignore_index)
-        self.class_names = tuple(class_names) if class_names is not None else None
-        if self.class_names is not None and len(self.class_names) != self.num_classes:
-            # Too few names would mix named and class_{index} keys in one report.
-            raise ValueError(
-                f"class_names names {len(self.class_names)} classes, num_classes is "
-                f"{self.num_classes}."
-            )
-        # The behaviour-group view is served from the same accumulation: labels
-        # are folded at state build, and only the grouped uncertainty scalars
-        # (which need the full softmax) are reduced at update alongside the
-        # per-class ones. grouped_components read that view under grouped/.
+        # The behaviour-group view reads the same frames: the labels are folded, and the
+        # uncertainty scalars are reduced from the folded softmax. grouped_components read that
+        # view under grouped/.
         self._grouped_components = list(grouped_components) if grouped_components else []
         if (class_table is None) != (not self._grouped_components):
             raise ValueError(
                 "class_table and grouped_components come together: the groups define "
                 "the folded view, the components read it."
             )
-        if class_table is not None:
-            class_table.check_class_names(self.class_names)
-        self._group_lut, self._grouped_names = (
-            (class_table.group_index, class_table.group_names) if class_table else (None, None)
+        unsupported = sorted(
+            type(component).__name__
+            for component in self._filterable_components()
+            if not component.reads_stored_results
         )
-        if self._group_lut is not None:
-            if len(self._grouped_names) < 2:
+        if unsupported:
+            raise ValueError(
+                f"{unsupported} read no stored results, the suite keeps no points for them. "
+                "Derive a metric of the points from PointMetric."
+            )
+        self._group_lut = None if class_table is None else class_table.group_index
+        self._grouped_taxonomy: PointTaxonomy | None = None
+        if class_table is not None:
+            num_groups = len(class_table.group_names)
+            if num_groups < 2:
                 raise ValueError("class_table must keep >= 2 groups (entropy normalization).")
+            self._grouped_taxonomy = PointTaxonomy(
+                num_groups, self.ignore_index, tuple(class_table.group_names)
+            )
             # Column-folding matrix marginalizing scores over grouped members.
-            fold = np.zeros((self.num_classes, len(self._grouped_names)), dtype=np.float32)
+            fold = np.zeros((self.num_classes, num_groups), dtype=np.float32)
             fold[np.arange(self.num_classes), self._group_lut] = 1.0
             self._score_fold = fold
-            self.add_state("grouped_confidence", default=[], dist_reduce_fx=None)
-            self.add_state("grouped_entropy", default=[], dist_reduce_fx=None)
-        for name in self._FRAME_FIELDS:
-            self.add_state(name, default=[], dist_reduce_fx=None)
-
-        # Filters, resolved to per-point keep-masks at update time (see the
-        # detection suite for the same DDP-safe pattern).
         self._register_component_filters()
-        if self._component_filters:
-            self.add_state("region_masks", default=[], dist_reduce_fx=None)
-            self.add_state("box_region_masks", default=[], dist_reduce_fx=None)
-            # Per frame, per filter: did the filter cover this frame? An uncovered
-            # frame (scene without a lanelet map) is omitted from the slice
-            # entirely, not kept with an empty mask, so per-frame counts over a
-            # slice only see the frames it could use.
-            self.add_state("region_available", default=[], dist_reduce_fx=None)
+        # Sums over the frames of this rank. No synced state, the ranks exchange them through the
+        # result files.
+        self._totals: dict[_Bucket, PointTotals] = {}
 
-    def _filterable_components(self) -> list[Metric[PointCloudSeg3DState]]:
+    def reset(self) -> None:
+        """Clear the sums."""
+        super().reset()
+        self._totals = {}
+
+    def _filterable_components(self) -> list[Metric[PointResults]]:
         """Both views' components: the grouped ones read the same masks."""
         return [*self.components, *self._grouped_components]
 
-    def _active_grouped_components(self) -> list[Metric[PointCloudSeg3DState]]:
+    def _active_grouped_components(self) -> list[Metric[PointResults]]:
         return [
             component for component in self._grouped_components if self._stage in component.stages
         ]
+
+    def _views(self) -> Mapping[str, tuple[PointTaxonomy, list[Metric[PointResults]]]]:
+        """Classes and active metrics of every view that reports at the stage."""
+        views = {"": (self.taxonomy, self.active_components())}
+        if self._grouped_taxonomy is not None:
+            views[_GROUPED_VIEW] = (self._grouped_taxonomy, self._active_grouped_components())
+        return {view: content for view, content in views.items() if content[1]}
 
     def _needs_boxes(self) -> bool:
         """Whether a component reporting at this stage reads the detection GT.
@@ -264,12 +227,9 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         Stage-scoped like the filter keys: a test-only box reader must not make
         another stage demand annotations it never reports on.
         """
-        return any(
-            component.needs_boxes
-            for component in (*self.active_components(), *self._active_grouped_components())
-        )
+        return any(component.needs_boxes for component in self._reported_components())
 
-    def runs_at(self, stage) -> bool:
+    def runs_at(self, stage: EvalStage) -> bool:
         """Whether any component, per-class or grouped, reports at ``stage``.
 
         Args:
@@ -281,6 +241,101 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         return super().runs_at(stage) or any(
             stage in component.stages for component in self._grouped_components
         )
+
+    def compute(self) -> MetricReport:
+        """Per-class components on the trained view, grouped ones under ``grouped/``.
+
+        Returns:
+            The suite's report, the grouped view's keys under the ``grouped`` view.
+
+        Raises:
+            RuntimeError: If several ranks hold sums, which only the result files add up.
+        """
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                "Segmentation3DPointCloudMetricSuite holds the sums of one rank. An evaluation on "
+                "several devices computes it from the result files."
+            )
+        self._log_coverage()
+
+        def totals(
+            view: str, metric_range: MetricRange | None, metric_filter: MetricFilter
+        ) -> PointResults:
+            return self._totals_of(self._bucket(view, metric_range, metric_filter))
+
+        return self._report(totals)
+
+    def _report(
+        self, results_of: Callable[[str, MetricRange | None, MetricFilter], PointResults]
+    ) -> MetricReport:
+        """Run the metrics of every view.
+
+        Args:
+            results_of: Gives the sums of a view, range window and filter.
+
+        Returns:
+            The suite's report.
+        """
+        report = MetricReport()
+        for view, (_, components) in self._views().items():
+            report.merge(self._compute_report(components, partial(results_of, view)), view=view)
+        return report
+
+    def _bucket(
+        self, view: str, metric_range: MetricRange | None, metric_filter: MetricFilter
+    ) -> _Bucket:
+        window = "" if metric_range is None else range_suffix(metric_range)
+        return _Bucket(view, self._slice_name(metric_filter), window)
+
+    def state_for(
+        self, metric_range: MetricRange | None, metric_filter: MetricFilter = IDENTITY
+    ) -> PointResults:
+        """The sums of this rank on the trained classes, for a range and a region.
+
+        Args:
+            metric_range: Radial window in meters, or ``None`` for no clipping.
+            metric_filter: Spatial filter selecting the bucket's points.
+
+        Returns:
+            The sums of the bucket.
+        """
+        return self._totals_of(self._bucket("", metric_range, metric_filter))
+
+    def _totals_of(self, bucket: _Bucket) -> PointTotals:
+        """The sums of one bucket.
+
+        Raises:
+            ValueError: If the frames were counted for the metrics of another stage.
+        """
+        totals = self._totals or self._new_totals()
+        if bucket not in totals:
+            raise ValueError(
+                f"No frame was counted for {bucket}. Bind the stage the suite reports before its "
+                "first update, the points are not kept."
+            )
+        return totals[bucket]
+
+    def _new_totals(self) -> dict[_Bucket, PointTotals]:
+        """Sums without a frame for everything the stage reports."""
+        return {
+            self._bucket(view, metric_range, metric_filter): PointTotals(
+                taxonomy, self._window_metrics(components, metric_range)
+            )
+            for view, (taxonomy, view_components) in self._views().items()
+            for metric_filter, components in self._filter_groups(view_components)
+            for metric_range, _ in self._stage_windows()
+        }
+
+    @staticmethod
+    def _window_metrics(
+        components: Sequence[Metric[PointResults]], metric_range: MetricRange | None
+    ) -> Sequence[Metric[PointResults]]:
+        """The metrics reported for a window, a range-invariant one only without clipping."""
+        return [c for c in components if metric_range is None or not c.range_invariant]
 
     def requirements(self) -> MetricRequirements:
         """The segmentation frames with their scores, plus what the config reads.
@@ -295,43 +350,8 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
             gt_boxes=self._needs_boxes(),
         )
 
-    @staticmethod
-    def _require_single_process() -> None:
-        """The raw point cache is CPU-held and single-process by design.
-
-        Its list states would need one collective per frame and would replicate
-        the full multi-gigabyte cache onto every rank. Run the test stage on one
-        device instead of silently paying (or crashing on) that sync.
-        """
-        if (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            raise RuntimeError(
-                "Segmentation3DPointCloudMetricSuite caches raw per-point data and is "
-                "single-process by design, run the test stage on a single device."
-            )
-
-    def compute(self) -> MetricReport:
-        """Per-class components on the trained view, grouped ones under ``grouped/``.
-
-        Also guards the sync path: a rank that saw no batches never ran update.
-
-        Returns:
-            The suite's report, the grouped view's keys under the ``grouped`` view.
-        """
-        self._require_single_process()
-        report = super().compute()
-        grouped_active = self._active_grouped_components()
-        if grouped_active:
-            report.merge(
-                self._compute_report(grouped_active, self._grouped_state_for), view="grouped"
-            )
-        return report
-
     def update(self, eval_output: EvalOutput) -> None:
-        """Append one batch of per-frame point data to the cache.
+        """Count one batch of frames and let go of their points.
 
         The softmax is reduced on its own device, so only the per-point scalars cross to
         the CPU.
@@ -339,279 +359,134 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         Args:
             eval_output: The typed eval output the model built for one batch.
         """
-        self._require_single_process()
-        output = eval_output.segmentation3d
-        if output is None:
-            raise ValueError(
-                "The point cloud suite needs the segmentation3d frames, the eval output "
-                "carries none."
-            )
-        active = self._stage_filter_keys()
-        needs_boxes = self._needs_boxes()
-        for frame in output.frames:
-            if not frame.scored:
-                continue
-            if frame.scores is None:
-                raise ValueError(
-                    "The point cloud suite reads the per-class scores of every point, the "
-                    "segmentation predictions of the model must carry them."
-                )
-            coord = frame.coord.detach().to(dtype=torch.float32)
-            pred = frame.pred.detach().reshape(-1).to(dtype=torch.long)
-            target = frame.target.detach().reshape(-1).to(dtype=torch.long)
-            scores = frame.scores.detach().to(dtype=torch.float32)
-            num_points = coord.shape[0]
-            if num_points and scores.shape[1] != self.num_classes:
-                raise ValueError(
-                    f"scores carry {scores.shape[1]} columns for {self.num_classes} "
-                    "classes, entropy normalization and the cache would silently drift."
-                )
-            if num_points:
-                row_sums = scores.sum(dim=1)
-                if float(scores.min()) < 0.0 or not torch.allclose(
-                    row_sums, torch.ones_like(row_sums), atol=1e-3
-                ):
-                    raise ValueError(
-                        "scores must be softmax probabilities, the confidence and the "
-                        "grouped fold read them as such."
-                    )
-            if num_points:
-                pred_min, pred_max = (int(v) for v in torch.aminmax(pred))
-                if pred_min < 0 or pred_max >= scores.shape[1]:
-                    raise ValueError("predicted labels must index the score columns.")
-                target_min, target_max = (int(v) for v in torch.aminmax(target))
-                if target_min < -(2**15) or target_max >= 2**15:
-                    raise ValueError("target labels exceed the int16 cache range.")
-            boxes = frame.gt_boxes
-            labels = frame.gt_box_labels
-            if needs_boxes and (boxes is None or labels is None):
-                raise ValueError(
-                    "a configured component reads detection ground truth, the segmentation "
-                    "frames must carry gt_boxes and gt_box_labels (empty tensors for a frame "
-                    "without objects)."
-                )
-            confidence_values, entropy = _reduce_scores(scores, pred)
-            coord_cpu = coord.cpu()
-            pred_cpu = pred.to(torch.int16).cpu()
-            target_cpu = target.to(torch.int16).cpu()
-            confidence_cpu = confidence_values.cpu()
-            entropy_cpu = entropy.to(torch.float32).cpu()
-            boxes_cpu = (
-                torch.zeros((0, 7), dtype=torch.float32)
-                if boxes is None
-                else boxes.detach().to(dtype=torch.float32).cpu()
-            )
-            labels_cpu = (
-                torch.zeros((0,), dtype=torch.long)
-                if labels is None
-                else labels.detach().to(dtype=torch.long).cpu()
-            )
-            grouped_confidence_cpu = None
-            grouped_entropy_cpu = None
-            if self._group_lut is not None:
-                folded_scores = scores @ torch.as_tensor(self._score_fold, device=scores.device)
-                folded_pred = fold_labels_tensor(pred, self._group_lut)
-                grouped_confidence, grouped_entropy = _reduce_scores(folded_scores, folded_pred)
-                grouped_confidence_cpu = grouped_confidence.cpu()
-                grouped_entropy_cpu = grouped_entropy.to(torch.float32).cpu()
-
-            # The one validation of the frame, before anything is cached. _frame only slices
-            # and folds these arrays for each bucket, so it builds its FramePoints unchecked.
-            views = [(confidence_cpu, entropy_cpu)]
-            if grouped_confidence_cpu is not None and grouped_entropy_cpu is not None:
-                views.append((grouped_confidence_cpu, grouped_entropy_cpu))
-            for view_confidence, view_entropy in views:
-                FramePoints(
-                    coord=coord_cpu.numpy(),
-                    pred=pred_cpu.numpy(),
-                    target=target_cpu.numpy(),
-                    confidence=view_confidence.numpy(),
-                    entropy=view_entropy.numpy(),
-                    gt_boxes=boxes_cpu.numpy(),
-                    gt_box_labels=labels_cpu.numpy(),
-                )
-
+        if not self._totals:
+            self._totals = self._new_totals()
+        for frame in self._scored_frames(eval_output):
+            points_by_view = self._points_by_view(frame)
             self._note_frame()
-            self.coord.append(coord_cpu)
-            self.pred.append(pred_cpu)
-            self.target.append(target_cpu)
-            self.confidence.append(confidence_cpu)
-            self.entropy.append(entropy_cpu)
-            if grouped_confidence_cpu is not None and grouped_entropy_cpu is not None:
-                self.grouped_confidence.append(grouped_confidence_cpu)
-                self.grouped_entropy.append(grouped_entropy_cpu)
-            self.gt_boxes.append(boxes_cpu)
-            self.gt_box_labels.append(labels_cpu)
-            if self._component_filters and active:
-                # The points go in on the device the model left them on, so a filter that
-                # accepts tensors masks them there; any other gets the host copy. Filters
-                # convert to float64 themselves.
-                point_masks, box_masks, available = self._filter_masks(
-                    frame.frame_meta, coord, coord_cpu, self.gt_boxes[-1].numpy(), active
+            points = points_by_view[""]
+            # The points go in on the device the model left them on, so a filter that accepts
+            # tensors masks them there; any other gets the host copy. Filters convert to float64
+            # themselves.
+            point_masks, box_masks, available = self._filter_masks(
+                frame.frame_meta,
+                frame.coord.detach().to(dtype=torch.float32),
+                torch.from_numpy(points.coord),
+                points.gt_boxes,
+                self._stage_filter_keys(),
+            )
+            for metric_filter, _ in self._filter_groups(self._reported_components()):
+                index = self._filter_index(metric_filter)
+                if index is not None and available[index]:
+                    self._cover_frame(metric_filter, frame.frame_id)
+            windows = [
+                (
+                    metric_range,
+                    self._range_mask(points.coord[:, :2], metric_range),
+                    self._range_mask(points.gt_boxes[:, :2], metric_range),
                 )
-                self.region_masks.append(point_masks)
-                self.box_region_masks.append(box_masks)
-                self.region_available.append(torch.tensor(available, dtype=torch.bool))
+                for metric_range, _ in self._stage_windows()
+            ]
+            for view, (_, components) in self._views().items():
+                for metric_filter, _ in self._filter_groups(components):
+                    index = self._filter_index(metric_filter)
+                    if index is not None and not available[index]:
+                        # A scene without a lanelet map, left out of the slice
+                        continue
+                    for metric_range, in_range, boxes_in_range in windows:
+                        if index is not None:
+                            in_range = in_range & point_masks[:, index].numpy()
+                            boxes_in_range = boxes_in_range & box_masks[:, index].numpy()
+                        self._totals[self._bucket(view, metric_range, metric_filter)].add(
+                            points_by_view[view].select(in_range, boxes_in_range), frame.frame_id
+                        )
 
-    def _build_frames(
-        self,
-        confidences: list[torch.Tensor],
-        entropies: list[torch.Tensor],
-        metric_range: MetricRange | None,
-        metric_filter: MetricFilter,
-        fold_lut: np.ndarray | None = None,
-    ) -> list[FramePoints]:
-        """Slice every cached frame for one bucket, on one view of the taxonomy.
-
-        A frame the bucket's filter could not cover (a scene without a lanelet
-        map) is left out of the slice, so the slice holds exactly the frames
-        its filter ran on.
-
-        Args:
-            confidences: Per-frame confidence vectors of the view being built.
-            entropies: Per-frame entropy vectors of the view being built.
-            metric_range: Radial window in meters, or ``None`` for no clipping.
-            metric_filter: Spatial filter selecting the bucket's points.
-            fold_lut: Trained-index to grouped-index LUT, or ``None`` per class.
-
-        Returns:
-            One sliced :class:`FramePoints` per cached frame the filter covered.
-        """
-        column = self._filter_index(metric_filter)
-        return [
-            self._frame(
-                self.coord[index],
-                self.pred[index],
-                self.target[index],
-                confidences[index],
-                entropies[index],
-                self.gt_boxes[index],
-                self.gt_box_labels[index],
-                metric_range,
-                None if column is None else self.region_masks[index][:, column].cpu().numpy(),
-                None if column is None else self.box_region_masks[index][:, column].cpu().numpy(),
-                fold_lut=fold_lut,
-            )
-            for index in range(len(self.coord))
-            if column is None or bool(self.region_available[index][column])
-        ]
-
-    def state_for(
-        self, metric_range: MetricRange | None, metric_filter: MetricFilter = IDENTITY
-    ) -> PointCloudSeg3DState:
-        """Build the point-cache state, clipping points/boxes to range and region.
+    def _points_by_view(self, frame: Segmentation3DEvalFrame) -> Mapping[str, FramePoints]:
+        """The points of one frame on the host, checked once for every bucket.
 
         Args:
-            metric_range: Radial window in meters, or ``None`` for no clipping.
-            metric_filter: Spatial filter selecting the bucket's points.
+            frame: The frame.
 
         Returns:
-            The point-cache state for the bucket.
+            The points labelled with the trained classes, and with the behaviour groups when a
+            metric reads them.
+
+        Raises:
+            ValueError: If the frame carries no probabilities, a predicted label outside the
+                classes, or no boxes although a metric reads them.
         """
-        return PointCloudSeg3DState(
-            frames=self._build_frames(self.confidence, self.entropy, metric_range, metric_filter),
-            num_classes=self.num_classes,
-            ignore_index=self.ignore_index,
-            class_names=self.class_names,
-            num_frames=self.frame_count(metric_filter),
-        )
-
-    def _grouped_state_for(
-        self, metric_range: MetricRange | None, metric_filter: MetricFilter = IDENTITY
-    ) -> PointCloudSeg3DState:
-        """The behaviour-group view of the same cache.
-
-        Labels are folded through the group LUT after slicing, and the uncertainty
-        scalars come from the group-marginalized softmax reduced at update.
-        """
-        return PointCloudSeg3DState(
-            frames=self._build_frames(
-                self.grouped_confidence,
-                self.grouped_entropy,
-                metric_range,
-                metric_filter,
-                fold_lut=self._group_lut,
-            ),
-            num_classes=len(self._grouped_names),
-            ignore_index=self.ignore_index,
-            class_names=self._grouped_names,
-            num_frames=self.frame_count(metric_filter),
-        )
-
-    def _frame(
-        self,
-        coord: torch.Tensor,
-        pred: torch.Tensor,
-        target: torch.Tensor,
-        confidence_values: torch.Tensor,
-        entropy_values: torch.Tensor,
-        boxes: torch.Tensor,
-        labels: torch.Tensor,
-        metric_range: MetricRange | None,
-        region_mask: np.ndarray | None,
-        box_region_mask: np.ndarray | None,
-        fold_lut: np.ndarray | None = None,
-    ) -> FramePoints:
-        """Slice the cached frame. ``fold_lut`` maps labels onto the grouped view."""
-        coord_np = coord.numpy()
-        boxes_np = boxes.numpy()
-        labels_np = labels.numpy()
-
-        keep = np.ones(coord_np.shape[0], dtype=bool) if region_mask is None else region_mask
-        if metric_range is not None:
-            keep = keep & self._range_mask(coord_np[:, :2], metric_range)
-        # Boxes are clipped by the same filter (footprint membership resolved at
-        # update) and by the radial range on their centers.
-        if boxes_np.shape[0]:
-            box_keep = (
-                np.ones(boxes_np.shape[0], dtype=bool)
-                if box_region_mask is None
-                else box_region_mask
+        if frame.scores is None:
+            raise ValueError(
+                "The point cloud suite reads the per-class scores of every point, the "
+                "segmentation predictions of the model must carry them."
             )
-            if metric_range is not None:
-                box_keep = box_keep & self._range_mask(boxes_np[:, :2], metric_range)
-            boxes_np, labels_np = boxes_np[box_keep], labels_np[box_keep]
-
-        # Nothing sliced away (e.g. the whole-scene, no-range state) shares the cached
-        # arrays instead of copying them, so those are frozen below: an accidental
-        # in-place edit in a component must not corrupt the epoch's cache.
-        whole = bool(keep.all())
-        pred_np = pred.numpy()
-        target_np = target.numpy()
-        confidence_np = confidence_values.numpy()
-        entropy_np = entropy_values.numpy()
-        if not whole:
-            coord_np = coord_np[keep]
-            pred_np = pred_np[keep]
-            target_np = target_np[keep]
-            confidence_np = confidence_np[keep]
-            entropy_np = entropy_np[keep]
-        if fold_lut is not None:
-            pred_np = fold_labels(pred_np, fold_lut)
-            target_np = fold_labels(target_np, fold_lut)
-        # Validated once at update: slicing and folding keep every dtype, rank and row count,
-        # and this runs for every cached frame of every bucket.
-        frame = FramePoints.model_construct(
-            coord=coord_np,
-            pred=pred_np,
-            target=target_np,
-            confidence=confidence_np,
-            entropy=entropy_np,
-            gt_boxes=boxes_np,
-            gt_box_labels=labels_np,
-        )
-        if whole:
-            for array in (
-                frame.coord,
-                frame.pred,
-                frame.target,
-                frame.confidence,
-                frame.entropy,
-                frame.gt_boxes,
-                frame.gt_box_labels,
+        coord = frame.coord.detach().to(dtype=torch.float32)
+        pred = frame.pred.detach().reshape(-1).to(dtype=torch.long)
+        target = frame.target.detach().reshape(-1).to(dtype=torch.long)
+        scores = frame.scores.detach().to(dtype=torch.float32)
+        num_points = coord.shape[0]
+        if num_points and scores.shape[1] != self.num_classes:
+            raise ValueError(
+                f"scores carry {scores.shape[1]} columns for {self.num_classes} "
+                "classes, the entropy normalization would silently drift."
+            )
+        if num_points:
+            row_sums = scores.sum(dim=1)
+            if float(scores.min()) < 0.0 or not torch.allclose(
+                row_sums, torch.ones_like(row_sums), atol=1e-3
             ):
-                array.flags.writeable = False
-        return frame
+                raise ValueError(
+                    "scores must be softmax probabilities, the confidence and the "
+                    "grouped fold read them as such."
+                )
+        if num_points:
+            pred_min, pred_max = (int(v) for v in torch.aminmax(pred))
+            if pred_min < 0 or pred_max >= scores.shape[1]:
+                raise ValueError("predicted labels must index the score columns.")
+        boxes = frame.gt_boxes
+        labels = frame.gt_box_labels
+        if self._needs_boxes() and (boxes is None or labels is None):
+            raise ValueError(
+                "a configured component reads detection ground truth, the segmentation "
+                "frames must carry gt_boxes and gt_box_labels (empty tensors for a frame "
+                "without objects)."
+            )
+        confidence_values, entropy = _reduce_scores(scores, pred)
+        shared = {
+            "coord": coord.cpu().numpy(),
+            "gt_boxes": (
+                np.zeros((0, MIN_BOX_PARAMS), dtype=np.float32)
+                if boxes is None
+                else boxes.detach().to(dtype=torch.float32).cpu().numpy()
+            ),
+            "gt_box_labels": (
+                np.zeros(0, dtype=np.int64)
+                if labels is None
+                else labels.detach().to(dtype=torch.long).cpu().numpy()
+            ),
+        }
+        pred_labels, target_labels = pred.cpu().numpy(), target.cpu().numpy()
+        points = {
+            "": FramePoints(
+                pred=pred_labels,
+                target=target_labels,
+                confidence=confidence_values.cpu().numpy(),
+                entropy=entropy.cpu().numpy(),
+                **shared,
+            )
+        }
+        if self._group_lut is not None and self._active_grouped_components():
+            folded_scores = scores @ torch.as_tensor(self._score_fold, device=scores.device)
+            folded_pred = fold_labels_tensor(pred, self._group_lut)
+            confidence_values, entropy = _reduce_scores(folded_scores, folded_pred)
+            points[_GROUPED_VIEW] = FramePoints(
+                pred=fold_labels(pred_labels, self._group_lut),
+                target=fold_labels(target_labels, self._group_lut),
+                confidence=confidence_values.cpu().numpy(),
+                entropy=entropy.cpu().numpy(),
+                **shared,
+            )
+        return points
 
     def _filter_masks(
         self,
@@ -683,56 +558,97 @@ class Segmentation3DPointCloudMetricSuite(MetricSuite[PointCloudSeg3DState]):
         Returns:
             The stacked mask, on the CPU.
         """
-        if not num_rows:
-            return torch.zeros((0, len(self._component_filters)), dtype=torch.bool)
+        if not num_rows or not columns:
+            return torch.zeros((num_rows, len(columns)), dtype=torch.bool)
         return torch.stack(columns, dim=1).cpu()
 
     @staticmethod
     def _range_mask(
-        xy: Float[np.ndarray, "num_rows 2"], metric_range: MetricRange
+        xy: Float[np.ndarray, "num_rows 2"], metric_range: MetricRange | None
     ) -> Bool[np.ndarray, " num_rows"]:
+        if metric_range is None:
+            return np.ones(len(xy), dtype=bool)
         distance = np.linalg.norm(xy, axis=1)
         keep = distance >= metric_range.min_distance
         if metric_range.max_distance is not None:
             keep &= distance < metric_range.max_distance
         return keep
 
+    def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
+        """Tables the suite writes, the recorder adds the points themselves.
 
-def valid_point_mask(
-    frame: FramePoints, num_classes: int, ignore_index: int
-) -> Bool[np.ndarray, " num_points"]:
-    """Mask of points with an in-range target and prediction (ignore excluded).
+        Args:
+            writes_boxes: Unused, the sums are the only table of the suite.
 
-    Args:
-        frame: Cached frame points.
-        num_classes: Number of trained classes.
-        ignore_index: Target value excluded from evaluation.
+        Returns:
+            The table of the sums.
+        """
+        return [SegmentationStatsTable()]
 
-    Returns:
-        Boolean mask over the frame's points.
-    """
-    return (
-        (frame.target != ignore_index)
-        & (frame.target >= 0)
-        & (frame.target < num_classes)
-        & (frame.pred >= 0)
-        & (frame.pred < num_classes)
-    )
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Write the sums over the frames of this rank.
 
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+        """
+        self._write_coverage(frames)
+        rows = [
+            (frame_id, bucket, metric, statistic, value)
+            for bucket, totals in self._totals.items()
+            for frame_id, stats_by_metric in totals.parts()
+            for metric, stats in stats_by_metric.items()
+            for statistic, value in stats.to_arrays().items()
+        ]
+        if not rows:
+            return
+        frame_ids, buckets, metrics, statistics, values = zip(*rows)
+        name = pa.string()
+        writer.write(
+            SegmentationStatsTable,
+            {
+                "frame_id": pa.array(frame_ids, pa.int64()),
+                "suite": pa.repeat(pa.scalar(self.prefix, name), len(rows)),
+                "view": pa.array([bucket.view for bucket in buckets], name),
+                "slice": pa.array([bucket.slice_name for bucket in buckets], name),
+                "window": pa.array([bucket.window for bucket in buckets], name),
+                "metric": pa.array(metrics, name),
+                "statistic": pa.array(statistics, name),
+                "shape": pa.array([value.shape for value in values], pa.list_(pa.int32())),
+                "values": pa.array([value.ravel() for value in values], pa.list_(pa.float64())),
+            },
+        )
 
-def class_token(index: int, class_names: tuple[str, ...] | None) -> str:
-    """Per-class key token, falling back to ``class_{index}`` when names are absent.
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        """Compute the metrics from the sums of every rank.
 
-    Args:
-        index: Class index.
-        class_names: Class names in index order, or ``None``.
+        Args:
+            reader: Reader of the result files.
 
-    Returns:
-        The class token.
-    """
-    if class_names is not None and index < len(class_names):
-        return class_names[index]
-    return f"class_{index}"
+        Returns:
+            The suite's report.
+        """
+        self._log_stored_coverage(reader)
+        stored = StoredPointStats(reader, self.prefix)
+        views = self._views()
+
+        def results(
+            view: str, metric_range: MetricRange | None, metric_filter: MetricFilter
+        ) -> PointResults:
+            taxonomy, components = views[view]
+            metrics = next(
+                group
+                for known, group in self._filter_groups(components)
+                if known.cache_key == metric_filter.cache_key
+            )
+            return StoredPointResults(
+                stored.metrics_of(*self._bucket(view, metric_range, metric_filter)),
+                taxonomy,
+                self._window_metrics(metrics, metric_range),
+                self._num_stored_frames(reader, metric_filter),
+            )
+
+        return self._report(results)
 
 
 def normalized_entropy(
@@ -757,8 +673,8 @@ def confidence(
 ) -> Float[np.ndarray, " num_points"]:
     """Per-point max softmax probability.
 
-    Matches the cached :attr:`FramePoints.confidence` for an argmax prediction,
-    which is what a reference implementation of the cache reduction needs.
+    Matches :attr:`~autoware_ml.metrics.segmentation3d.points.FramePoints.confidence` for an argmax
+    prediction, which is what a reference implementation of the reduction at update needs.
 
     Args:
         scores: Softmax scores ``(N, C)``.

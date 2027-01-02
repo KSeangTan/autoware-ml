@@ -38,6 +38,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
     segmentation_frame,
 )
+from autoware_ml.metrics.tests.point_metric_fixtures import RecordPoints
 
 
 class RecordingFilter(IdentityFilter):
@@ -492,8 +493,8 @@ class TestKeepPointsOnTensors(unittest.TestCase):
             their device and the NumPy filter a host array, the suites take the NumPy
             filter's array mask, and the uncovered filter keeps nothing.
         Check: the type and device of the points each filter saw; the confusion suite counts
-            2, 1 and 0 points in the three filter buckets; the point-cloud suite stores the
-            point mask on the CPU with columns all, beyond 50 m, and none.
+            2, 1 and 0 points in the three filter buckets; the point-cloud suite hands
+            its metrics a frame of both points, one of the point beyond 50 m, and no frame.
         """
         devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
         suites = (Segmentation3DConfusionMatrixMetricSuite, Segmentation3DPointCloudMetricSuite)
@@ -502,11 +503,14 @@ class TestKeepPointsOnTensors(unittest.TestCase):
                 with self.subTest(device=device, suite=suite_class.__name__):
                     coord = torch.tensor([[10.0, 0.0, 0.0], [100.0, 0.0, 0.0]], device=device)
                     filters = (RecordingFilter(), ArrayOnlyFilter(), UnavailableFilter())
+                    metrics = [
+                        FrameCount(filter=metric_filter)
+                        if suite_class is Segmentation3DConfusionMatrixMetricSuite
+                        else RecordPoints(filter=metric_filter)
+                        for metric_filter in filters
+                    ]
                     suite = suite_class(
-                        components=[
-                            FrameCount(stages=["test"], filter=metric_filter)
-                            for metric_filter in filters
-                        ],
+                        components=metrics,
                         num_classes=2,
                         ranges=(),
                     )
@@ -535,9 +539,11 @@ class TestKeepPointsOnTensors(unittest.TestCase):
                         kept = suite.confusion[1:4, 0].sum(dim=(1, 2)).tolist()
                         self.assertEqual(kept, [2, 1, 0])
                     else:
-                        (mask,) = suite.region_masks
-                        self.assertEqual(mask.device.type, "cpu")
-                        self.assertEqual(mask.tolist(), [[True, False, False], [True, True, False]])
+                        kept = [
+                            [points.coord[:, 0].tolist() for points in metric.frames]
+                            for metric in metrics
+                        ]
+                        self.assertEqual(kept, [[[10.0, 100.0]], [[100.0]], []])
 
 
 if __name__ == "__main__":

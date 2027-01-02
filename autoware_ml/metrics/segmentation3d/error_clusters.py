@@ -32,25 +32,45 @@ intra-group confusion counted as correct, e.g. error clusters on
 
 from __future__ import annotations
 
-import numpy as np
+from dataclasses import dataclass
 
-from autoware_ml.metrics.base import EvalStage, Metric
+import numpy as np
+from jaxtyping import Float64
+
 from autoware_ml.metrics.report import MetricReport
-from autoware_ml.metrics.segmentation3d.point_cloud import (
-    PointCloudSeg3DState,
-    class_token,
-    valid_point_mask,
-)
+from autoware_ml.metrics.segmentation3d.point_results import PointMetric, PointStats
+from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
 from autoware_ml.metrics.segmentation3d.spatial import cluster_counts
 
 
-class ErrorClusters(Metric[PointCloudSeg3DState]):
+@dataclass(frozen=True)
+class ErrorClusterStats(PointStats):
+    """Misclassified points and their clusters.
+
+    Attributes:
+        frames: Frames with a scored point.
+        points: Scored points per true class.
+        errors: Misclassified points per true class.
+        clusters: Error clusters among the points of every class.
+        class_clusters: Error clusters among the points of one true class.
+    """
+
+    frames: float
+    points: Float64[np.ndarray, " num_classes"]
+    errors: Float64[np.ndarray, " num_classes"]
+    clusters: float
+    class_clusters: Float64[np.ndarray, " num_classes"]
+
+
+class ErrorClusters(PointMetric[ErrorClusterStats]):
     """Misclassified-point rate plus the count of error clusters.
 
     The linking radius is fixed, so the cluster count is range dependent: the same
     phantom splits into more clusters the further out it sits, where the points that
     form it are further apart. Compare counts within a range bucket, not across them.
     """
+
+    stats_type = ErrorClusterStats
 
     def __init__(
         self,
@@ -78,61 +98,46 @@ class ErrorClusters(Metric[PointCloudSeg3DState]):
         if self.min_cluster_points < 1:
             raise ValueError("min_cluster_points must be >= 1.")
 
-    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> MetricReport:
-        """Aggregate the error rate and cluster counts, whole-scene and per class.
-
-        Args:
-            state: Point-cache state for one (filter, range) bucket.
-            stage: Evaluation stage being reported.
-
-        Returns:
-            This metric's report.
-        """
+    def count(self, frame: FramePoints, taxonomy: PointTaxonomy) -> ErrorClusterStats:
+        """Count one frame, see :meth:`PointMetric.count`."""
         # Scored points are the ones the filter and the ignore index kept, a point is
         # wrong when its predicted class differs from its target.
-        num_classes = state.num_classes
-        wrong_points = scored_points = clusters = frames_seen = 0
-        wrong_per_class = np.zeros(num_classes, dtype=np.int64)
-        scored_per_class = np.zeros(num_classes, dtype=np.int64)
-        clusters_per_class = np.zeros(num_classes, dtype=np.int64)
-        for frame in state.frames:
-            valid = valid_point_mask(frame, num_classes, state.ignore_index)
-            if not valid.any():
-                continue
-            frames_seen += 1
-            coord, pred, target = frame.coord[valid], frame.pred[valid], frame.target[valid]
-            wrong = pred != target
-            wrong_target = target[wrong]
-            scored_points += int(valid.sum())
-            wrong_points += int(wrong.sum())
-            scored_per_class += np.bincount(target, minlength=num_classes)
-            wrong_per_class += np.bincount(wrong_target, minlength=num_classes)
-            # One neighbour search serves the whole-scene count and every class's.
-            frame_clusters, frame_clusters_per_class = cluster_counts(
-                coord[wrong],
-                wrong_target,
-                num_classes,
-                self.cluster_radius,
-                self.min_cluster_points,
-            )
-            clusters += frame_clusters
-            clusters_per_class += frame_clusters_per_class
+        num_classes = taxonomy.num_classes
+        valid = taxonomy.valid_points(frame)
+        wrong = valid & (frame.pred != frame.target)
+        # One neighbour search serves the whole-scene count and every class's.
+        clusters, class_clusters = cluster_counts(
+            frame.coord[wrong],
+            frame.target[wrong],
+            num_classes,
+            self.cluster_radius,
+            self.min_cluster_points,
+        )
+        return ErrorClusterStats(
+            frames=float(valid.any()),
+            points=np.bincount(frame.target[valid], minlength=num_classes).astype(np.float64),
+            errors=np.bincount(frame.target[wrong], minlength=num_classes).astype(np.float64),
+            clusters=float(clusters),
+            class_clusters=class_clusters.astype(np.float64),
+        )
 
+    def report(self, stats: ErrorClusterStats, taxonomy: PointTaxonomy) -> MetricReport:
+        """Report the sums, see :meth:`PointMetric.report`."""
+        points, clusters = stats.points.sum(), float(stats.clusters)
         report = MetricReport()
+        report.record("error_rate", float(stats.errors.sum() / points) if points else float("nan"))
+        report.record("error_cluster_count", clusters)
         report.record(
-            "error_rate", (wrong_points / scored_points) if scored_points else float("nan")
+            "error_clusters_per_frame",
+            float(clusters / stats.frames) if stats.frames else float("nan"),
         )
-        report.record("error_cluster_count", float(clusters))
-        report.record(
-            "error_clusters_per_frame", clusters / frames_seen if frames_seen else float("nan")
-        )
-        for class_index in range(num_classes):
-            name = class_token(class_index, state.class_names)
+        for index in range(taxonomy.num_classes):
+            name = taxonomy.class_token(index)
             report.record(
                 f"error_rate_{name}",
-                int(wrong_per_class[class_index]) / int(scored_per_class[class_index])
-                if scored_per_class[class_index]
+                float(stats.errors[index] / stats.points[index])
+                if stats.points[index]
                 else float("nan"),
             )
-            report.record(f"error_cluster_count_{name}", float(clusters_per_class[class_index]))
+            report.record(f"error_cluster_count_{name}", float(stats.class_clusters[index]))
         return report

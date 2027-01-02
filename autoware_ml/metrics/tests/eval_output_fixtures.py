@@ -197,6 +197,7 @@ def segmentation_frame(
     gt_box_labels: torch.Tensor | None = None,
     is_padding: bool = False,
     key_frame: bool = True,
+    frame_id: int | None = None,
 ) -> Segmentation3DEvalFrame:
     """One segmentation frame.
 
@@ -210,6 +211,7 @@ def segmentation_frame(
         gt_box_labels: ``(M,)`` detection ground truth class indices, or ``None``.
         is_padding: Whether the frame only pads a streaming lane.
         key_frame: Whether the frame is a key frame of its scene.
+        frame_id: Index of the frame in its split, or ``None``.
 
     Returns:
         The frame.
@@ -224,6 +226,7 @@ def segmentation_frame(
         frame_meta=meta,
         gt_boxes=None if gt_boxes is None else gt_boxes.to(torch.float32),
         gt_box_labels=None if gt_box_labels is None else gt_box_labels.to(torch.long),
+        frame_id=frame_id,
     )
 
 

@@ -90,8 +90,9 @@ sequenceDiagram
 
 The diagram shows a suite that gathers its state. A suite whose active metrics all read stored
 results goes through [result files](result_files.md) instead: every rank matches its own frames and
-writes the matches, or the counts of its streams, and rank 0 computes the metrics from the files.
-`stores_results` tells which way a suite goes. Nothing in the config selects it.
+writes the matches, the counts of its streams or the counts of its points, and rank 0 computes the
+metrics from the files. `stores_results` tells which way a suite goes. Nothing in the config selects
+it.
 
 ## Built-in suites
 
@@ -102,13 +103,16 @@ function torchmetrics uses to combine that state across GPUs.
 | ------------------------------------------ | ---------- | --------------------------------------- | --------------------------------------------------------- |
 | `Detection3DMetricSuite`                   | `det3d`    | `EvalOutput.detection3d` frames         | per-frame box tensors as list states (`None`)             |
 | `Segmentation3DConfusionMatrixMetricSuite` | `seg3d`    | `EvalOutput.segmentation3d` frames      | one confusion tensor over (filter, range) buckets (`sum`) |
-| `Segmentation3DPointCloudMetricSuite`      | `seg3d_pt` | `EvalOutput.segmentation3d` with scores | per-frame point tensors (`None`)                          |
+| `Segmentation3DPointCloudMetricSuite`      | `seg3d_pt` | `EvalOutput.segmentation3d` with scores | none, the sums of its metrics go to the result files      |
 | `TrackingMetricSuite`                      | `track`    | `EvalOutput.detection3d` with track ids | per-frame box and track id tensors (`None`)               |
 
 - **Confusion counts `sum`.** A confusion matrix is a bounded sufficient statistic, so adding the
   per-rank tensors is exact.
-- **Frames gather with no reduction.** Detection matching is score ordered inside each frame and
-  the point-level metrics read raw points, so those states stay per-frame list elements.
+- **Frames gather with no reduction.** Detection matching is score ordered inside each frame, so
+  those states stay per-frame list elements.
+- **Points are never gathered.** A point metric counts every frame at `update` and keeps sums. Only
+  the result files add the sums of several ranks up, so the point suite refuses `compute` on more
+  than one.
 - **Filter keep-masks are tensors.** Evaluation filters need the ego pose and the scene's lanelet
   map, which are not tensors, so their keep-masks are computed per frame at `update` and stored
   as boolean states. DDP gathers only tensors.
@@ -141,17 +145,18 @@ optional, so a model fills the one(s) its task produces.
 
 `Segmentation3DEvalFrame`:
 
-| Field           | Content                                                                                  | Required when                                     |
-| --------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------- |
-| `coord`         | point coordinates                                                                        | always                                            |
-| `pred`          | predicted class of every point                                                           | always                                            |
-| `target`        | ground truth class of every point, ignore index included                                 | always                                            |
-| `scores`        | softmax probability of every class per point, float32                                    | `Segmentation3DPointCloudMetricSuite` is attached |
-| `is_padding`    | the frame only pads a streaming lane                                                     | always (defaults to `False`)                      |
-| `key_frame`     | the frame is a key frame of its scene, a frame between key frames carries no annotations | always                                            |
-| `frame_meta`    | the frame's `FrameMetaSample`                                                            | a region filter                                   |
-| `gt_boxes`      | detection ground truth boxes                                                             | the partial-detection score                       |
-| `gt_box_labels` | class index of every detection ground truth box                                          | the partial-detection score                       |
+| Field           | Content                                                                                  | Required when                                         |
+| --------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| `coord`         | point coordinates                                                                        | always                                                |
+| `pred`          | predicted class of every point                                                           | always                                                |
+| `target`        | ground truth class of every point, ignore index included                                 | always                                                |
+| `scores`        | softmax probability of every class per point, float32                                    | `Segmentation3DPointCloudMetricSuite` is attached     |
+| `is_padding`    | the frame only pads a streaming lane                                                     | always (defaults to `False`)                          |
+| `key_frame`     | the frame is a key frame of its scene, a frame between key frames carries no annotations | always                                                |
+| `frame_meta`    | the frame's `FrameMetaSample`                                                            | a region filter                                       |
+| `gt_boxes`      | detection ground truth boxes                                                             | the partial-detection score                           |
+| `gt_box_labels` | class index of every detection ground truth box                                          | the partial-detection score                           |
+| `frame_id`      | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`             | the suites go through [result files](result_files.md) |
 
 The "Required when" column is what `requirements()` encodes: each suite folds the flags of its
 active components and filters into one `MetricRequirements`, and the first batch fails loud on a
@@ -482,6 +487,36 @@ the stages that metric runs in.
 A tracking metric that reads only the counts of `TrackingResults` derives from `TrackingMetric`. It
 names the counts it reads beside the CLEAR MOT counts at the score threshold: `needs_score_sweep`,
 `needs_identity_counts` and `needs_hota_curves`.
+
+A metric of the confusion matrix, like the example above, only needs `reads_stored_results = True`,
+the files hold the whole matrix.
+
+A metric of the segmented points derives from `PointMetric`, the point suite takes no other that
+reads them. Its `count` reads the points of one frame and returns a `PointStats`, a dataclass of
+numbers and arrays that add up over frames. Its `report` turns the sums of all frames into values:
+
+```python
+@dataclass(frozen=True)
+class FarErrorStats(PointStats):
+    points: float
+    errors: float
+
+
+class FarErrorRate(PointMetric[FarErrorStats]):
+    stats_type = FarErrorStats
+
+    def count(self, frame, taxonomy):
+        far = taxonomy.valid_points(frame) & (np.abs(frame.coord[:, 0]) > 50.0)
+        errors = far & (frame.pred != frame.target)
+        return FarErrorStats(points=float(far.sum()), errors=float(errors.sum()))
+
+    def report(self, stats, taxonomy):
+        report = MetricReport()
+        report.record("far_error_rate", stats.errors / stats.points if stats.points else math.nan)
+        return report
+```
+
+`count` also runs on a frame without a point, which gives the sums of an empty slice.
 
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
 new metric family that needs new state is a new suite, which implements `update` and `state_for`.

@@ -232,9 +232,10 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
         match_writer = BoxMatchWriter(writer, frames, self._report_names, self.match_cost)
         for metric_filter, components in self._filter_groups(self.active_components()):
             samples = self._collect_samples(metric_filter, with_ids=True)
-            if metric_filter.name:
+            slice_name = self._slice_name(metric_filter)
+            if slice_name:
                 frames.cover(
-                    self.covered_slice_key(metric_filter.name),
+                    self.covered_slice_key(slice_name),
                     [sample.frame_id for sample in samples],
                 )
             if all(component.range_invariant for component in components):
@@ -242,7 +243,7 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
             table = DetectionMatchesTable.of_metrics(components)
             for metric_range, suffix in self._stage_windows():
                 match_writer.write(
-                    MatchBucket(self.prefix, metric_filter.name, suffix),
+                    MatchBucket(self.prefix, slice_name, suffix),
                     samples if metric_range is None else clip_to_range(samples, metric_range),
                     table,
                 )
@@ -256,12 +257,7 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
         Returns:
             The suite's report.
         """
-        for metric_filter, _ in self._filter_groups(self.active_components()):
-            if metric_filter.name:
-                key = self.covered_slice_key(metric_filter.name)
-                self._log_filter_coverage(
-                    metric_filter, reader.num_scored_frames(key), reader.num_scored_frames()
-                )
+        self._log_stored_coverage(reader)
         if self.collision is not None:
             self._log_ttc_coverage(
                 reader.num_scored_frames(ttc_suite=self.prefix), reader.num_scored_frames()
@@ -272,10 +268,10 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
                 reader,
                 MatchBucket(
                     self.prefix,
-                    metric_filter.name,
+                    self._slice_name(metric_filter),
                     "" if metric_range is None else range_suffix(metric_range),
                 ),
-                self.covered_slice_key(metric_filter.name) if metric_filter.name else None,
+                self._stored_slice_key(metric_filter),
                 self._report_names,
                 self.match_cost,
             ),

@@ -23,14 +23,14 @@ class does not hide poor calibration on rare classes.
 
 from __future__ import annotations
 
-import numpy as np
+from dataclasses import dataclass
 
-from autoware_ml.metrics.base import EvalStage, Metric
+import numpy as np
+from jaxtyping import Float64
+
 from autoware_ml.metrics.report import MetricReport
-from autoware_ml.metrics.segmentation3d.point_cloud import (
-    PointCloudSeg3DState,
-    valid_point_mask,
-)
+from autoware_ml.metrics.segmentation3d.point_results import PointMetric, PointStats
+from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
 
 
 def _ece_from_bins(conf_sum: np.ndarray, correct_sum: np.ndarray, count: np.ndarray) -> float:
@@ -57,13 +57,30 @@ def _ece_from_bins(conf_sum: np.ndarray, correct_sum: np.ndarray, count: np.ndar
     return float(np.sum(weight * np.abs(accuracy - mean_conf)))
 
 
-class CalibrationError(Metric[PointCloudSeg3DState]):
+@dataclass(frozen=True)
+class CalibrationStats(PointStats):
+    """Points by predicted class and confidence bin.
+
+    Attributes:
+        confidence_sum: Confidence summed per class and bin.
+        correct: Correct predictions per class and bin.
+        points: Points per class and bin.
+    """
+
+    confidence_sum: Float64[np.ndarray, "num_classes num_bins"]
+    correct: Float64[np.ndarray, "num_classes num_bins"]
+    points: Float64[np.ndarray, "num_classes num_bins"]
+
+
+class CalibrationError(PointMetric[CalibrationStats]):
     """Expected Calibration Error, overall and macro-averaged per class.
 
     Standard classwise ECE: the per-class rows bin by the point's **predicted**
     class (the class whose confidence was reported), the overall ECE over all
     points. A class the model never predicts contributes no row.
     """
+
+    stats_type = CalibrationStats
 
     def __init__(
         self,
@@ -83,38 +100,27 @@ class CalibrationError(Metric[PointCloudSeg3DState]):
         if self.num_bins < 1:
             raise ValueError("num_bins must be >= 1.")
 
-    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> MetricReport:
-        """Bin per-class confidence vs accuracy across frames and reduce to ECE.
+    def count(self, frame: FramePoints, taxonomy: PointTaxonomy) -> CalibrationStats:
+        """Count one frame, see :meth:`PointMetric.count`."""
+        valid = taxonomy.valid_points(frame)
+        pred, confidence = frame.pred[valid], frame.confidence[valid]
+        bins = np.clip((confidence * self.num_bins).astype(np.int64), 0, self.num_bins - 1)
+        shape = (taxonomy.num_classes, self.num_bins)
+        stats = CalibrationStats(np.zeros(shape), np.zeros(shape), np.zeros(shape))
+        np.add.at(stats.confidence_sum, (pred, bins), confidence)
+        np.add.at(stats.correct, (pred, bins), pred == frame.target[valid])
+        np.add.at(stats.points, (pred, bins), 1.0)
+        return stats
 
-        Args:
-            state: Point-cache state for one (filter, range) bucket.
-            stage: Evaluation stage being reported.
-
-        Returns:
-            This metric's report.
-        """
-        num_classes = state.num_classes
-        conf_sum = np.zeros((num_classes, self.num_bins), dtype=np.float64)
-        correct_sum = np.zeros((num_classes, self.num_bins), dtype=np.float64)
-        count = np.zeros((num_classes, self.num_bins), dtype=np.float64)
-        for frame in state.frames:
-            valid = valid_point_mask(frame, num_classes, state.ignore_index)
-            target = frame.target[valid]
-            pred = frame.pred[valid]
-            if target.shape[0] == 0:
-                continue
-            conf = frame.confidence[valid]
-            correct = (pred == target).astype(np.float64)
-            bin_index = np.clip((conf * self.num_bins).astype(np.int64), 0, self.num_bins - 1)
-            np.add.at(conf_sum, (pred, bin_index), conf)
-            np.add.at(correct_sum, (pred, bin_index), correct)
-            np.add.at(count, (pred, bin_index), 1.0)
-
-        overall = _ece_from_bins(conf_sum.sum(0), correct_sum.sum(0), count.sum(0))
+    def report(self, stats: CalibrationStats, taxonomy: PointTaxonomy) -> MetricReport:
+        """Report the sums, see :meth:`PointMetric.report`."""
+        overall = _ece_from_bins(
+            stats.confidence_sum.sum(0), stats.correct.sum(0), stats.points.sum(0)
+        )
         per_class = [
-            _ece_from_bins(conf_sum[c], correct_sum[c], count[c])
-            for c in range(num_classes)
-            if count[c].sum() > 0
+            _ece_from_bins(stats.confidence_sum[c], stats.correct[c], stats.points[c])
+            for c in range(taxonomy.num_classes)
+            if stats.points[c].sum() > 0
         ]
         macro = float(np.mean(per_class)) if per_class else float("nan")
         report = MetricReport()

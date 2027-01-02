@@ -25,7 +25,7 @@ import torch
 from jaxtyping import Int64
 
 from autoware_ml.metrics.detection3d.observation import StreamIds
-from autoware_ml.metrics.eval_output import Detection3DEvalFrame
+from autoware_ml.metrics.eval_output import Detection3DEvalFrame, Segmentation3DEvalFrame
 from autoware_ml.metrics.results.schemas import FrameRowTable, FramesTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
@@ -40,8 +40,9 @@ class FrameRecord(NamedTuple):
         stream_id: Stream the frame belongs to, ``None`` for a model that does not stream.
         timestamp: Sample time in seconds, ``None`` without frame metadata.
         scored: Whether the metrics count the frame.
-        num_predictions: Predicted boxes.
-        num_gt: Ground truth boxes, before any filter of a suite.
+        num_predictions: Predicted boxes, ``None`` for a model that predicts none.
+        num_gt: Ground truth boxes, before any filter of a suite, ``None`` like the predictions.
+        num_points: Evaluated points, ``None`` for a model that segments none.
         ego_pose: Row-major 4x4 pose in the map, ``None`` without frame metadata.
         map_path: Lanelet map of the scene, ``None`` for a scene without one.
     """
@@ -51,8 +52,9 @@ class FrameRecord(NamedTuple):
     stream_id: int | None
     timestamp: float | None
     scored: bool
-    num_predictions: int
-    num_gt: int
+    num_predictions: int | None
+    num_gt: int | None
+    num_points: int | None
     ego_pose: Sequence[float] | None
     map_path: str | None
 
@@ -112,20 +114,40 @@ class FrameLog:
         self._positions: dict[int, int] = {}
         self._columns: FrameColumns | None = None
 
-    def add(self, lane: int, frame: Detection3DEvalFrame) -> FrameRecord | None:
+    def add(
+        self,
+        lane: int,
+        detection: Detection3DEvalFrame | None,
+        segmentation: Segmentation3DEvalFrame | None = None,
+    ) -> FrameRecord | None:
         """Add one frame of a batch.
 
         Args:
             lane: Batch position of the frame.
-            frame: The frame.
+            detection: The frame as the detection metrics see it, ``None`` for a model that
+                predicts no boxes.
+            segmentation: The frame as the segmentation metrics see it, ``None`` for a model that
+                segments no points. One of the two is needed.
 
         Returns:
             The record of the frame, ``None`` for a padding slot.
 
         Raises:
-            ValueError: If the frame carries no index, was added before, or is not later than the
-                frame before it in its stream.
+            ValueError: If the two tasks describe different frames, or if the frame carries no
+                index, was added before, or is not later than the frame before it in its stream.
         """
+        frame = segmentation if detection is None else detection
+        if frame is None:
+            raise ValueError("A frame needs the detection or the segmentation of a model.")
+        if segmentation is not None:
+            # The tables of both tasks name their frames by the same columns
+            tasks = [(f.frame_id, f.scored, f.is_padding) for f in (frame, segmentation)]
+            if tasks[0] != tasks[1]:
+                raise ValueError(
+                    f"Batch position {lane} holds (index, scored, padding) {tasks[0]} for the "
+                    f"detection and {tasks[1]} for the segmentation, the tasks have to evaluate "
+                    "the same frames."
+                )
         if frame.is_padding:
             return None
         if frame.frame_id is None:
@@ -146,8 +168,11 @@ class FrameLog:
             ),
             timestamp=None if meta is None else float(meta.timestamp),
             scored=frame.scored,
-            num_predictions=int(frame.predictions.bboxes_3d.shape[0]),
-            num_gt=int(frame.gt_boxes.shape[0]),
+            num_predictions=(
+                None if detection is None else int(detection.predictions.bboxes_3d.shape[0])
+            ),
+            num_gt=None if detection is None else int(detection.gt_boxes.shape[0]),
+            num_points=None if segmentation is None else int(segmentation.coord.shape[0]),
             ego_pose=(
                 None if meta is None else meta.ego2global.to(torch.float32).flatten().tolist()
             ),
@@ -211,6 +236,7 @@ class FrameLog:
                 "scored": pa.array(columns["scored"], pa.bool_()),
                 "num_predictions": pa.array(columns["num_predictions"], pa.int32()),
                 "num_gt": pa.array(columns["num_gt"], pa.int32()),
+                "num_points": pa.array(columns["num_points"], pa.int32()),
                 "covered_slices": pa.array(
                     [self._covered_slices.get(record.frame_id, []) for record in self._records],
                     pa.list_(name),

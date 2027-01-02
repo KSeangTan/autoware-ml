@@ -4,16 +4,17 @@ icon: lucide/box
 
 # Result files
 
-A detection or tracking validation or test writes its results to Parquet files and computes the
-metrics from them. Matching runs on every rank for its own frames only, and no rank holds the boxes
-of another.
+A validation or test writes its results to Parquet files and computes the metrics from them. Every
+rank matches the boxes and counts the points of its own frames only, and no rank holds those of
+another.
 
 ## How an evaluation runs
 
 1. Every rank evaluates its own frames.
 2. At the end of the epoch it matches the predictions of its frames with the ground truth, once per
    suite, filter slice and range window, and writes the outcome to its own files. A tracking suite
-   matches every stream once per score threshold and writes its counts.
+   matches every stream once per score threshold and writes its counts. A segmentation suite counts
+   the points of every frame during the epoch and writes the counts.
 3. Rank 0 waits until every rank has written its files. Then it checks that they hold every frame
    of the split, and computes the metrics. It reads the files only, its own included.
 4. Rank 0 hands the metrics to every rank, and every rank logs the same values.
@@ -25,9 +26,13 @@ answer within `evaluation.sync_timeout_minutes` is named in the error, see
 The files go through the run folder, so the nodes of a multi-node run need a shared file system.
 
 A suite takes this path at a stage when all metrics it runs there read stored results, which every
-[detection metric](detection_3d.md) and [tracking metric](tracking_3d.md) does. With a custom metric
-that reads the boxes themselves the suite gathers its state over the ranks, as the segmentation
-suites do.
+[detection](detection_3d.md), [tracking](tracking_3d.md) and
+[segmentation metric](segmentation_3d.md) does. With a custom metric that reads the boxes or the confusion matrix
+in memory the suite gathers its state over the ranks. The point cloud suite keeps no points, so it
+refuses a metric that would read them from memory.
+
+The files tell the slices of a suite apart by the name of their filter, so a suite refuses two
+different filters of the same name.
 
 ## Folders
 
@@ -51,20 +56,24 @@ the number of rows of every table.
 
 ## Tables
 
-| Table               | One row per                                             | Written                                                      |
-| ------------------- | ------------------------------------------------------- | ------------------------------------------------------------ |
-| `frames`            | evaluated frame                                         | with any other table                                         |
-| `detection_matches` | box, per suite, slice and window                        | when a suite stores results                                  |
-| `tracking_counts`   | class of a stream, per suite and score threshold        | when a tracking suite stores results                         |
-| `tracking_matches`  | matched pair or box without a match, per tracking suite | with `tracking_counts`, at the `evaluation.box_table_stages` |
-| `bbox_predictions`  | predicted box, before any filter of a suite             | at the `evaluation.box_table_stages`                         |
-| `bbox_gt`           | ground truth box, before any filter of a suite          | at the `evaluation.box_table_stages`                         |
+| Table                 | One row per                                                          | Written                                                      |
+| --------------------- | -------------------------------------------------------------------- | ------------------------------------------------------------ |
+| `frames`              | evaluated frame                                                      | with any other table                                         |
+| `detection_matches`   | box, per suite, slice and window                                     | when a suite stores results                                  |
+| `tracking_counts`     | class of a stream, per suite and score threshold                     | when a tracking suite stores results                         |
+| `tracking_matches`    | matched pair or box without a match, per tracking suite              | with `tracking_counts`, at the `evaluation.box_table_stages` |
+| `bbox_predictions`    | predicted box, before any filter of a suite                          | at the `evaluation.box_table_stages`                         |
+| `bbox_gt`             | ground truth box, before any filter of a suite                       | at the `evaluation.box_table_stages`                         |
+| `segmentation_counts` | cell of the confusion matrix of a frame, per suite, slice and window | when a confusion matrix suite stores results                 |
+| `segmentation_stats`  | sum of a point metric, per suite, slice and window                   | when a point cloud suite stores results                      |
+| `segmentation_points` | point of a scene in `evaluation.point_table_scenes`                  | at the `evaluation.box_table_stages`                         |
 
-Every table is a class in the `schemas.py` of its task, `metrics/detection3d/schemas.py` and
-`metrics/tracking3d/schemas.py`. `metrics/results/schemas.py` holds their base classes and `frames`.
+Every table is a class in the `schemas.py` of its task, `metrics/detection3d/schemas.py`,
+`metrics/tracking3d/schemas.py` and `metrics/segmentation3d/schemas.py`.
+`metrics/results/schemas.py` holds their base classes and `frames`.
 
-Every table but `tracking_counts` starts with the same columns, so each file can be read on its
-own:
+Every table but `tracking_counts` and `segmentation_stats` starts with the same columns, so each
+file can be read on its own:
 
 | Column      | Meaning                                                            |
 | ----------- | ------------------------------------------------------------------ |
@@ -73,24 +82,27 @@ own:
 | `stream_id` | stream the frame belongs to, null for a model that does not stream |
 | `timestamp` | sample time in seconds, null without frame metadata                |
 
-A frame without a box has a row in `frames` and none in the other tables. The plain distributed
-sampler repeats up to `world_size - 1` frames, so the same `frame_id` can be in the files of two
-ranks. Rank 0 counts the copy of the lowest rank. The counts of a stream cannot leave a frame out,
-so a tracking suite refuses repeated frames. The sampler of a `StreamingDataModule` repeats none.
+A frame without a box or a point has a row in `frames` and none in the other tables. The plain
+distributed sampler repeats up to `world_size - 1` frames, so the same `frame_id` can be in the
+files of two ranks. Rank 0 counts the copy of the lowest rank. The counts of a stream cannot leave a
+frame out, so a tracking suite refuses repeated frames. The sampler of a `StreamingDataModule`
+repeats none. The sampler can only repeat the last frame of a rank, so `segmentation_stats` holds
+the sums of that frame apart. A point cloud suite refuses a frame repeated anywhere else.
 
 A stream is the run of frames over which the model keeps its memory, see
 [Boxes a stream has not observed](detection_3d.md#boxes-a-stream-has-not-observed).
 
 ### `frames`
 
-| Column                      | Meaning                                                      |
-| --------------------------- | ------------------------------------------------------------ |
-| `scored`                    | false for a frame between key frames, which no metric counts |
-| `num_predictions`, `num_gt` | boxes of the frame, before any filter of a suite             |
-| `covered_slices`            | filtered slices that cover the frame, as `<suite>/<slice>`   |
-| `ttc_suites`                | suites whose collision provider has a map of the scene       |
-| `ego_pose`                  | row-major 4x4 pose of the frame in the map                   |
-| `map_path`                  | lanelet map of the scene, null for a scene without one       |
+| Column                      | Meaning                                                                               |
+| --------------------------- | ------------------------------------------------------------------------------------- |
+| `scored`                    | false for a frame between key frames, which no metric counts                          |
+| `num_predictions`, `num_gt` | boxes of the frame, before any filter of a suite, null for a model that predicts none |
+| `num_points`                | evaluated points of the frame, null for a model that segments none                    |
+| `covered_slices`            | filtered slices that cover the frame, as `<suite>/<slice>`                            |
+| `ttc_suites`                | suites whose collision provider has a map of the scene                                |
+| `ego_pose`                  | row-major 4x4 pose of the frame in the map                                            |
+| `map_path`                  | lanelet map of the scene, null for a scene without one                                |
 
 ### `detection_matches`
 
@@ -190,3 +202,66 @@ tracks fail.
 
 A column about a box the row does not have is null. Ground truth boxes the suite ignores and tracked
 boxes below the score threshold have no row.
+
+### `segmentation_counts`
+
+| Column                     | Meaning                                                                   |
+| -------------------------- | ------------------------------------------------------------------------- |
+| `suite`                    | prefix of the suite                                                       |
+| `slice`, `window`          | filter and range window, empty for the whole scene and for every distance |
+| `gt_label`, `gt_class`     | true class of the points                                                  |
+| `pred_label`, `pred_class` | predicted class of the points                                             |
+| `num_points`               | points of the frame with these two classes, ignored points left out       |
+
+A cell without a point has no row. A suite that reports behaviour groups writes the trained classes
+as well, the metrics group them. The counts add up over frames, so the IoU of every scene follows
+from its rows:
+
+```python
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+counts = pq.read_table(
+    sorted(Path("eval/test_step_0").glob("segmentation_counts_test_rank_*.parquet")),
+    filters=[("suite", "=", "seg3d"), ("slice", "=", ""), ("window", "=", "")],
+).to_pandas()
+# A frame the sampler gave to two ranks counts once
+counts = counts.drop_duplicates(["frame_id", "gt_label", "pred_label"])
+hits = counts[counts["gt_label"] == counts["pred_label"]]
+tp = hits.groupby(["scene", "gt_class"], observed=True)["num_points"].sum()
+gt = counts.groupby(["scene", "gt_class"], observed=True)["num_points"].sum()
+pred = counts.groupby(["scene", "pred_class"], observed=True)["num_points"].sum()
+pred.index.names = gt.index.names
+iou = tp.reindex(gt.index, fill_value=0) / (
+    gt + pred.reindex(gt.index, fill_value=0) - tp.reindex(gt.index, fill_value=0)
+)
+```
+
+### `segmentation_stats`
+
+What the metrics of the point cloud suite add up over the frames, such as the points per confidence
+bin of `CalibrationError`. Its size does not depend on the number of points or frames.
+
+| Column            | Meaning                                                                        |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `frame_id`        | last frame of the rank, null for the sum over all its frames before            |
+| `suite`           | prefix of the suite                                                            |
+| `view`            | `grouped` for the behaviour groups, empty for the trained classes              |
+| `slice`, `window` | as in `segmentation_counts`                                                    |
+| `metric`          | class of the metric, a second one of the same class with `_2` behind it        |
+| `statistic`       | name of the sum, a field of the metric's `PointStats`                          |
+| `shape`, `values` | shape of the sum, empty for a single number, and its values in row-major order |
+
+### `segmentation_points`
+
+Every evaluated point of the scenes in `evaluation.point_table_scenes`, to look at where a model
+fails. No metric reads it.
+
+| Column                     | Meaning                                                  |
+| -------------------------- | -------------------------------------------------------- |
+| `point_id`                 | row of the point among the evaluated points of its frame |
+| `x`, `y`, `z`              | position in the frame of the points in meters            |
+| `gt_label`, `gt_class`     | true class, the name is null for an ignored point        |
+| `pred_label`, `pred_class` | predicted class                                          |
+| `confidence`               | probability of the predicted class                       |

@@ -24,16 +24,30 @@ confident-phantom rate, whole-scene it characterizes the model overall.
 
 from __future__ import annotations
 
-from autoware_ml.metrics.base import EvalStage, Metric
+from dataclasses import dataclass
+
 from autoware_ml.metrics.report import MetricReport
-from autoware_ml.metrics.segmentation3d.point_cloud import (
-    PointCloudSeg3DState,
-    valid_point_mask,
-)
+from autoware_ml.metrics.segmentation3d.point_results import PointMetric, PointStats
+from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
 
 
-class ConfidentErrorRate(Metric[PointCloudSeg3DState]):
+@dataclass(frozen=True)
+class ConfidentErrorStats(PointStats):
+    """Misclassified points.
+
+    Attributes:
+        errors: Misclassified points.
+        confident_errors: The ones of an entropy below the threshold.
+    """
+
+    errors: float
+    confident_errors: float
+
+
+class ConfidentErrorRate(PointMetric[ConfidentErrorStats]):
     """Fraction of misclassified points made at high confidence (low entropy)."""
+
+    stats_type = ConfidentErrorStats
 
     def __init__(
         self,
@@ -54,32 +68,20 @@ class ConfidentErrorRate(Metric[PointCloudSeg3DState]):
         if not 0.0 <= self.entropy_threshold <= 1.0:
             raise ValueError("entropy_threshold must be in [0, 1], the entropy is normalized.")
 
-    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> MetricReport:
-        """Split misclassified points by confidence across frames.
+    def count(self, frame: FramePoints, taxonomy: PointTaxonomy) -> ConfidentErrorStats:
+        """Count one frame, see :meth:`PointMetric.count`."""
+        wrong = taxonomy.valid_points(frame) & (frame.pred != frame.target)
+        return ConfidentErrorStats(
+            errors=float(wrong.sum()),
+            confident_errors=float((frame.entropy[wrong] < self.entropy_threshold).sum()),
+        )
 
-        Args:
-            state: Point-cache state for one (filter, range) bucket.
-            stage: Evaluation stage being reported.
-
-        Returns:
-            This metric's report.
-        """
-        error_total = confident_total = 0
-        for frame in state.frames:
-            valid = valid_point_mask(frame, state.num_classes, state.ignore_index)
-            if not valid.any():
-                continue
-            wrong = frame.pred[valid] != frame.target[valid]
-            if not wrong.any():
-                continue
-            entropy = frame.entropy[valid][wrong]
-            error_total += int(wrong.sum())
-            confident_total += int((entropy < self.entropy_threshold).sum())
-
+    def report(self, stats: ConfidentErrorStats, taxonomy: PointTaxonomy) -> MetricReport:
+        """Report the sums, see :meth:`PointMetric.report`."""
         report = MetricReport()
         report.record(
             "confident_error_rate",
-            (confident_total / error_total) if error_total else float("nan"),
+            float(stats.confident_errors / stats.errors) if stats.errors else float("nan"),
         )
-        report.record("confident_error_count", float(confident_total))
+        report.record("confident_error_count", float(stats.confident_errors))
         return report
