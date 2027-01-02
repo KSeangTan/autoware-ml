@@ -283,7 +283,7 @@ evaluation:
   keep_validation_files: best_and_latest
   box_table_stages: [test]
   point_table_scenes: []
-  num_eval_workers: 0
+  num_eval_workers: 8
 ```
 
 - `sync_timeout_minutes`: longest time a rank waits for the files of the others, and then for the

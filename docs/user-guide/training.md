@@ -81,14 +81,14 @@ autoware-ml train --config-name <task>/<model>/<config> \
     evaluation.sync_timeout_minutes=120
 ```
 
-When the matching at the end of a detection or tracking evaluation takes long, or a segmentation
-test is slow because of the point metrics, spread the work over worker processes. The log tells how
-long the matching took on every rank:
+Every rank spreads the matching of a detection or tracking evaluation, and the point metrics of a
+segmentation test, over 8 worker processes. Lower their number on a host with few CPU cores or
+little memory, 0 starts none. The log tells how long the matching took on every rank:
 
 ```bash
 autoware-ml test --config-name <task>/<model>/<config> \
     --weights <checkpoint> \
-    evaluation.num_eval_workers=8
+    evaluation.num_eval_workers=2
 ```
 
 ## Common Overrides
