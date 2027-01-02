@@ -57,6 +57,7 @@ from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
 from autoware_ml.metrics.results.retention import prune_validation_folders
 from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
 
@@ -161,6 +162,16 @@ class MetricEvalMixin:
         clone = suite.clone()
         clone.bind_stage(stage)
         return clone
+
+    @property
+    def stream_continuity(self) -> StreamContinuity:
+        """Rule by which the model keeps its memory from one frame of a batch position to the next.
+
+        The metrics start a new stream where the model forgets its memory. The default keeps it
+        within a scene whatever the gap in time, override it in a model whose memory ends
+        earlier.
+        """
+        return StreamContinuity()
 
     def decode_outputs(
         self, multi_task_batch_inputs: ModelBatchInputs, outputs: ModelOutputs
@@ -272,8 +283,11 @@ class MetricEvalMixin:
     def _start_evaluation(self, stage: EvalStage) -> None:
         """Reset the suites of a stage and open the result files of this rank."""
         suites = self._stage_suites(stage)
+        continuity = self.stream_continuity
         for suite in suites:
             suite.reset()
+            if suite.observer is not None:
+                suite.observer.follow_model(continuity)
         tables = self._result_tables(stage)
         self._recorder = None
         if not tables:
@@ -287,7 +301,11 @@ class MetricEvalMixin:
             suites=suites,
             tables=tables,
             exchange=self._rank_exchange,
-            is_streaming=self.requires_streaming,
+            stream_continuity=(
+                continuity
+                if self.requires_streaming or any(suite.requires_streaming for suite in suites)
+                else None
+            ),
         )
 
     def on_validation_epoch_start(self) -> None:

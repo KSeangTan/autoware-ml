@@ -228,6 +228,33 @@ class ResultReader:
             tables.append(table.select(names))
         return pa.concat_tables(tables)
 
+    def read_tracking_counts(self, suite: str) -> pa.Table:
+        """Read the counts of every stream of a tracking suite.
+
+        Args:
+            suite: Log prefix of the suite.
+
+        Returns:
+            The rows of every rank.
+
+        Raises:
+            ValueError: If two ranks evaluated the same frame. The counts of a stream cannot leave
+                a single frame out.
+        """
+        num_repeated = sum(len(ids) for ids in self._repeated)
+        if num_repeated:
+            raise ValueError(
+                f"{num_repeated} frame(s) were evaluated by two ranks, which counts them twice in "
+                "the tracking metrics. The sampler of a streaming datamodule serves every frame "
+                "once."
+            )
+        tables = []
+        for rank in range(self.world_size):
+            with self._open(ResultTable.TRACKING_COUNTS, rank) as file:
+                table = file.read()
+            tables.append(table.filter(pc.equal(table["suite"], suite)))
+        return pa.concat_tables(tables)
+
     def close(self) -> None:
         """Close the files."""
         for file in self._match_files:

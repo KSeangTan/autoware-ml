@@ -43,6 +43,7 @@ from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.streampetr import MemoryBank, StreamPETRHead
 from autoware_ml.models.detection3d.task_modules.partial_annotations import PartialAnnotations
 from autoware_ml.models.detection3d.task_modules.streaming import (
+    StreamContinuity,
     compose_poses,
     memory_refresh,
     transform_reference_points,
@@ -437,6 +438,11 @@ class StreamPETRDetection3DModel(ModuleBaseModel):
         self.feature_size = self.image_feature_extractor.feature_size(self.image_size)
         # The frame the deployed inference continues from, None before the first.
         self._deployed_frame: DeployedFrame | None = None
+
+    @property
+    def stream_continuity(self) -> StreamContinuity:
+        """Rule by which the head carries its memory from one frame to the next."""
+        return self.bbox_head.stream_continuity
 
     def reset_streams(self) -> None:
         """Reset the temporal memory: the lanes of a new phase or epoch start new streams."""

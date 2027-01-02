@@ -43,7 +43,8 @@ class EvaluationConfig(BaseModel):
         validation and the ones the checkpoints selected by a validation metric come from, ``all``
         deletes none. The files of a test run are never deleted.
       box_table_stages: Stages at which every predicted and every ground truth box is written as
-        well. No metric reads these tables, they are for analysis.
+        well, and every match of a tracking suite. No metric reads these tables, they are for
+        analysis.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

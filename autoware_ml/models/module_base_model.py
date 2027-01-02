@@ -43,7 +43,7 @@ from autoware_ml.deployment.graphs import (
     GraphExecutor,
     build_export_specs_from_deployment,
 )
-from autoware_ml.metrics.base import MetricSuite
+from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.eval_mixin import MetricEvalMixin
 from autoware_ml.preprocessing.data_preprocessor import DataPreprocessor
 from autoware_ml.types.dataset import SplitType
@@ -139,7 +139,8 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
 
         A streaming model needs a :class:`StreamingDataModule`, which serves the frames of
         every scene in time order to each batch position. The plain DataModule and fitting on
-        bare dataloaders give no such order.
+        bare dataloaders give no such order. A metric suite that follows streams needs it too,
+        whatever the model.
 
         A test run of a model whose losses do not skip the frames between key frames is refused
         here when a test source serves such frames, before any record is read.
@@ -148,14 +149,16 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
             stage: Lightning stage being set up.
 
         Raises:
-            ValueError: If the model requires streaming and the trainer runs without a
-                datamodule, or with one that is not a StreamingDataModule. Also if the model
+            ValueError: If the model or a metric suite of the stage requires streaming and the
+                trainer runs without a datamodule, or with one that is not a
+                StreamingDataModule. Also if the model
                 does not skip the frames between key frames and a source of the test split
                 serves them.
         """
         super().setup(stage)
         checks_test_sources = stage == "test" and not self.skips_unsupervised_frames
-        if not self.requires_streaming and not checks_test_sources:
+        streaming_suites = self._streaming_suites(stage)
+        if not self.requires_streaming and not streaming_suites and not checks_test_sources:
             return
         datamodule = self.trainer.datamodule
         if checks_test_sources and isinstance(datamodule, DataModule):
@@ -170,13 +173,35 @@ class ModuleBaseModel(MetricEvalMixin, L.LightningModule, ABC):
                     f"{streamed} serve frames between key frames, which carry no annotations, "
                     "to the test split. Serve key frames only."
                 )
-        if self.requires_streaming and not isinstance(datamodule, StreamingDataModule):
-            found = "no datamodule" if datamodule is None else type(datamodule).__name__
+        if isinstance(datamodule, StreamingDataModule):
+            return
+        found = "no datamodule" if datamodule is None else type(datamodule).__name__
+        if self.requires_streaming:
             raise ValueError(
                 f"{type(self).__name__} carries temporal memory across batches, so the "
                 "datamodule must stream scene-contiguous frames; use a StreamingDataModule, "
                 f"got {found}."
             )
+        if streaming_suites:
+            raise ValueError(
+                f"The metric suites {streaming_suites} follow every object over its stream, so "
+                "the datamodule must stream scene-contiguous frames; use a StreamingDataModule, "
+                f"got {found}."
+            )
+
+    def _streaming_suites(self, stage: str) -> Sequence[str]:
+        """Prefixes of the metric suites that need streams in a Lightning stage.
+
+        Args:
+            stage: Lightning stage being set up, fitting runs the validation suites.
+
+        Returns:
+            The log prefixes.
+        """
+        if stage == "predict":
+            return []
+        suites = self._stage_suites(EvalStage.TEST if stage == "test" else EvalStage.VAL)
+        return [suite.prefix for suite in suites if suite.requires_streaming]
 
     def reset_streams(self) -> None:
         """Forget the memory a streaming model carries across batches.

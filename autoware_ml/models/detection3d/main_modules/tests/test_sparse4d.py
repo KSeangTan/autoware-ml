@@ -204,6 +204,15 @@ class TestSparse4DCamera(unittest.TestCase):
 class TestSparse4DDetectionModel(unittest.TestCase):
     """Tests of the camera Sparse4D detector on the two cameras of the image fixtures."""
 
+    def test_the_metrics_follow_the_memory_of_the_model(self) -> None:
+        """
+        Input: a small model.
+        Expected: the metrics get the very rule the instance bank resets its memory by.
+        """
+        model = _detector()
+
+        self.assertIs(model.stream_continuity, model.bbox_head.instance_bank.stream_continuity)
+
     def test_trains_on_a_stream_and_reaches_every_parameter(self) -> None:
         """
         Input: two frames of one scene 100 ms apart, with denoising queries.

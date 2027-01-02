@@ -4,14 +4,16 @@ icon: lucide/box
 
 # Result files
 
-A detection validation or test writes its results to Parquet files and computes the metrics from
-them. Matching runs on every rank for its own frames only, and no rank holds the boxes of another.
+A detection or tracking validation or test writes its results to Parquet files and computes the
+metrics from them. Matching runs on every rank for its own frames only, and no rank holds the boxes
+of another.
 
 ## How an evaluation runs
 
 1. Every rank evaluates its own frames.
 2. At the end of the epoch it matches the predictions of its frames with the ground truth, once per
-   suite, filter slice and range window, and writes the outcome to its own files.
+   suite, filter slice and range window, and writes the outcome to its own files. A tracking suite
+   matches every stream once per score threshold and writes its counts.
 3. Rank 0 waits until every rank has written its files. Then it checks that they hold every frame
    of the split, and computes the metrics. It reads the files only, its own included.
 4. Rank 0 hands the metrics to every rank, and every rank logs the same values.
@@ -23,8 +25,9 @@ answer within `evaluation.sync_timeout_minutes` is named in the error, see
 The files go through the run folder, so the nodes of a multi-node run need a shared file system.
 
 A suite takes this path at a stage when all metrics it runs there read stored results, which every
-[detection metric](detection_3d.md) does. With a custom metric that reads the boxes themselves the
-suite gathers its state over the ranks, as the segmentation and tracking suites do.
+[detection metric](detection_3d.md) and [tracking metric](tracking_3d.md) does. With a custom metric
+that reads the boxes themselves the suite gathers its state over the ranks, as the segmentation
+suites do.
 
 ## Folders
 
@@ -48,14 +51,17 @@ the number of rows of every table.
 
 ## Tables
 
-| Table               | One row per                                    | Written                              |
-| ------------------- | ---------------------------------------------- | ------------------------------------ |
-| `frames`            | evaluated frame                                | with any other table                 |
-| `detection_matches` | box, per suite, slice and window               | when a suite stores results          |
-| `bbox_predictions`  | predicted box, before any filter of a suite    | at the `evaluation.box_table_stages` |
-| `bbox_gt`           | ground truth box, before any filter of a suite | at the `evaluation.box_table_stages` |
+| Table               | One row per                                             | Written                                                      |
+| ------------------- | ------------------------------------------------------- | ------------------------------------------------------------ |
+| `frames`            | evaluated frame                                         | with any other table                                         |
+| `detection_matches` | box, per suite, slice and window                        | when a suite stores results                                  |
+| `tracking_counts`   | class of a stream, per suite and score threshold        | when a tracking suite stores results                         |
+| `tracking_matches`  | matched pair or box without a match, per tracking suite | with `tracking_counts`, at the `evaluation.box_table_stages` |
+| `bbox_predictions`  | predicted box, before any filter of a suite             | at the `evaluation.box_table_stages`                         |
+| `bbox_gt`           | ground truth box, before any filter of a suite          | at the `evaluation.box_table_stages`                         |
 
-Every table starts with the same columns, so each file can be read on its own:
+Every table but `tracking_counts` starts with the same columns, so each file can be read on its
+own:
 
 | Column      | Meaning                                                            |
 | ----------- | ------------------------------------------------------------------ |
@@ -66,7 +72,11 @@ Every table starts with the same columns, so each file can be read on its own:
 
 A frame without a box has a row in `frames` and none in the other tables. The plain distributed
 sampler repeats up to `world_size - 1` frames, so the same `frame_id` can be in the files of two
-ranks. Rank 0 counts the copy of the lowest rank.
+ranks. Rank 0 counts the copy of the lowest rank. The counts of a stream cannot leave a frame out,
+so a tracking suite refuses repeated frames. The sampler of a `StreamingDataModule` repeats none.
+
+A stream is the run of frames over which the model keeps its memory, see
+[Boxes a stream has not observed](detection_3d.md#boxes-a-stream-has-not-observed).
 
 ### `frames`
 
@@ -123,3 +133,57 @@ matches = pq.read_table(
 ).to_pandas()
 missed = matches[matches["status_2m"] == "FN"]
 ```
+
+### `tracking_counts`
+
+| Column                                                          | Meaning                                                            |
+| --------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `scene`, `stream_id`, `num_frames`                              | the stream and its scored frames                                   |
+| `suite`                                                         | prefix of the suite                                                |
+| `label`, `class_name`                                           | class of the boxes, a class without a box in the stream has no row |
+| `score_threshold`                                               | score from which a tracked box counts                              |
+| `tp`, `fp`, `fn`, `num_gt`                                      | matches, false positives, misses and ground truth boxes of `Mota`  |
+| `id_switches`, `fragmentations`                                 | events of `Mota`                                                   |
+| `num_gt_tracks`                                                 | objects                                                            |
+| `match_distance_sum`                                            | sum of the distances of the matches in meters                      |
+| `idtp`, `idfp`, `idfn`                                          | identity matches, false positives and misses of `Idf1`             |
+| `hota_tp`, `hota_fp`, `hota_fn`                                 | matches, false positives and misses of `Hota`, one per threshold   |
+| `hota_association_sum`, `hota_similarity_sum`                   | sums over the matches, one per threshold                           |
+| `hota_association_recall_sum`, `hota_association_precision_sum` | the same for `assre` and `asspr`                                   |
+
+The `hota_` columns are lists over the 19 localization thresholds 0.05 to 0.95. They and the
+identity columns hold values at the `score_threshold` of the suite alone, and only when a metric
+reads them. The rows at the `sweep_score_thresholds` are there for `mota_best`. Every count adds up
+over streams and classes, so the metrics of one scene follow from its rows:
+
+```python
+from pathlib import Path
+
+import pyarrow.parquet as pq
+
+counts = pq.read_table(
+    sorted(Path("eval/test_step_0").glob("tracking_counts_test_rank_*.parquet")),
+    filters=[("suite", "=", "track"), ("score_threshold", "=", 0.3)],
+).to_pandas()
+scenes = counts.groupby("scene", observed=True)[["fn", "fp", "id_switches", "num_gt"]].sum()
+mota = 1 - (scenes["fn"] + scenes["fp"] + scenes["id_switches"]) / scenes["num_gt"]
+```
+
+### `tracking_matches`
+
+The CLEAR MOT match at the `score_threshold` of the suite. No metric reads it, it shows where the
+tracks fail.
+
+| Column                       | Meaning                                                                                 |
+| ---------------------------- | --------------------------------------------------------------------------------------- |
+| `suite`                      | prefix of the suite                                                                     |
+| `label`, `class_name`        | class of the boxes                                                                      |
+| `status`                     | `TP` for a matched pair, `FN`, `FP`, or `ignored` for a track on an ignored box         |
+| `gt_id`, `pred_id`           | rows of the boxes among the ground truth and the predictions of their frame             |
+| `instance_id`, `track_id`    | identity of the object and of the track                                                 |
+| `score`                      | score of the tracked box                                                                |
+| `distance`                   | BEV center distance of a matched pair in meters                                         |
+| `id_switch`, `fragmentation` | whether the match is an ID switch, and whether it ends a gap in the track of its object |
+
+A column about a box the row does not have is null. Ground truth boxes the suite ignores and tracked
+boxes below the score threshold have no row.

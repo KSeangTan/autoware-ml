@@ -206,11 +206,11 @@ class TestStreams(unittest.TestCase):
     def test_two_frames_of_one_time_in_a_stream_are_refused(self) -> None:
         """
         Input: one lane serving two frames of its scene at the same timestamp.
-        Expected: ValueError, the order of the two frames would be arbitrary.
+        Expected: ValueError, the memory of the model cannot pass between them.
         """
         frame = {**_frame([0.3], [1], [0.3], [5]), "time": 1.0}
 
-        with self.assertRaisesRegex(ValueError, "two frames of one timestamp"):
+        with self.assertRaisesRegex(ValueError, "time order"):
             _report([frame, frame])
 
     def test_a_fresh_epoch_forgets_what_the_streams_observed(self) -> None:

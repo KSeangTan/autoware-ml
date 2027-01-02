@@ -28,6 +28,7 @@ from autoware_ml.metrics.detection3d.observation import StreamIds
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame
 from autoware_ml.metrics.results.schemas import FRAME_FIELDS, ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 
 class FrameRecord(NamedTuple):
@@ -96,15 +97,16 @@ class FrameLog:
     Slots that only pad a streaming lane repeat a frame and are left out.
     """
 
-    def __init__(self, is_streaming: bool) -> None:
+    def __init__(self, stream_continuity: StreamContinuity | None) -> None:
         """Start an empty log.
 
         Args:
-            is_streaming: Whether every batch position serves the frames of one scene after the
-                other, which makes its run of frames a stream.
+            stream_continuity: Rule by which the model keeps its memory from one frame to the
+                next, when every batch position streams scene after scene. ``None`` for frames in
+                any other order, which form no stream.
         """
         self._records: list[FrameRecord] = []
-        self._stream_ids = StreamIds() if is_streaming else None
+        self._stream_ids = None if stream_continuity is None else StreamIds(stream_continuity)
         self._covered_slices: dict[int, list[str]] = {}
         self._ttc_suites: dict[int, list[str]] = {}
         self._positions: dict[int, int] = {}
@@ -121,7 +123,8 @@ class FrameLog:
             The record of the frame, ``None`` for a padding slot.
 
         Raises:
-            ValueError: If the frame carries no index, or was added before.
+            ValueError: If the frame carries no index, was added before, or is not later than the
+                frame before it in its stream.
         """
         if frame.is_padding:
             return None
@@ -139,7 +142,7 @@ class FrameLog:
             stream_id=(
                 None
                 if meta is None or self._stream_ids is None
-                else self._stream_ids.advance(lane, meta.scene_token)
+                else self._stream_ids.advance(lane, meta)
             ),
             timestamp=None if meta is None else float(meta.timestamp),
             scored=frame.scored,

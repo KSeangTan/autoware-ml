@@ -19,6 +19,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, ClassVar
 import unittest
+from unittest.mock import patch
 
 import lightning as L
 import pytest
@@ -30,6 +31,12 @@ from autoware_ml.dataclasses.geometry.point_clouds import PointCloudGTBatch
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.datamodule.data_module import DataModule
 from autoware_ml.datamodule.streaming_data_module import StreamingDataModule
+from autoware_ml.metrics.base import MetricSuite
+from autoware_ml.metrics.detection3d.box_counts import BoxCounts
+from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
+from autoware_ml.metrics.eval_mixin import MetricEvalMixin
+from autoware_ml.metrics.tracking3d.mota import Mota
+from autoware_ml.metrics.tracking3d.suite import TrackingMetricSuite
 from autoware_ml.models.module_base_model import LogDictConfigs, ModuleBaseModel
 from autoware_ml.preprocessing.data_preprocessor import DataPreprocessor
 from autoware_ml.types.dataset import SplitType
@@ -39,12 +46,15 @@ class _PointSumModel(ModuleBaseModel):
     """Sum the points of the batch with one learned scale."""
 
     def __init__(
-        self, optimizer_group_overrides: dict[str, dict[str, float]] | None = None
+        self,
+        optimizer_group_overrides: dict[str, dict[str, float]] | None = None,
+        metric_suites: list[MetricSuite] | None = None,
     ) -> None:
         super().__init__(
             log_dict_configs=LogDictConfigs(prog_bar=False),
             data_preprocessor=DataPreprocessor(preprocessor_modules=[]),
             optimizer_group_overrides=optimizer_group_overrides,
+            metric_suites=metric_suites,
         )
         self.scale = torch.nn.Parameter(torch.ones(()))
 
@@ -355,3 +365,78 @@ def test_setup_ignores_the_datamodule_for_a_model_without_memory() -> None:
     _attach_trainer(model, None)
 
     model.setup("fit")
+
+
+class TestStreamsOfTheMetricSuites(unittest.TestCase):
+    """A metric suite that follows streams needs them whatever the model."""
+
+    def setUp(self) -> None:
+        """Leave out the setup of the result files, which needs a trainer."""
+        patcher = patch.object(MetricEvalMixin, "setup")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def suites(stage: str) -> list[MetricSuite]:
+        """A tracking suite and an observing detection suite at one stage."""
+        return [
+            TrackingMetricSuite(
+                components=[Mota(stages=(stage,))],
+                class_names=("car",),
+                score_threshold=0.5,
+                min_observed_points=1,
+            ),
+            Detection3DMetricSuite(
+                components=[BoxCounts(stages=(stage,))],
+                class_names=("car",),
+                min_observed_points=1,
+            ),
+        ]
+
+    def test_a_stage_without_streams_is_refused(self) -> None:
+        """
+        Input: a model without memory whose suites follow streams at one stage, on a plain
+          datamodule and without one.
+        Expected: the setup of every Lightning stage that runs them names the suites, the other
+          stages pass.
+        """
+        for metric_stage, refused in (("val", ("fit", "validate")), ("test", ("test",))):
+            model = _PointSumModel(metric_suites=self.suites(metric_stage))
+            plain = _without_sources(DataModule)
+            plain.sources = {}
+            for datamodule, found in (
+                (plain, "DataModule"),
+                (None, "no datamodule"),
+            ):
+                _attach_trainer(model, datamodule)
+                for stage in ("fit", "validate", "test", "predict"):
+                    with self.subTest(metric_stage=metric_stage, stage=stage, found=found):
+                        if stage not in refused:
+                            model.setup(stage)
+                            continue
+                        with self.assertRaisesRegex(
+                            ValueError, rf"\['track', 'det3d'\] follow .* got {found}"
+                        ):
+                            model.setup(stage)
+
+    def test_a_streaming_datamodule_is_accepted(self) -> None:
+        """
+        Input: the same suites on a streaming datamodule.
+        Expected: the setup passes.
+        """
+        model = _PointSumModel(metric_suites=self.suites("val"))
+        _attach_trainer(model, _without_sources(StreamingDataModule))
+
+        model.setup("fit")
+
+    def test_a_detection_suite_that_observes_nothing_needs_no_streams(self) -> None:
+        """
+        Input: a detection suite without ``min_observed_points`` and no datamodule.
+        Expected: the setup passes.
+        """
+        model = _PointSumModel(
+            metric_suites=[Detection3DMetricSuite(components=[BoxCounts()], class_names=("car",))]
+        )
+        _attach_trainer(model, None)
+
+        model.setup("fit")

@@ -16,8 +16,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 
@@ -42,6 +41,10 @@ class TrackingMatcher:
     Attributes:
         gt_ids: Instance ids of the ground truth boxes of the class.
         pred_ids: Track ids of the tracked boxes of the class.
+        pred_scores: Scores of the tracked boxes of the class.
+        frame_id: Index of the frame in the evaluated split, or ``None``.
+        gt_rows: Row of every ground truth box in its frame, or ``None``.
+        pred_rows: Row of every tracked box among the predictions of its frame, or ``None``.
         distance: BEV center distance of every ground truth and tracked box pair in meters.
         reachable: Whether the pair lies within the match distance.
         similarity: Similarity of every pair, 1 at no distance down to 0 from the match distance
@@ -62,10 +65,13 @@ class TrackingMatcher:
         self.gt_ids: Int64[np.ndarray, " num_gts"] = frame.gt_ids[gt_mask]
         self.pred_ids: Int64[np.ndarray, " num_preds"] = frame.pred_ids[pred_mask]
         self._pred_xy: Float[np.ndarray, "num_preds 2"] = frame.pred_xy[pred_mask]
-        self._pred_scores: Float[np.ndarray, " num_preds"] = frame.pred_scores[pred_mask]
+        self.pred_scores: Float[np.ndarray, " num_preds"] = frame.pred_scores[pred_mask]
         self._ignored_xy: Float[np.ndarray, "num_ignored 2"] = frame.ignored_xy[
             frame.ignored_labels == label
         ]
+        self.frame_id = frame.frame_id
+        self.gt_rows = None if frame.gt_rows is None else frame.gt_rows[gt_mask]
+        self.pred_rows = None if frame.pred_rows is None else frame.pred_rows[pred_mask]
         self._match_distance = match_distance
         self.distance: Float[np.ndarray, "num_gts num_preds"] = np.linalg.norm(
             gt_xy[:, None] - self._pred_xy[None], axis=-1
@@ -134,7 +140,7 @@ class TrackingMatcher:
                 np.zeros((0, 2)),
                 self._ignored_xy,
                 self._pred_xy[pred_indices],
-                self._pred_scores[pred_indices],
+                self.pred_scores[pred_indices],
             )
             .match(self._match_distance)
             .ignored
@@ -179,7 +185,7 @@ class ClearMotStreamMatcher:
 
     @classmethod
     def match_stream(
-        cls, stream: list[TrackingFrame], match_distance: float, score_threshold: float
+        cls, stream: Sequence[TrackingFrame], match_distance: float, score_threshold: float
     ) -> Iterator[dict[int, ClearMotMatch]]:
         """Match the frames of one stream in turn, on a matcher of its own.
 
@@ -195,27 +201,6 @@ class ClearMotStreamMatcher:
         stream_matcher = cls(match_distance)
         for frame in stream:
             yield stream_matcher.match(frame.filter(score_threshold))
-
-    @classmethod
-    def match_classes(
-        cls, stream: list[TrackingFrame], match_distance: float, score_threshold: float
-    ) -> dict[int, list[ClearMotMatch]]:
-        """Match the frames of one stream in turn and gather the matches of every class.
-
-        Args:
-            stream: Frames of the stream in time order.
-            match_distance: Largest BEV center distance of a match in meters.
-            score_threshold: Score from which a tracked box counts.
-
-        Returns:
-            The matches of every class by class, in time order. A class has a match in the frames
-            that hold a ground truth or a tracked box of it.
-        """
-        class_matches: dict[int, list[ClearMotMatch]] = defaultdict(list)
-        for matches in cls.match_stream(stream, match_distance, score_threshold):
-            for label, match in matches.items():
-                class_matches[label].append(match)
-        return dict(class_matches)
 
     def match(self, frame: TrackingFrame) -> dict[int, ClearMotMatch]:
         """Match the next frame of the stream and keep its pairs for the frame after it.

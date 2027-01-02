@@ -33,6 +33,7 @@ from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.retention import prune_validation_folders
 from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_frame,
     empty_prediction,
@@ -61,7 +62,7 @@ class ResultFilesTestCase(unittest.TestCase):
             [ResultTable.FRAMES, ResultTable.DETECTION_MATCHES],
             MatchLayout(thresholds=(0.5,)),
         )
-        frames = FrameLog(is_streaming=False)
+        frames = FrameLog(stream_continuity=None)
         for frame_id in frame_ids:
             frames.add(0, detection_frame(empty_prediction(), *_NO_BOXES, frame_id=frame_id))
         frames.write(writer)
@@ -128,8 +129,7 @@ class TestFrameCheck(ResultFilesTestCase):
         Input: a key frame, a frame between key frames and a padding slot repeating the latter.
         Expected: the log holds two frames and scores one, both lanes stream scene "a".
         """
-        frames = FrameLog(is_streaming=True)
-        meta = frame_meta("map.osm", scene_token="a")
+        frames = FrameLog(stream_continuity=StreamContinuity())
         for key_frame, is_padding, frame_id in (
             (True, False, 7),
             (False, False, 8),
@@ -140,7 +140,7 @@ class TestFrameCheck(ResultFilesTestCase):
                 detection_frame(
                     empty_prediction(),
                     *_NO_BOXES,
-                    meta=meta,
+                    meta=frame_meta("map.osm", scene_token="a", timestamp=float(frame_id)),
                     key_frame=key_frame,
                     is_padding=is_padding,
                     frame_id=frame_id,

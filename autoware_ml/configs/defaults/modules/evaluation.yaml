@@ -11,5 +11,6 @@ evaluation:
   # best_and_latest keeps the files of the latest validation and of the one best.ckpt comes from,
   # all keeps every validation. Test files are never deleted.
   keep_validation_files: best_and_latest
-  # Stages that also write every predicted and ground truth box, for analysis only.
+  # Stages that also write every predicted and ground truth box and every match of a tracking suite,
+  # for analysis only.
   box_table_stages: [test]

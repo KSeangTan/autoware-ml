@@ -30,9 +30,16 @@ from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
+
+
+def _stored_suites(suites: Sequence[MetricSuite]) -> Sequence[StoredResultSuite]:
+    """The suites that go through the result files."""
+    return [s for s in suites if isinstance(s, StoredResultSuite) and s.stores_results]
 
 
 def result_tables(
@@ -43,17 +50,16 @@ def result_tables(
     Args:
         suites: Suites of the stage.
         stage: Evaluation stage.
-        box_table_stages: Stages the box tables are written at.
+        box_table_stages: Stages the boxes and the tracking matches are written at.
 
     Returns:
         The tables, none when no suite stores results and no box table is asked for.
     """
-    tables: list[ResultTable] = []
-    if any(suite.stores_results for suite in suites):
-        tables.append(ResultTable.DETECTION_MATCHES)
-    if stage in box_table_stages and any(isinstance(s, Detection3DMetricSuite) for s in suites):
+    writes_boxes = stage in box_table_stages
+    tables = [table for s in _stored_suites(suites) for table in s.result_tables(writes_boxes)]
+    if writes_boxes and any(isinstance(s, Detection3DMetricSuite) for s in suites):
         tables += [ResultTable.BBOX_PREDICTIONS, ResultTable.BBOX_GT]
-    return [ResultTable.FRAMES, *tables] if tables else []
+    return list(dict.fromkeys([ResultTable.FRAMES, *tables])) if tables else []
 
 
 class ResultRecorder:
@@ -70,7 +76,7 @@ class ResultRecorder:
         suites: Sequence[MetricSuite],
         tables: Sequence[ResultTable],
         exchange: RankExchange,
-        is_streaming: bool,
+        stream_continuity: StreamContinuity | None,
     ) -> None:
         """Open the files of this rank.
 
@@ -80,17 +86,14 @@ class ResultRecorder:
             suites: Suites of the stage.
             tables: Tables to write, see :func:`result_tables`.
             exchange: Steps the ranks take together.
-            is_streaming: Whether every batch position streams scene after scene.
+            stream_continuity: Rule by which the model keeps its memory from one frame to the
+                next, ``None`` unless every batch position streams scene after scene.
         """
         self.directory = directory
         self._stage = stage
-        self._suites = [
-            suite
-            for suite in suites
-            if isinstance(suite, Detection3DMetricSuite) and suite.stores_results
-        ]
+        self._suites = _stored_suites(suites)
         self._exchange = exchange
-        self._frames = FrameLog(is_streaming)
+        self._frames = FrameLog(stream_continuity)
         self._writer = ResultWriter(
             directory,
             stage,

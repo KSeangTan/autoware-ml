@@ -292,8 +292,8 @@ evaluation:
   one behind every best checkpoint, `all` keeps every validation. It needs
   `save_on_train_epoch_end: false` on the callback that saves the best checkpoint, which the root
   config sets. The files of a test run are never deleted.
-- `box_table_stages`: stages that also write every predicted and ground truth box. No metric reads
-  them.
+- `box_table_stages`: stages that also write every predicted and ground truth box, and every match
+  of a tracking suite. No metric reads them.
 
 ### `logger`
 

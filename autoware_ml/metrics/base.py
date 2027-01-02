@@ -46,6 +46,7 @@ from torch import Tensor
 import torchmetrics
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
+from autoware_ml.metrics.detection3d.observation import StreamObserver
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
 
@@ -358,10 +359,13 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
 
     Subclasses implement the task-specific parts only: ``add_state`` (in their
     ``__init__``), ``update``, ``state_for`` and ``requirements``. A suite that reports no
-    filtered slices sets ``supports_filters`` to False and refuses a filtered component.
+    filtered slices sets ``supports_filters`` to False and refuses a filtered component. A suite
+    that counts the objects from the frame their stream observes them in sets ``observer``, and
+    then needs batches that stream scene after scene.
     """
 
     prefix: str = ""
+    observer: StreamObserver | None = None
     supports_filters: ClassVar[bool] = True
 
     full_state_update: bool = False
@@ -434,6 +438,11 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             stage: Evaluation stage this instance accumulates and reports for.
         """
         self._stage = EvalStage(stage)
+
+    @property
+    def requires_streaming(self) -> bool:
+        """Whether every batch position has to serve the frames of a scene in time order."""
+        return self.observer is not None
 
     def active_components(self) -> list[Metric[StateT]]:
         """Components that report at this suite instance's stage.
@@ -552,9 +561,8 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
     def stores_results(self) -> bool:
         """Whether the suite goes through the result files at its stage.
 
-        Only a detection suite can: every rank then evaluates its own frames and rank 0 computes
-        the metrics from the files of all ranks. Any other suite gathers its state in
-        :meth:`result`.
+        Only a :class:`~autoware_ml.metrics.results.suite.StoredResultSuite` can. Any other suite
+        gathers its state in :meth:`result`.
         """
         return False
 

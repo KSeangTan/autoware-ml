@@ -130,7 +130,9 @@ class MyModel(ModuleBaseModel):
    trainer whose datamodule is not a `StreamingDataModule`
    (`autoware_ml.datamodule.streaming_data_module`), the datamodule that serves the frames
    of every scene in time order to each batch position. The plain `DataModule` and bare
-   dataloaders give no such order. The model config composes
+   dataloaders give no such order. Such a model also returns the rule by which it resets its
+   memory from `stream_continuity`, so the metrics start a new stream where the model does.
+   The model config composes
    `/datamodule/streaming@datamodule: default_streaming_datamodule` after its database
    datamodule to get one. A model whose losses leave out the frames between key frames, which
    carry no annotations, sets `skips_unsupervised_frames` to `True`, for example a segmentation

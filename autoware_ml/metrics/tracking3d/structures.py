@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Frames, states and event counts of the 3D tracking metrics."""
+"""Frames and event counts of the 3D tracking metrics."""
 
 from __future__ import annotations
 
@@ -45,6 +45,10 @@ class TrackingFrame(BaseModel):
         ignored_xy: BEV centers of the ground truth boxes the stream has not observed yet or that
             lie beyond the distance of their class ``(I, 2)``.
         ignored_labels: Classes of the ignored boxes ``(I,)``.
+        frame_id: Index of the frame in the evaluated split. Set with ``gt_rows`` and
+            ``pred_rows`` for the result files, ``None`` otherwise.
+        gt_rows: Row of every ground truth box among all boxes of the frame ``(G,)``.
+        pred_rows: Row of every tracked box among all predictions of the frame ``(P,)``.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -58,6 +62,9 @@ class TrackingFrame(BaseModel):
     pred_scores: Float[np.ndarray, " num_preds"]
     ignored_xy: Float[np.ndarray, "num_ignored 2"]
     ignored_labels: Int64[np.ndarray, " num_ignored"]
+    frame_id: int | None = None
+    gt_rows: Int64[np.ndarray, " num_gts"] | None = None
+    pred_rows: Int64[np.ndarray, " num_preds"] | None = None
 
     def filter(self, score_threshold: float) -> TrackingFrame:
         """Return the frame without the tracked boxes scored below ``score_threshold``."""
@@ -68,6 +75,7 @@ class TrackingFrame(BaseModel):
                 "pred_labels": self.pred_labels[keep],
                 "pred_ids": self.pred_ids[keep],
                 "pred_scores": self.pred_scores[keep],
+                "pred_rows": None if self.pred_rows is None else self.pred_rows[keep],
             }
         )
 
@@ -77,20 +85,22 @@ class _Counts(BaseModel):
 
     model_config = ConfigDict(strict=True)
 
-    def __add__(self, other: Self) -> Self:
-        """Sum of every count of both."""
-        return type(self).model_validate(
-            {name: getattr(self, name) + getattr(other, name) for name in type(self).model_fields}
-        )
-
     @classmethod
     def total(cls, counts: Iterable[Self]) -> Self:
-        """Sum of every count over ``counts``."""
-        return sum(counts, cls())
+        """Sum of every count over ``counts``, the same in whatever order they come."""
+        counts = tuple(counts)
+        return cls.model_validate(
+            {
+                name: (math.fsum if field.annotation is float else sum)(
+                    getattr(count, name) for count in counts
+                )
+                for name, field in cls.model_fields.items()
+            }
+        )
 
 
 class ClearMotCounts(_Counts):
-    """CLEAR MOT event counts, which the matching of every frame adds to in place.
+    """CLEAR MOT event counts, which every stream and class add to.
 
     Attributes:
         tp: Ground truth boxes matched to a tracked box.
@@ -271,19 +281,16 @@ class HotaCurve(BaseModel):
         default_factory=lambda: tuple(HotaCounts() for _ in HOTA_LOCALIZATION_THRESHOLDS)
     )
 
-    def __add__(self, other: Self) -> Self:
-        """Sum of the counts of both at every threshold."""
-        return type(self)(
-            counts=tuple(
-                counts + other_counts
-                for counts, other_counts in zip(self.counts, other.counts, strict=True)
-            )
-        )
-
     @classmethod
     def total(cls, curves: Iterable[Self]) -> Self:
         """Sum of the counts over ``curves`` at every threshold."""
-        return sum(curves, cls())
+        curves = tuple(curves)
+        return cls(
+            counts=tuple(
+                HotaCounts.total(curve.counts[index] for curve in curves)
+                for index in range(len(HOTA_LOCALIZATION_THRESHOLDS))
+            )
+        )
 
     @property
     def num_gt(self) -> int:
@@ -337,15 +344,3 @@ class HotaCurve(BaseModel):
     def _mean(values: list[float]) -> float:
         """Mean of the values of a metric, NaN without a value or where one is NaN."""
         return float(np.mean(values)) if values else math.nan
-
-
-class TrackingState(BaseModel):
-    """Frames of every stream, each stream in time order."""
-
-    model_config = ConfigDict(frozen=True, strict=True)
-
-    streams: list[list[TrackingFrame]]
-    class_names: tuple[str, ...]
-    match_distance: float
-    score_threshold: float
-    sweep_score_thresholds: tuple[float, ...]

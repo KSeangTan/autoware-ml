@@ -15,8 +15,9 @@
 """Tables of the result files and their columns.
 
 Every rank writes one Parquet file per table, ``<table>_<split>_rank_<n>.parquet``, and the marker
-``rank_<n>.json`` once all of them are complete. Every table repeats the columns of
-:data:`FRAME_FIELDS`, so a file can be read without the others.
+``rank_<n>.json`` once all of them are complete. Every table of frames or boxes repeats the columns
+of :data:`FRAME_FIELDS`, so a file can be read without the others. A row of ``tracking_counts``
+describes a whole stream instead.
 """
 
 from __future__ import annotations
@@ -32,14 +33,19 @@ from pydantic import BaseModel, ConfigDict
 from autoware_ml.metrics.detection3d.naming import threshold_token
 from autoware_ml.metrics.detection3d.structures import MatchErrors
 from autoware_ml.metrics.base import EvalStage, Metric
+from autoware_ml.metrics.tracking3d.structures import (
+    ClearMotCounts,
+    HotaCounts,
+    IdentityCounts,
+)
 
 # Raised whenever a column is added, removed or changes its meaning. The reader refuses files of
 # another version.
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 _NAME = pa.dictionary(pa.int32(), pa.string())
 
-# Identity of a frame, the first columns of every table. ``frame_id`` is the index of the frame in
+# Identity of a frame, the first columns of every table of frames or boxes. ``frame_id`` is the index of the frame in
 # the evaluated split. The other columns are null when the dataset attaches no frame metadata, and
 # ``stream_id`` is null as well for a model that does not stream.
 FRAME_FIELDS: tuple[pa.Field, ...] = (
@@ -66,6 +72,8 @@ class ResultTable(str, Enum):
 
     FRAMES = "frames"
     DETECTION_MATCHES = "detection_matches"
+    TRACKING_COUNTS = "tracking_counts"
+    TRACKING_MATCHES = "tracking_matches"
     BBOX_PREDICTIONS = "bbox_predictions"
     BBOX_GT = "bbox_gt"
 
@@ -90,7 +98,7 @@ class BoxKind(str, Enum):
 
 
 class MatchStatus(str, Enum):
-    """Outcome of one box at one match threshold."""
+    """Outcome of one box at one match threshold, or of a matched pair in the tracking."""
 
     TRUE_POSITIVE = "TP"
     FALSE_POSITIVE = "FP"
@@ -250,6 +258,50 @@ def matched_label_column(threshold: float) -> str:
     return class_agnostic_column(f"matched_label_{threshold_token(threshold)}")
 
 
+def hota_column(count: str) -> str:
+    """Column of one HOTA count, a list over the localization thresholds, e.g. ``hota_tp``.
+
+    Args:
+        count: Name of the count, a field of :class:`HotaCounts`.
+
+    Returns:
+        The column name.
+    """
+    return f"hota_{count}"
+
+
+def _count_fields(counts_type: type[BaseModel], nullable: bool) -> tuple[pa.Field, ...]:
+    """One column per count, sums of distances and ratios in double precision."""
+    return tuple(
+        pa.field(name, pa.float64() if field.annotation is float else pa.int64(), nullable=nullable)
+        for name, field in counts_type.model_fields.items()
+    )
+
+
+def _tracking_counts_schema() -> pa.Schema:
+    return pa.schema(
+        (
+            pa.field("scene", _NAME, nullable=False),
+            pa.field("stream_id", pa.int64(), nullable=False),
+            # Scored frames of the stream
+            pa.field("num_frames", pa.int32(), nullable=False),
+            pa.field("suite", _NAME, nullable=False),
+            pa.field("label", pa.int32(), nullable=False),
+            pa.field("class_name", _NAME, nullable=False),
+            # Score from which a tracked box counts
+            pa.field("score_threshold", pa.float64(), nullable=False),
+            *_count_fields(ClearMotCounts, nullable=False),
+            # Null when no metric of the suite reads them, and at the thresholds of the sweep
+            *_count_fields(IdentityCounts, nullable=True),
+            # Not fixed-size lists, Parquet cannot read one back that holds nulls
+            *(
+                pa.field(hota_column(field.name), pa.list_(field.type))
+                for field in _count_fields(HotaCounts, nullable=True)
+            ),
+        )
+    )
+
+
 def _match_fields(threshold: float) -> tuple[pa.Field, ...]:
     return (
         pa.field(status_column(threshold), _NAME),
@@ -268,6 +320,8 @@ def table_schema(table: ResultTable, match_layout: MatchLayout) -> pa.Schema:
     Returns:
         The Arrow schema.
     """
+    if table is ResultTable.TRACKING_COUNTS:
+        return _tracking_counts_schema()
     if table is ResultTable.FRAMES:
         fields = (
             # False for a frame between key frames, which no metric counts
@@ -314,6 +368,23 @@ def table_schema(table: ResultTable, match_layout: MatchLayout) -> pa.Schema:
                     pa.field(matched_label_column(threshold), pa.int32()),
                 )
             ),
+        )
+    elif table is ResultTable.TRACKING_MATCHES:
+        fields = (
+            pa.field("suite", _NAME, nullable=False),
+            pa.field("label", pa.int32(), nullable=False),
+            pa.field("class_name", _NAME, nullable=False),
+            pa.field("status", _NAME, nullable=False),
+            # Rows of the boxes in their frame, as in the box tables. Null on the side without one
+            pa.field("gt_id", pa.int32()),
+            pa.field("pred_id", pa.int32()),
+            pa.field("instance_id", pa.int64()),
+            pa.field("track_id", pa.int64()),
+            pa.field("score", pa.float32()),
+            # BEV center distance of a matched pair in meters
+            pa.field("distance", pa.float64()),
+            pa.field("id_switch", pa.bool_(), nullable=False),
+            pa.field("fragmentation", pa.bool_(), nullable=False),
         )
     elif table is ResultTable.BBOX_PREDICTIONS:
         fields = (

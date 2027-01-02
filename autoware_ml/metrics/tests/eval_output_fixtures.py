@@ -57,7 +57,10 @@ def evaluation_trainer(directory: str, num_frames: int) -> SimpleNamespace:
 
 
 def frame_meta(
-    lanelet_map_path: str | None, scene_token: str = "scene", ego2global: torch.Tensor | None = None
+    lanelet_map_path: str | None,
+    scene_token: str = "scene",
+    ego2global: torch.Tensor | None = None,
+    timestamp: float = 0.0,
 ) -> FrameMetaSample:
     """Metadata of one frame, the ego at the map origin unless a pose is given.
 
@@ -65,6 +68,7 @@ def frame_meta(
         lanelet_map_path: Path of the scene's lanelet map, ``None`` for a scene without one.
         scene_token: Scene identifier of the frame.
         ego2global: 4x4 pose of the frame in the map, the identity when ``None``.
+        timestamp: Sample time of the frame in seconds.
 
     Returns:
         The frame metadata.
@@ -72,7 +76,7 @@ def frame_meta(
     return FrameMetaSample(
         ego2global=torch.eye(4, dtype=torch.float32) if ego2global is None else ego2global,
         scene_token=scene_token,
-        timestamp=0.0,
+        timestamp=timestamp,
         key_frame=True,
         lanelet_map_path=lanelet_map_path,
     )

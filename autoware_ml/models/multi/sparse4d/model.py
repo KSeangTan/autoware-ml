@@ -50,6 +50,7 @@ from autoware_ml.models.detection3d.heads.sparse4d.trackers.temporal_state impor
     TEMPORAL_STATE_INPUT_NAMES,
 )
 from autoware_ml.models.detection3d.task_modules.partial_annotations import PartialAnnotations
+from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 from autoware_ml.models.module_base_model import LogDictConfigs
 from autoware_ml.models.multi.detection3d_frames import (
     detection3d_frame_mask,
@@ -164,6 +165,11 @@ class Sparse4DModel(PTv3BaseModel):
         self.partial_annotations = partial_annotations
         self.segmentation3d_loss_weight = segmentation3d_loss_weight
         self.detection3d_loss_weight = detection3d_loss_weight
+
+    @property
+    def stream_continuity(self) -> StreamContinuity:
+        """Rule by which the instance bank carries its memory from one frame to the next."""
+        return self.bbox_head.instance_bank.stream_continuity
 
     def build_optimizer_groups(self) -> Mapping[str, Sequence[torch.nn.Parameter]]:
         """Group the pretrained encoder parameters apart from the newly initialized heads."""
