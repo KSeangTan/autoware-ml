@@ -24,6 +24,8 @@ from torch.utils.data import DataLoader
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
+from autoware_ml.metrics.base import EvalStage, MetricSuite
+from autoware_ml.metrics.eval_mixin import MetricEvalMixin
 from autoware_ml.metrics.eval_output import (
     Detection3DEvalFrame,
     Detection3DEvalOutput,
@@ -31,6 +33,8 @@ from autoware_ml.metrics.eval_output import (
     Segmentation3DEvalFrame,
     Segmentation3DEvalOutput,
 )
+from autoware_ml.metrics.results.config import EvaluationConfig
+from autoware_ml.metrics.results.schemas import ResultTable
 
 
 def evaluation_trainer(directory: str, num_frames: int) -> SimpleNamespace:
@@ -54,6 +58,24 @@ def evaluation_trainer(directory: str, num_frames: int) -> SimpleNamespace:
         test_dataloaders=DataLoader(range(num_frames), batch_size=num_frames),
         num_test_batches=[1],
     )
+
+
+def evaluation_tables(
+    suite: MetricSuite, stage: EvalStage, config: EvaluationConfig
+) -> Sequence[ResultTable]:
+    """Tables a model with one suite writes.
+
+    Args:
+        suite: The suite.
+        stage: Evaluation stage.
+        config: Settings of the evaluation.
+
+    Returns:
+        The tables.
+    """
+    model = MetricEvalMixin(metric_suites=[suite])
+    model.evaluation_config = config
+    return model._result_tables(stage)
 
 
 def frame_meta(

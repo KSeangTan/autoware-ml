@@ -52,13 +52,15 @@ from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
 from autoware_ml.dataclasses.models.model_predictions import ModelPredictions
 from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
+from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable, BoxPredictionsTable
+from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.segmentation3d.eval_output import segmentation3d_eval_output
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.config import EvaluationConfig, ValidationFileRetention
 from autoware_ml.metrics.results.rank_exchange import RankExchange
-from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
-from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.recorder import ResultRecorder
+from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
@@ -281,10 +283,31 @@ class MetricEvalMixin:
                 )
 
     def _result_tables(self, stage: EvalStage) -> Sequence[ResultTable]:
-        """Tables the evaluation of a stage writes, none when no suite needs result files."""
-        return result_tables(
-            self._stage_suites(stage), stage, self.evaluation_config.box_table_stages
-        )
+        """Tables the evaluation of a stage writes.
+
+        Args:
+            stage: Evaluation stage.
+
+        Returns:
+            The tables, each once with the columns of every suite, none when no suite stores results
+            and no box table is asked for.
+        """
+        suites = self._stage_suites(stage)
+        writes_boxes = stage in self.evaluation_config.box_table_stages
+        tables: list[ResultTable] = [
+            table
+            for suite in ResultRecorder.stored_suites(suites)
+            for table in suite.result_tables(writes_boxes)
+        ]
+        if writes_boxes and any(isinstance(suite, Detection3DMetricSuite) for suite in suites):
+            tables += [BoxPredictionsTable(), BoxGroundTruthTable()]
+        if not tables:
+            return []
+        merged: dict[type[ResultTable], ResultTable] = {FramesTable: FramesTable()}
+        for table in tables:
+            known = merged.get(type(table))
+            merged[type(table)] = table if known is None else known.merge(table)
+        return list(merged.values())
 
     def _start_evaluation(self, stage: EvalStage) -> None:
         """Reset the suites of a stage and open the result files of this rank."""

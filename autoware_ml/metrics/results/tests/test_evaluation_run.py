@@ -36,10 +36,11 @@ from autoware_ml.metrics.eval_output import Detection3DEvalFrame, EvalOutput
 from autoware_ml.metrics.report import MetricKey
 from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.rank_exchange import RankExchange
-from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
+from autoware_ml.metrics.results.recorder import ResultRecorder
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
     detection_frame,
+    evaluation_tables,
     frame_meta,
     prediction,
 )
@@ -91,7 +92,7 @@ def _record(rank: int, world_size: int, directory: str, expected_map: float) -> 
         Path(directory),
         EvalStage.VAL,
         [suite],
-        result_tables([suite], EvalStage.VAL, config.box_table_stages),
+        evaluation_tables(suite, EvalStage.VAL, config),
         RankExchange(config.sync_timeout),
         stream_continuity=None,
     )
@@ -108,12 +109,13 @@ def _record_without_a_frame(rank: int, world_size: int, directory: str) -> None:
     case = unittest.TestCase()
     suite = _suite()
     suite.bind_stage(EvalStage.VAL)
+    config = EvaluationConfig(box_table_stages=())
     recorder = ResultRecorder(
         Path(directory),
         EvalStage.VAL,
         [suite],
-        result_tables([suite], EvalStage.VAL, ()),
-        RankExchange(EvaluationConfig().sync_timeout),
+        evaluation_tables(suite, EvalStage.VAL, config),
+        RankExchange(config.sync_timeout),
         stream_continuity=None,
     )
     frame_ids = list(range(rank, _NUM_FRAMES, world_size))
