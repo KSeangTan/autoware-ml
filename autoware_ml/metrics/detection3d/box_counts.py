@@ -16,15 +16,13 @@
 
 from __future__ import annotations
 
-from collections import Counter
-
 from autoware_ml.metrics.base import EvalStage, Metric
 from autoware_ml.metrics.detection3d.naming import label_metric_name
-from autoware_ml.metrics.detection3d.matching import Detection3DState
+from autoware_ml.metrics.detection3d.matching import DetectionResults
 from autoware_ml.metrics.report import MetricReport
 
 
-class BoxCounts(Metric[Detection3DState]):
+class BoxCounts(Metric[DetectionResults]):
     """Number of ground-truth and predicted boxes, in total and per class.
 
     The counts are taken from the state the suite hands over, so they are the
@@ -35,22 +33,19 @@ class BoxCounts(Metric[Detection3DState]):
     reports its own counts.
     """
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    reads_stored_results = True
+
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Count the accumulated ground-truth and predicted boxes.
 
         Args:
-            state: Detection state holding the filtered, range-clipped samples.
+            state: Detection results of one slice and range window.
             stage: Evaluation stage requesting the metrics.
 
         Returns:
             The total and per-class box counts.
         """
-        gt_counts: Counter[int] = Counter()
-        pred_counts: Counter[int] = Counter()
-        for sample in state.samples:
-            gt_counts.update(int(label) for label in sample.gt_labels.reshape(-1).tolist())
-            pred_counts.update(int(label) for label in sample.pred_labels.reshape(-1).tolist())
-
+        gt_counts, pred_counts = state.box_counts()
         report = MetricReport()
         # Totals cover every label, including predicted labels outside the configured classes
         report.record("total_num_gts", float(sum(gt_counts.values())))

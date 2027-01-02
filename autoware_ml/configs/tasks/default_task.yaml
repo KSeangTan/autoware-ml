@@ -7,6 +7,7 @@ defaults:
   - /defaults/modules/callbacks
   - /logger: mlflow
   - /defaults/modules/deploy
+  - /defaults/modules/evaluation
   - /defaults/modules/trainer
   - /defaults/modules/model
   - /defaults/modules/paths

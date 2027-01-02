@@ -270,6 +270,31 @@ precisions. Under `16-mixed` it also raises when the gradient scaler skips
 scale alone is not fatal, since the scaler grows it back after clean steps.
 Set `non_finite_guard: null` to turn it off.
 
+### `evaluation`
+
+How the ranks of a validation or test exchange their results, see
+[Result files](../metrics/result_files.md):
+
+```yaml
+evaluation:
+  _target_: autoware_ml.metrics.results.config.EvaluationConfig
+  _convert_: all
+  sync_timeout_minutes: 60
+  keep_validation_files: best_and_latest
+  box_table_stages: [test]
+```
+
+- `sync_timeout_minutes`: longest time a rank waits for the files of the others, and then for the
+  metrics of rank 0. A run whose ranks take longer stops with an error that names the missing
+  ranks. The evaluation has a process group of its own, so the value does not change the timeout of
+  the training.
+- `keep_validation_files`: `best_and_latest` keeps the files of the latest validation and of the
+  one behind every best checkpoint, `all` keeps every validation. It needs
+  `save_on_train_epoch_end: false` on the callback that saves the best checkpoint, which the root
+  config sets. The files of a test run are never deleted.
+- `box_table_stages`: stages that also write every predicted and ground truth box. No metric reads
+  them.
+
 ### `logger`
 
 Experiment logger that records the train, test and deploy runs. It is a config group, and

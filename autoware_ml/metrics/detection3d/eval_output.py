@@ -89,6 +89,7 @@ def detection3d_eval_output(
     padding = gt_batch.padding_mask.tolist()
     gt_instance_ids = gt_detections.valid_bboxes_instance_ids()
     key_frames = gt_batch.key_frame_mask().tolist()
+    sample_indices = gt_batch.sample_indices
     return Detection3DEvalOutput(
         frames=tuple(
             Detection3DEvalFrame(
@@ -100,6 +101,7 @@ def detection3d_eval_output(
                 is_padding=bool(padding[index]),
                 key_frame=bool(key_frames[index]),
                 frame_meta=frame_meta(index),
+                frame_id=None if sample_indices is None else sample_indices[index],
             )
             for index, prediction in enumerate(predictions.detection3d_predictions)
         )

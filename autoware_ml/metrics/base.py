@@ -37,7 +37,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, ClassVar, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar
 
 from jaxtyping import Bool, Float
 import numpy as np
@@ -48,6 +48,11 @@ import torchmetrics
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
+
+if TYPE_CHECKING:
+    from autoware_ml.metrics.results.frame_log import FrameLog
+    from autoware_ml.metrics.results.reader import ResultReader
+    from autoware_ml.metrics.results.writer import ResultWriter
 
 logger = logging.getLogger(__name__)
 
@@ -299,12 +304,17 @@ class Metric(ABC, Generic[StateT]):
     instead of caching empty placeholders. ``range_invariant`` declares that the
     metric's values do not depend on the radial window (a frame count, say), so
     the suite reports it once per filter slice instead of once per range.
+    ``reads_stored_results`` declares that the metric reads only what the result
+    files of the ranks hold, so its suite needs no gather. ``match_thresholds``
+    are the thresholds whose matches such a metric reads.
     """
 
     needs_ttc: bool = False
     ttc_score_floor: float = 0.0
     needs_boxes: bool = False
     range_invariant: bool = False
+    reads_stored_results: bool = False
+    match_thresholds: Sequence[float] = ()
 
     def __init__(
         self,
@@ -539,6 +549,36 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             State restricted to the requested (filter, range) bucket.
         """
 
+    @property
+    def stores_results(self) -> bool:
+        """Whether the suite goes through the result files at its stage.
+
+        Every rank then evaluates only its own frames in :meth:`compute_local` and rank 0 reads
+        the files of all ranks in :meth:`finalize`. Any other suite gathers its state in
+        :meth:`result`.
+        """
+        return False
+
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Evaluate the frames of this rank and write the outcome. Called on every rank.
+
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+        """
+        raise NotImplementedError(f"{type(self).__name__} writes no result files.")
+
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        """Compute the metrics from the result files of every rank. Called on rank 0 only.
+
+        Args:
+            reader: Reader of the result files.
+
+        Returns:
+            The suite's report.
+        """
+        raise NotImplementedError(f"{type(self).__name__} reads no result files.")
+
     def compute(self) -> MetricReport:
         """Build state and run metrics across the filter and range axes.
 
@@ -551,6 +591,24 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         self._log_coverage()
         return self._compute_report(self.active_components(), self.state_for)
 
+    @staticmethod
+    def _filter_groups(
+        components: list[Metric[StateT]],
+    ) -> Sequence[tuple[MetricFilter, list[Metric[StateT]]]]:
+        """Group the components that read the same filtered elements.
+
+        Args:
+            components: The components.
+
+        Returns:
+            Every distinct filter with its components.
+        """
+        groups: dict[str, tuple[MetricFilter, list[Metric[StateT]]]] = {}
+        for component in components:
+            metric_filter = component.filter
+            groups.setdefault(metric_filter.cache_key, (metric_filter, []))[1].append(component)
+        return tuple(groups.values())
+
     def _compute_report(self, components: list[Metric[StateT]], state_builder) -> MetricReport:
         """Run ``components`` across the filter and range axes of ``state_builder``.
 
@@ -559,11 +617,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         the same accumulation.
         """
         report = MetricReport()
-        groups: dict[str, tuple[MetricFilter, list[Metric[StateT]]]] = {}
-        for component in components:
-            metric_filter = component.filter
-            groups.setdefault(metric_filter.cache_key, (metric_filter, []))[1].append(component)
-        for metric_filter, group_components in groups.values():
+        for metric_filter, group_components in self._filter_groups(components):
             # Groups are keyed by cache_key but keys carry the filter's display
             # name: two same-name filters with different parameters must not
             # silently overwrite each other across groups, the merge rejects that.
@@ -673,14 +727,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         )
 
     def _log_coverage(self) -> None:
-        """Log per-filter frame coverage once per epoch.
-
-        Availability-gated filters exclude frames whose scene has no lanelet map.
-        Coverage is always reported (``covered / seen``) so it is clear how much of
-        the data a slice used. When frames were dropped it escalates to a warning,
-        so a slice reported over fewer scenes than the whole-scene metrics is never
-        silent.
-        """
+        """Log the frame coverage of every filter once per epoch, from the synced counters."""
         if not self._coverage_filters or not rank_zero():
             return
         seen = self.region_frames_seen.tolist()
@@ -688,24 +735,40 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         for metric_filter, n_seen, n_covered in zip(
             self._coverage_filters, seen, covered, strict=True
         ):
-            if not n_seen:
-                continue
-            if n_covered < n_seen:
-                logger.warning(
-                    "Filter %r ran on %d/%d frames, %d frame(s) in scenes without a "
-                    "lanelet map were excluded from its slice (whole-scene metrics keep them).",
-                    metric_filter.name,
-                    n_covered,
-                    n_seen,
-                    n_seen - n_covered,
-                )
-            else:
-                logger.info(
-                    "Filter %r ran on %d/%d frames (full map coverage).",
-                    metric_filter.name,
-                    n_covered,
-                    n_seen,
-                )
+            if n_seen:
+                self._log_filter_coverage(metric_filter, n_covered, n_seen)
+
+    @staticmethod
+    def _log_filter_coverage(metric_filter: MetricFilter, n_covered: int, n_seen: int) -> None:
+        """Log how many frames the slice of a filter holds.
+
+        Availability-gated filters exclude frames whose scene has no lanelet map.
+        Coverage is always reported (``covered / seen``) so it is clear how much of
+        the data a slice used. When frames were dropped it escalates to a warning,
+        so a slice reported over fewer scenes than the whole-scene metrics is never
+        silent.
+
+        Args:
+            metric_filter: The filter.
+            n_covered: Frames the filter covers.
+            n_seen: Frames it was asked about.
+        """
+        if n_covered < n_seen:
+            logger.warning(
+                "Filter %r ran on %d/%d frames, %d frame(s) in scenes without a "
+                "lanelet map were excluded from its slice (whole-scene metrics keep them).",
+                metric_filter.name,
+                n_covered,
+                n_seen,
+                n_seen - n_covered,
+            )
+        else:
+            logger.info(
+                "Filter %r ran on %d/%d frames (full map coverage).",
+                metric_filter.name,
+                n_covered,
+                n_seen,
+            )
 
     def _stage_windows(self) -> Sequence[tuple[MetricRange | None, str]]:
         """Radial windows reported at the bound stage, with their key suffix.

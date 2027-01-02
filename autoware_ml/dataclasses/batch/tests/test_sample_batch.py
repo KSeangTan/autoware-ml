@@ -559,6 +559,40 @@ class TestModelGTBatchMotionCollation(unittest.TestCase):
         self.assertIsNone(empty.to_device(torch.device("cpu")).motion_gt_batch)
 
 
+class TestModelGTBatchSampleIndices(unittest.TestCase):
+    """Unit tests for the split index of every sample of a ``ModelGTBatch``."""
+
+    @staticmethod
+    def _sample(sample_index: int | None) -> ModelGTSample:
+        """Build a sample that carries nothing but its index."""
+        return ModelGTSample(
+            lidar_point_cloud_samples=None,
+            image_samples=None,
+            point_cloud_data=None,
+            camera_image_data=None,
+            detection3d_gt_bboxes_3d=None,
+            segmentation3d_gt_sample=None,
+            sample_index=sample_index,
+        )
+
+    def test_indices_follow_the_batch_order(self) -> None:
+        """
+        Input: samples 7 and 3, and samples without an index.
+        Expected: (7, 3), and None.
+        """
+        collate = ModelGTBatch.collate_sample_indices
+        self.assertEqual(collate([self._sample(7), self._sample(3)]), (7, 3))
+        self.assertIsNone(collate([self._sample(None), self._sample(None)]))
+
+    def test_rejects_indices_on_only_some_samples(self) -> None:
+        """
+        Input: a sample with an index next to one without.
+        Expected: an error.
+        """
+        with self.assertRaisesRegex(ValueError, "sample_index"):
+            ModelGTBatch.collate_sample_indices([self._sample(7), self._sample(None)])
+
+
 class TestModelGTBatchPaddingMask(unittest.TestCase):
     """Unit tests for the padding flags of ``ModelGTBatch.collate_gt_samples``."""
 

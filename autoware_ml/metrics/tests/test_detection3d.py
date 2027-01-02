@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import tempfile
+
 import math
 import unittest
 
@@ -41,6 +43,7 @@ from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
     detection_frame,
+    evaluation_trainer,
     prediction,
 )
 from autoware_ml.models.tests.batch_inputs_fixtures import build_batch_inputs
@@ -114,6 +117,7 @@ def _eval_output(
             gt_boxes=boxes,
             gt_labels=labels,
             gt_num_points=None if gt_num_points is None else gt_num_points[index],
+            frame_id=index,
         )
         for index, (frame_predictions, boxes, labels) in enumerate(
             zip(predictions, gt_boxes, gt_labels, strict=True)
@@ -136,12 +140,27 @@ def _update(
 _Batch = dict[str, list[Shaped[torch.Tensor, "*shape"]]]
 
 
-class _DummyDetection3DModel(MetricEvalMixin):
+class _LightningSide:
+    """What the mixin reads off a Lightning module inside a trainer that evaluates one frame."""
+
+    requires_streaming = False
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._directory = tempfile.TemporaryDirectory()
+        self.trainer = evaluation_trainer(self._directory.name, num_frames=1)
+
+    def setup(self, stage: str) -> None:
+        """Nothing to set up."""
+
+
+class _DummyDetection3DModel(MetricEvalMixin, _LightningSide):
     """Minimal model exercising the metric lifecycle through the mixin."""
 
     def __init__(self, metric_suites: list[Detection3DMetricSuite]) -> None:
         super().__init__(metric_suites=metric_suites)
         self.logged_metrics: list[dict[str, float]] = []
+        self.setup("fit")
 
     @property
     def device(self) -> torch.device:

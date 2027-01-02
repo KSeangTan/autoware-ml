@@ -263,8 +263,8 @@ class BaseDataset(Dataset):
                 ``StreamSlot`` is augmented as the other frames of its stream.
 
         Returns:
-            Transformed ModelGTSample instance, stamped with its loading time and whether it
-            fills a padding slot.
+            Transformed ModelGTSample instance, stamped with its loading time, its index and
+            whether it fills a padding slot.
         """
         start_time = time.perf_counter()
         model_gt_sample = self.get_data_sample(int(index))
@@ -273,6 +273,7 @@ class BaseDataset(Dataset):
         return transformed_gt_sample._replace(
             io_processing_time=time.perf_counter() - start_time,
             is_padding=isinstance(index, PaddingSlot),
+            sample_index=int(index),
         )
 
     @abstractmethod
@@ -427,14 +428,15 @@ class ConcatDataset(Dataset):
             index: Sample index, a ``PaddingSlot`` for a padding slot of a streaming lane.
 
         Returns:
-            Transformed ModelGTSample instance, flagged as padding for a padding slot.
+            Transformed ModelGTSample instance, flagged as padding for a padding slot and
+            carrying its index of the split.
         """
         source_index, sample_index = self.locate(index)
         if isinstance(index, StreamSlot):
             sample_index = index.at(sample_index)
         elif isinstance(index, PaddingSlot):
             sample_index = PaddingSlot(sample_index)
-        return self.datasets[source_index][sample_index]
+        return self.datasets[source_index][sample_index]._replace(sample_index=int(index))
 
     def collate_fn(self, batch: Sequence[ModelGTSample]) -> ModelGTBatch:
         """

@@ -14,9 +14,9 @@
 
 """Pure data structures for the detection metrics.
 
-``Detection3DSample`` is the per-frame input. ``MatchCurve`` carries one
-class's score-ordered matching results and ``CurveMetrics`` its AP-style
-summary. ``TpErrorSet`` holds the nuScenes true-positive errors of one selection
+``Detection3DSample`` is the per-frame input. ``ScoredMatches`` carries one
+class's score-ordered matching results and ``ApMetrics`` its summary, ``MatchCurve``
+and ``CurveMetrics`` add the errors of the matches. ``TpErrorSet`` holds the nuScenes true-positive errors of one selection
 of matches and ``RecallTarget`` names a recall operating point to select them at.
 The memoizing ``Detection3DState`` that orchestrates the matching lives in
 :mod:`autoware_ml.metrics.detection3d.matching`.
@@ -25,6 +25,7 @@ The memoizing ``Detection3DState`` that orchestrates the matching lives in
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Self
 
 import numpy as np
 import torch
@@ -61,6 +62,11 @@ class Detection3DSample(BaseModel):
         provider, and read by the criticality metrics.
       pred_ttc: The same time-to-collision of every predicted box. Set together with ``gt_ttc``
         or not at all.
+      pred_ids: Row of every predicted box among the predictions of its frame, which filters and
+        range windows do not change. Set for the matches written to the result files.
+      gt_ids: Row of every ground truth box among the boxes of its frame. Set together with
+        ``pred_ids``.
+      frame_id: Index of the frame in the evaluated split. Set together with ``pred_ids``.
       ttc_covered: False for a frame whose scene has no lanelet map, so its time-to-collision
         is all ``inf`` by construction. The criticality metrics leave such frames out of their
         denominators, mirroring the region filter coverage rule.
@@ -78,6 +84,9 @@ class Detection3DSample(BaseModel):
     gt_ttc: Float32[torch.Tensor, " num_gt_boxes"] | None = None
     pred_ttc: Float32[torch.Tensor, " num_predictions"] | None = None
     ttc_covered: bool = True
+    pred_ids: Int64[torch.Tensor, " num_predictions"] | None = None
+    gt_ids: Int64[torch.Tensor, " num_gt_boxes"] | None = None
+    frame_id: int | None = None
 
     @model_validator(mode="after")
     def _check_rows(self) -> Detection3DSample:
@@ -90,9 +99,14 @@ class Detection3DSample(BaseModel):
                     ("pred_scores", self.pred_scores),
                     ("pred_labels", self.pred_labels),
                     ("pred_ttc", self.pred_ttc),
+                    ("pred_ids", self.pred_ids),
                 ),
             ),
-            ("gt", self.gt_boxes, (("gt_labels", self.gt_labels), ("gt_ttc", self.gt_ttc))),
+            (
+                "gt",
+                self.gt_boxes,
+                (("gt_labels", self.gt_labels), ("gt_ttc", self.gt_ttc), ("gt_ids", self.gt_ids)),
+            ),
             (
                 "ignored_gt",
                 self.ignored_gt_boxes,
@@ -120,28 +134,17 @@ class Detection3DSample(BaseModel):
         return self
 
 
-class MatchCurve(BaseModel):
+class ScoredMatches(BaseModel):
     """
-    The score-ordered matching results of one class at one threshold.
+    Which predictions of one class match at one threshold, all an average precision needs.
 
-    Every array holds one entry per prediction of the class, in descending score order. The
-    error channels are NaN for a prediction without a match.
+    Every array holds one entry per prediction of the class, in descending score order.
 
     Attributes:
       total_gt: Number of ground truth boxes of the class.
       scores: Confidence of every prediction.
       true_positive: Whether the prediction matched a ground truth box.
       false_positive: The complement of ``true_positive``.
-      heading_score: Heading-weighted credit of a match in ``[0, 1]``, 0 without a match.
-      translation_error: BEV center distance of a match in meters.
-      orientation_error: Absolute yaw gap of a match in radians.
-      scale_error: One minus the aligned 3D IoU of a match.
-      velocity_error: Velocity gap of a match in meters per second.
-      attribute_error: Attribute error of a match, the neutral 1.0 while attributes are not
-        evaluated.
-      corner_error: Mean BEV corner distance of a match in meters, filled alongside the
-        nuScenes channels so the driving-aware components read it without matching again.
-      nearest_surface_error: Signed near-face error of a match in meters, filled likewise.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -150,32 +153,14 @@ class MatchCurve(BaseModel):
     scores: Float64[np.ndarray, " num_predictions"]
     true_positive: Bool[np.ndarray, " num_predictions"]
     false_positive: Bool[np.ndarray, " num_predictions"]
-    heading_score: Float64[np.ndarray, " num_predictions"]
-    translation_error: Float64[np.ndarray, " num_predictions"]
-    orientation_error: Float64[np.ndarray, " num_predictions"]
-    scale_error: Float64[np.ndarray, " num_predictions"]
-    velocity_error: Float64[np.ndarray, " num_predictions"]
-    attribute_error: Float64[np.ndarray, " num_predictions"]
-    corner_error: Float64[np.ndarray, " num_predictions"]
-    nearest_surface_error: Float64[np.ndarray, " num_predictions"]
 
     @model_validator(mode="after")
-    def _check_rows(self) -> MatchCurve:
+    def _check_rows(self) -> Self:
         """Check that every array describes the same predictions."""
         num_predictions = self.scores.shape[0]
-        for name, value in (
-            ("true_positive", self.true_positive),
-            ("false_positive", self.false_positive),
-            ("heading_score", self.heading_score),
-            ("translation_error", self.translation_error),
-            ("orientation_error", self.orientation_error),
-            ("scale_error", self.scale_error),
-            ("velocity_error", self.velocity_error),
-            ("attribute_error", self.attribute_error),
-            ("corner_error", self.corner_error),
-            ("nearest_surface_error", self.nearest_surface_error),
-        ):
-            if value.shape[0] != num_predictions:
+        for name in type(self).model_fields:
+            value = getattr(self, name)
+            if isinstance(value, np.ndarray) and value.shape[0] != num_predictions:
                 raise ValueError(
                     f"{name} describes {value.shape[0]} predictions, scores {num_predictions}."
                 )
@@ -201,6 +186,35 @@ class MatchCurve(BaseModel):
         """Return cumulative false positives in descending score order."""
         return np.cumsum(self.false_positive)
 
+
+class MatchCurve(ScoredMatches):
+    """
+    The matches of one class at one threshold with the errors of every match.
+
+    The error channels are NaN for a prediction without a match.
+
+    Attributes:
+      heading_score: Heading-weighted credit of a match in ``[0, 1]``, 0 without a match.
+      translation_error: BEV center distance of a match in meters.
+      orientation_error: Absolute yaw gap of a match in radians.
+      scale_error: One minus the aligned 3D IoU of a match.
+      velocity_error: Velocity gap of a match in meters per second.
+      attribute_error: Attribute error of a match, the neutral 1.0 while attributes are not
+        evaluated.
+      corner_error: Mean BEV corner distance of a match in meters, filled alongside the
+        nuScenes channels so the driving-aware components read it without matching again.
+      nearest_surface_error: Signed near-face error of a match in meters, filled likewise.
+    """
+
+    heading_score: Float64[np.ndarray, " num_predictions"]
+    translation_error: Float64[np.ndarray, " num_predictions"]
+    orientation_error: Float64[np.ndarray, " num_predictions"]
+    scale_error: Float64[np.ndarray, " num_predictions"]
+    velocity_error: Float64[np.ndarray, " num_predictions"]
+    attribute_error: Float64[np.ndarray, " num_predictions"]
+    corner_error: Float64[np.ndarray, " num_predictions"]
+    nearest_surface_error: Float64[np.ndarray, " num_predictions"]
+
     @property
     def cumulative_heading_tp(self) -> Float64[np.ndarray, " num_predictions"]:
         """Return cumulative heading-weighted true positives in score order."""
@@ -208,16 +222,22 @@ class MatchCurve(BaseModel):
 
 
 @dataclass(frozen=True)
-class CurveMetrics:
-    """AP-style summary values derived from one match curve."""
+class ApMetrics:
+    """Average precision and the max-F1 operating point of one class at one threshold."""
 
     ap: float
-    aph: float
     max_f1: float
     optimal_conf: float
     optimal_index: int
     optimal_recall: float
     optimal_precision: float
+
+
+@dataclass(frozen=True)
+class CurveMetrics(ApMetrics):
+    """AP-style summary values derived from one match curve."""
+
+    aph: float
 
 
 class TpErrorSet(BaseModel):

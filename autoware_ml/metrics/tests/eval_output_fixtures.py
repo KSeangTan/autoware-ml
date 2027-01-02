@@ -17,8 +17,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from types import SimpleNamespace
 
 import torch
+from torch.utils.data import DataLoader
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSamplePredictions
@@ -29,6 +31,29 @@ from autoware_ml.metrics.eval_output import (
     Segmentation3DEvalFrame,
     Segmentation3DEvalOutput,
 )
+
+
+def evaluation_trainer(directory: str, num_frames: int) -> SimpleNamespace:
+    """What the metric lifecycle reads off a trainer that runs one batch of a split.
+
+    Args:
+        directory: Root directory of the run, the result files go below it.
+        num_frames: Frames of the split.
+
+    Returns:
+        The stand-in for the trainer.
+    """
+    return SimpleNamespace(
+        default_root_dir=directory,
+        sanity_checking=False,
+        global_step=0,
+        current_epoch=0,
+        checkpoint_callbacks=[],
+        val_dataloaders=DataLoader(range(num_frames), batch_size=num_frames),
+        num_val_batches=[1],
+        test_dataloaders=DataLoader(range(num_frames), batch_size=num_frames),
+        num_test_batches=[1],
+    )
 
 
 def frame_meta(
@@ -95,6 +120,7 @@ def detection_frame(
     is_padding: bool = False,
     meta: FrameMetaSample | None = None,
     key_frame: bool = True,
+    frame_id: int | None = None,
 ) -> Detection3DEvalFrame:
     """One detection frame, the ground truth cast to the dtypes the typed output takes.
 
@@ -106,6 +132,7 @@ def detection_frame(
         is_padding: Whether the frame only pads a streaming lane.
         meta: Metadata of the frame, or ``None``.
         key_frame: Whether the frame is a key frame of its scene.
+        frame_id: Index of the frame in its split, or ``None``.
 
     Returns:
         The frame.
@@ -118,6 +145,7 @@ def detection_frame(
         is_padding=is_padding,
         key_frame=key_frame,
         frame_meta=meta,
+        frame_id=frame_id,
     )
 
 

@@ -1,0 +1,15 @@
+# @package _global_
+
+# How the ranks of a validation or test exchange their results. Every rank writes Parquet files to
+# <run artifacts>/eval/<stage>_step_<step>, rank 0 computes the metrics from them.
+evaluation:
+  _target_: autoware_ml.metrics.results.config.EvaluationConfig
+  _convert_: all
+  # Longest time a rank waits for the files of the others, and then for the metrics of rank 0.
+  # Raise it when a large split needs longer. The timeout of the training is not affected.
+  sync_timeout_minutes: 60
+  # best_and_latest keeps the files of the latest validation and of the one best.ckpt comes from,
+  # all keeps every validation. Test files are never deleted.
+  keep_validation_files: best_and_latest
+  # Stages that also write every predicted and ground truth box, for analysis only.
+  box_table_stages: [test]

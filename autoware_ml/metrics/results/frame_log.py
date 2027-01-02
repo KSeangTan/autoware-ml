@@ -1,0 +1,207 @@
+# Copyright 2026 TIER IV, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""The frames one rank evaluates, for the ``frames`` table and the frame columns of the others."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import NamedTuple
+
+import numpy as np
+import pyarrow as pa
+import torch
+from jaxtyping import Int64
+
+from autoware_ml.metrics.detection3d.observation import StreamIds
+from autoware_ml.metrics.eval_output import Detection3DEvalFrame
+from autoware_ml.metrics.results.schemas import FRAME_FIELDS, ResultTable
+from autoware_ml.metrics.results.writer import ResultWriter
+
+
+class FrameRecord(NamedTuple):
+    """One evaluated frame.
+
+    Attributes:
+        frame_id: Index of the frame in the evaluated split.
+        scene: Scene identifier, ``None`` without frame metadata.
+        stream_id: Stream the frame belongs to, ``None`` for a model that does not stream.
+        timestamp: Sample time in seconds, ``None`` without frame metadata.
+        scored: Whether the metrics count the frame.
+        num_predictions: Predicted boxes.
+        num_gt: Ground truth boxes, before any filter of a suite.
+        ego_pose: Row-major 4x4 pose in the map, ``None`` without frame metadata.
+        map_path: Lanelet map of the scene, ``None`` for a scene without one.
+    """
+
+    frame_id: int
+    scene: str | None
+    stream_id: int | None
+    timestamp: float | None
+    scored: bool
+    num_predictions: int
+    num_gt: int
+    ego_pose: Sequence[float] | None
+    map_path: str | None
+
+
+class FrameColumns:
+    """The frame columns every table starts with, for rows that name their frame by position."""
+
+    def __init__(self, records: Sequence[FrameRecord]) -> None:
+        """Convert the records once.
+
+        Args:
+            records: The frames the rows point to.
+        """
+        self._columns = {
+            field.name: _to_arrow([getattr(record, field.name) for record in records], field.type)
+            for field in FRAME_FIELDS
+        }
+
+    def take(self, positions: Int64[np.ndarray, " num_rows"]) -> dict[str, pa.Array]:
+        """The frame columns of some rows.
+
+        Args:
+            positions: Position of the frame of every row among the records.
+
+        Returns:
+            The columns by name.
+        """
+        indices = pa.array(positions, type=pa.int64())
+        return {name: column.take(indices) for name, column in self._columns.items()}
+
+
+def _to_arrow(values: Sequence[object], data_type: pa.DataType) -> pa.Array:
+    """Build a column. Arrow builds a dictionary column only from its plain values."""
+    if pa.types.is_dictionary(data_type):
+        return pa.array(values, type=data_type.value_type).cast(data_type)
+    return pa.array(values, type=data_type)
+
+
+class FrameLog:
+    """Collects the evaluated frames of this rank over an evaluation.
+
+    Slots that only pad a streaming lane repeat a frame and are left out.
+    """
+
+    def __init__(self, is_streaming: bool) -> None:
+        """Start an empty log.
+
+        Args:
+            is_streaming: Whether every batch position serves the frames of one scene after the
+                other, which makes its run of frames a stream.
+        """
+        self._records: list[FrameRecord] = []
+        self._stream_ids = StreamIds() if is_streaming else None
+        self._covered_slices: dict[int, list[str]] = {}
+        self._positions: dict[int, int] = {}
+        self._columns: FrameColumns | None = None
+
+    def add(self, lane: int, frame: Detection3DEvalFrame) -> FrameRecord | None:
+        """Add one frame of a batch.
+
+        Args:
+            lane: Batch position of the frame.
+            frame: The frame.
+
+        Returns:
+            The record of the frame, ``None`` for a padding slot.
+
+        Raises:
+            ValueError: If the frame carries no index, or was added before.
+        """
+        if frame.is_padding:
+            return None
+        if frame.frame_id is None:
+            raise ValueError(
+                "The result files need the index of every frame in its split, the batch carries "
+                "no sample_indices. The dataset sets them on the samples it serves."
+            )
+        if frame.frame_id in self._positions:
+            raise ValueError(f"Frame {frame.frame_id} was evaluated twice on one rank.")
+        meta = frame.frame_meta
+        record = FrameRecord(
+            frame_id=frame.frame_id,
+            scene=None if meta is None else meta.scene_token,
+            stream_id=(
+                None
+                if meta is None or self._stream_ids is None
+                else self._stream_ids.advance(lane, meta.scene_token)
+            ),
+            timestamp=None if meta is None else float(meta.timestamp),
+            scored=frame.scored,
+            num_predictions=int(frame.predictions.bboxes_3d.shape[0]),
+            num_gt=int(frame.gt_boxes.shape[0]),
+            ego_pose=(
+                None if meta is None else meta.ego2global.to(torch.float32).flatten().tolist()
+            ),
+            map_path=None if meta is None else meta.lanelet_map_path,
+        )
+        self._positions[record.frame_id] = len(self._records)
+        self._records.append(record)
+        self._columns = None
+        return record
+
+    def cover(self, covered_slice: str, frame_ids: Sequence[int]) -> None:
+        """Note the frames a filtered slice of a suite covers.
+
+        Args:
+            covered_slice: The slice, as ``<suite>/<slice>``.
+            frame_ids: Frames the filter covers.
+        """
+        for frame_id in frame_ids:
+            self._covered_slices.setdefault(frame_id, []).append(covered_slice)
+
+    def columns_of(self, frame_ids: Sequence[int]) -> dict[str, pa.Array]:
+        """The frame columns of rows that name their frame by its id.
+
+        Args:
+            frame_ids: Frame of every row.
+
+        Returns:
+            The columns by name.
+        """
+        if self._columns is None:
+            self._columns = FrameColumns(self._records)
+        positions = np.fromiter(
+            (self._positions[frame_id] for frame_id in frame_ids), np.int64, len(frame_ids)
+        )
+        return self._columns.take(positions)
+
+    def write(self, writer: ResultWriter) -> None:
+        """Write the ``frames`` table.
+
+        Args:
+            writer: Writer of the result files of this rank.
+        """
+        if not self._records:
+            return
+        columns: Mapping[str, Sequence[object]] = FrameRecord(*zip(*self._records))._asdict()
+        name = pa.string()
+        writer.write(
+            ResultTable.FRAMES,
+            {
+                **FrameColumns(self._records).take(np.arange(len(self._records))),
+                "scored": pa.array(columns["scored"], pa.bool_()),
+                "num_predictions": pa.array(columns["num_predictions"], pa.int32()),
+                "num_gt": pa.array(columns["num_gt"], pa.int32()),
+                "covered_slices": pa.array(
+                    [self._covered_slices.get(record.frame_id, []) for record in self._records],
+                    pa.list_(name),
+                ),
+                "ego_pose": pa.array(columns["ego_pose"], pa.list_(pa.float32())),
+                "map_path": pa.array(columns["map_path"], name),
+            },
+        )

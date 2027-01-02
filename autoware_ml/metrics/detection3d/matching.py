@@ -23,6 +23,8 @@ distance by default, corner distance optionally.
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from math import pi
@@ -39,9 +41,11 @@ from autoware_ml.metrics.detection3d.geometry import (
     nearest_surface_distances,
 )
 from autoware_ml.metrics.detection3d.structures import (
+    ApMetrics,
     CurveMetrics,
     Detection3DSample,
     MatchCurve,
+    ScoredMatches,
     SelectedTpErrors,
     TpErrorSet,
 )
@@ -205,6 +209,9 @@ def _slice_sample(
         gt_ttc=None if sample.gt_ttc is None else sample.gt_ttc[gt_keep],
         pred_ttc=None if sample.pred_ttc is None else sample.pred_ttc[pred_keep],
         ttc_covered=sample.ttc_covered,
+        pred_ids=None if sample.pred_ids is None else sample.pred_ids[pred_keep],
+        gt_ids=None if sample.gt_ids is None else sample.gt_ids[gt_keep],
+        frame_id=sample.frame_id,
     )
 
 
@@ -567,6 +574,39 @@ def match_by_cost(
     return PreparedLabel(samples, label, cost_fn).match(threshold)
 
 
+def ap_metrics(matches: ScoredMatches) -> ApMetrics:
+    """AP, max-F1 and the optimal-confidence operating point of one class at one threshold.
+
+    Args:
+        matches: Score-ordered matches.
+
+    Returns:
+        The summary.
+    """
+    precision, recall = _precision_recall(
+        matches.cumulative_tp, matches.cumulative_fp, matches.total_gt
+    )
+    f1_scores = _f1_scores(precision, recall)
+    optimal_index = _max_f1_index(f1_scores)
+
+    if optimal_index >= 0:
+        max_f1 = float(f1_scores[optimal_index])
+        optimal_conf = float(matches.scores[optimal_index])
+        optimal_recall = float(recall[optimal_index])
+        optimal_precision = float(precision[optimal_index])
+    else:
+        max_f1 = optimal_conf = optimal_recall = optimal_precision = np.nan
+
+    return ApMetrics(
+        ap=_interpolated_ap(precision, recall, matches.total_gt),
+        max_f1=max_f1,
+        optimal_conf=optimal_conf,
+        optimal_index=optimal_index,
+        optimal_recall=optimal_recall,
+        optimal_precision=optimal_precision,
+    )
+
+
 def curve_metrics(curve: MatchCurve) -> CurveMetrics:
     """AP, APH, max-F1 and the optimal-confidence operating point for a curve.
 
@@ -579,32 +619,12 @@ def curve_metrics(curve: MatchCurve) -> CurveMetrics:
     Returns:
         The curve summary.
     """
-    cumulative_fp = curve.cumulative_fp  # cumsum once, both curves share it
-    precision, recall = _precision_recall(curve.cumulative_tp, cumulative_fp, curve.total_gt)
-    ap = _interpolated_ap(precision, recall, curve.total_gt)
-
     heading_precision, heading_recall = _precision_recall(
-        curve.cumulative_heading_tp, cumulative_fp, curve.total_gt
+        curve.cumulative_heading_tp, curve.cumulative_fp, curve.total_gt
     )
-    f1_scores = _f1_scores(precision, recall)
-    optimal_index = _max_f1_index(f1_scores)
-
-    if optimal_index >= 0:
-        max_f1 = float(f1_scores[optimal_index])
-        optimal_conf = float(curve.scores[optimal_index])
-        optimal_recall = float(recall[optimal_index])
-        optimal_precision = float(precision[optimal_index])
-    else:
-        max_f1 = optimal_conf = optimal_recall = optimal_precision = np.nan
-
     return CurveMetrics(
-        ap=ap,
+        **vars(ap_metrics(curve)),
         aph=_interpolated_ap(heading_precision, heading_recall, curve.total_gt),
-        max_f1=max_f1,
-        optimal_conf=optimal_conf,
-        optimal_index=optimal_index,
-        optimal_recall=optimal_recall,
-        optimal_precision=optimal_precision,
     )
 
 
@@ -811,8 +831,84 @@ def mean_valid(values: list[float] | tuple[float, ...]) -> float:
     return float(sum(valid_values) / len(valid_values))
 
 
+class BoxCountsByLabel(NamedTuple):
+    """Boxes per class label.
+
+    Attributes:
+        gt: Ground truth boxes.
+        pred: Predicted boxes, the ones on ignored ground truth boxes included.
+    """
+
+    gt: Counter[int]
+    pred: Counter[int]
+
+
+class DetectionResults(ABC):
+    """What a metric reads that does not need the boxes themselves.
+
+    :class:`Detection3DState` answers from the boxes in memory,
+    :class:`~autoware_ml.metrics.detection3d.stored_results.StoredDetectionResults` from the
+    result files of every rank. A metric that reads nothing else sets ``reads_stored_results``.
+
+    Attributes:
+        class_names: Ordered class names for metric keys, or ``None`` to fall back to
+            ``class_{label}`` tokens.
+    """
+
+    class_names: tuple[str, ...] | None
+
+    @property
+    @abstractmethod
+    def num_frames(self) -> int:
+        """Frames of the slice, the ones without a box included."""
+
+    @abstractmethod
+    def box_counts(self) -> BoxCountsByLabel:
+        """Count the boxes of every label.
+
+        Returns:
+            The ground truth and the predicted boxes per label.
+        """
+
+    @abstractmethod
+    def labels(self, full: bool) -> list[int]:
+        """Class labels to report.
+
+        Args:
+            full: Report every configured class when true, otherwise only
+                classes that actually have ground truth.
+
+        Returns:
+            The class indices to report.
+        """
+
+    @abstractmethod
+    def scored_matches(self, label: int, threshold: float) -> ScoredMatches:
+        """The score-ordered matches of a class at a threshold.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The matches, without the predictions on ignored boxes.
+        """
+
+    @abstractmethod
+    def ap_metrics(self, label: int, threshold: float) -> ApMetrics:
+        """AP and F1 summary of a class at a threshold.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The summary.
+        """
+
+
 @dataclass
-class Detection3DState:
+class Detection3DState(DetectionResults):
     """Synced detection state the suite hands to each metric.
 
     Attributes:
@@ -841,6 +937,47 @@ class Detection3DState:
     _metrics_cache: dict[tuple[int, float], CurveMetrics] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+
+    @property
+    def num_frames(self) -> int:
+        """Frames of the slice, the ones without a box included."""
+        return len(self.samples)
+
+    def box_counts(self) -> BoxCountsByLabel:
+        """Count the boxes of every label.
+
+        Returns:
+            The ground truth and the predicted boxes per label.
+        """
+        counts = BoxCountsByLabel(Counter(), Counter())
+        for sample in self.samples:
+            counts.gt.update(sample.gt_labels.tolist())
+            counts.pred.update(sample.pred_labels.tolist())
+        return counts
+
+    def scored_matches(self, label: int, threshold: float) -> ScoredMatches:
+        """The match curve of a class and threshold, see :meth:`match_curve`.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The memoized match curve.
+        """
+        return self.match_curve(label, threshold)
+
+    def ap_metrics(self, label: int, threshold: float) -> ApMetrics:
+        """The summary of a class and threshold, see :meth:`curve_metrics`.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The memoized curve summary.
+        """
+        return self.curve_metrics(label, threshold)
 
     def labels(self, full: bool) -> list[int]:
         """Class labels to report, memoized because every component asks.
