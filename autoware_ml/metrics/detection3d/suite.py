@@ -230,7 +230,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                     thresholds,
                 )
 
-    def aggregate(self, reader: ResultReader) -> MetricReport:
+    def finalize(self, reader: ResultReader) -> MetricReport:
         """Compute the metrics from the matches of every rank.
 
         Args:
