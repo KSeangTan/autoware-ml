@@ -66,9 +66,10 @@ class DetectionMatchesTable(FrameRowTable):
             The table.
         """
         metrics = tuple(metrics)
+        matches = {t for metric in metrics for t in metric.match_thresholds}
         errors = {t for metric in metrics for t in metric.error_thresholds}
         return cls(
-            thresholds=tuple(sorted(errors.union(*(m.match_thresholds for m in metrics)))),
+            thresholds=tuple(sorted(matches | errors)),
             error_thresholds=tuple(sorted(errors)),
             class_agnostic_thresholds=tuple(
                 sorted({t for metric in metrics for t in metric.class_agnostic_thresholds})
@@ -86,10 +87,12 @@ class DetectionMatchesTable(FrameRowTable):
             The table.
         """
         return type(self)(
-            thresholds=tuple(sorted({*self.thresholds, *other.thresholds})),
-            error_thresholds=tuple(sorted({*self.error_thresholds, *other.error_thresholds})),
+            thresholds=tuple(sorted(set(self.thresholds) | set(other.thresholds))),
+            error_thresholds=tuple(
+                sorted(set(self.error_thresholds) | set(other.error_thresholds))
+            ),
             class_agnostic_thresholds=tuple(
-                sorted({*self.class_agnostic_thresholds, *other.class_agnostic_thresholds})
+                sorted(set(self.class_agnostic_thresholds) | set(other.class_agnostic_thresholds))
             ),
             ttc=self.ttc or other.ttc,
         )
@@ -168,7 +171,7 @@ class DetectionMatchesTable(FrameRowTable):
         return cls.class_agnostic_column(f"matched_label_{threshold_token(threshold)}")
 
     def _fields(self) -> Sequence[pa.Field]:
-        return (
+        fields = [
             pa.field("suite", NAME_TYPE, nullable=False),
             # Empty for the whole scene and for the unclipped window
             pa.field("slice", NAME_TYPE, nullable=False),
@@ -180,22 +183,22 @@ class DetectionMatchesTable(FrameRowTable):
             pa.field("pred_id", pa.int32()),
             pa.field("gt_id", pa.int32()),
             pa.field("score", pa.float32()),
+        ]
+        if self.ttc:
             # Time-to-collision to ego in seconds, infinite for a box that cannot be reached and
             # NaN for a prediction no metric reads it of
-            *((pa.field("ttc", pa.float32()),) if self.ttc else ()),
-            *(field for t in self.thresholds for field in self._match_fields(t)),
-            # In double precision, the metrics average them
-            *(
-                pa.field(self.error_column(error, threshold), pa.float64())
-                for threshold in self.error_thresholds
-                for error in MatchErrors._fields
-            ),
-            *(
-                field
-                for threshold in self.class_agnostic_thresholds
-                for field in self._class_agnostic_fields(threshold)
-            ),
-        )
+            fields.append(pa.field("ttc", pa.float32()))
+        for threshold in self.thresholds:
+            fields += self._match_fields(threshold)
+        # In double precision, the metrics average them
+        fields += [
+            pa.field(self.error_column(error, threshold), pa.float64())
+            for threshold in self.error_thresholds
+            for error in MatchErrors._fields
+        ]
+        for threshold in self.class_agnostic_thresholds:
+            fields += self._class_agnostic_fields(threshold)
+        return fields
 
     def _match_fields(self, threshold: float) -> Sequence[pa.Field]:
         return (
@@ -205,32 +208,31 @@ class DetectionMatchesTable(FrameRowTable):
         )
 
     def _class_agnostic_fields(self, threshold: float) -> Sequence[pa.Field]:
-        return (
-            *(
-                field.with_name(self.class_agnostic_column(field.name))
-                for field in self._match_fields(threshold)
-            ),
-            pa.field(self.matched_label_column(threshold), pa.int32()),
-        )
+        fields = [
+            field.with_name(self.class_agnostic_column(field.name))
+            for field in self._match_fields(threshold)
+        ]
+        fields.append(pa.field(self.matched_label_column(threshold), pa.int32()))
+        return fields
 
 
 class _BoxTable(FrameRowTable):
     """A table of boxes before any filter of a suite."""
 
     @staticmethod
-    def _box_fields() -> Sequence[pa.Field]:
+    def _box_fields() -> list[pa.Field]:
         """Columns of a box, whichever side it is of."""
-        return (
+        fields = [
             pa.field("label", pa.int32(), nullable=False),
             pa.field("class_name", NAME_TYPE),
-            *(
-                pa.field(name, pa.float32(), nullable=False)
-                for name in ("x", "y", "z", "length", "width", "height", "yaw")
-            ),
-            # Null for a model or a dataset without velocities
-            pa.field("vx", pa.float32()),
-            pa.field("vy", pa.float32()),
-        )
+        ]
+        fields += [
+            pa.field(name, pa.float32(), nullable=False)
+            for name in ("x", "y", "z", "length", "width", "height", "yaw")
+        ]
+        # Null for a model or a dataset without velocities
+        fields += [pa.field(name, pa.float32()) for name in ("vx", "vy")]
+        return fields
 
 
 class BoxPredictionsTable(_BoxTable):
@@ -239,11 +241,10 @@ class BoxPredictionsTable(_BoxTable):
     name = "bbox_predictions"
 
     def _fields(self) -> Sequence[pa.Field]:
-        return (
+        return [
             pa.field("pred_id", pa.int32(), nullable=False),
             pa.field("score", pa.float32(), nullable=False),
-            *self._box_fields(),
-        )
+        ] + self._box_fields()
 
 
 class BoxGroundTruthTable(_BoxTable):
@@ -252,9 +253,7 @@ class BoxGroundTruthTable(_BoxTable):
     name = "bbox_gt"
 
     def _fields(self) -> Sequence[pa.Field]:
-        return (
-            pa.field("gt_id", pa.int32(), nullable=False),
-            *self._box_fields(),
-            pa.field("num_points", pa.int32()),
-            pa.field("instance_id", pa.int64()),
-        )
+        fields = [pa.field("gt_id", pa.int32(), nullable=False)]
+        fields += self._box_fields()
+        fields += [pa.field("num_points", pa.int32()), pa.field("instance_id", pa.int64())]
+        return fields

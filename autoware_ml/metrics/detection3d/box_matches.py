@@ -88,7 +88,7 @@ class _FlatBoxes(NamedTuple):
 
     def select(self, mask: Bool[np.ndarray, " num_boxes"]) -> _FlatBoxes:
         """The boxes of a mask."""
-        return _FlatBoxes(*(column[mask] for column in self))
+        return _FlatBoxes._make(column[mask] for column in self)
 
     def split(
         self, frames: Int64[np.ndarray, " num_frames"]
@@ -233,8 +233,8 @@ class BoxMatchTask(EvaluationTask[BoxMatchRows]):
                     [sample.ignored_gt_boxes for sample in part],
                     [sample.ignored_gt_labels for sample in part],
                 ),
-                pred_ttc=np.concatenate([np.zeros(0), *(frame.pred for frame in ttc)]),
-                gt_ttc=np.concatenate([np.zeros(0), *(frame.gt for frame in ttc)]),
+                pred_ttc=np.concatenate([np.zeros(0)] + [frame.pred for frame in ttc]),
+                gt_ttc=np.concatenate([np.zeros(0)] + [frame.gt for frame in ttc]),
                 class_names=class_names,
                 match_cost=match_cost,
             )
@@ -272,8 +272,8 @@ class BoxMatchTask(EvaluationTask[BoxMatchRows]):
             num_rows = num_pred + num_gt
             is_pred = np.arange(num_rows) < num_pred
             box_ids = np.concatenate([label_pred.ids, label_gt.ids])
-            columns = {
-                **self.frames.take(np.concatenate([label_pred.frames, label_gt.frames])),
+            columns = self.frames.take(np.concatenate([label_pred.frames, label_gt.frames]))
+            columns |= {
                 "suite": self._constant(bucket.suite, num_rows),
                 "slice": self._constant(bucket.slice_name, num_rows),
                 "window": self._constant(bucket.window, num_rows),

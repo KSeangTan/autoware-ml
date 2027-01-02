@@ -268,7 +268,7 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
         with_identity = any(metric.needs_identity_counts for metric in metrics)
         with_hota = any(metric.needs_hota_curves for metric in metrics)
         sweep = (
-            sorted({*self.sweep_score_thresholds} - {self.score_threshold})
+            sorted(set(self.sweep_score_thresholds) - {self.score_threshold})
             if any(metric.needs_score_sweep for metric in metrics)
             else []
         )
@@ -349,15 +349,6 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
         """
         streams: dict[int, list[TrackingFrame]] = defaultdict(list)
         for index in range(len(self.stream_ids)):
-            rows = (
-                {
-                    "frame_id": self._frame_ids[index],
-                    "gt_rows": self._gt_rows[index],
-                    "pred_rows": self._pred_rows[index],
-                }
-                if with_rows
-                else {}
-            )
             streams[int(self.stream_ids[index])].append(
                 TrackingFrame(
                     gt_xy=self.gt_xy[index].numpy(),
@@ -369,7 +360,9 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
                     pred_scores=self.pred_scores[index].numpy(),
                     ignored_xy=self.ignored_xy[index].numpy(),
                     ignored_labels=self.ignored_labels[index].numpy(),
-                    **rows,
+                    frame_id=self._frame_ids[index] if with_rows else None,
+                    gt_rows=self._gt_rows[index] if with_rows else None,
+                    pred_rows=self._pred_rows[index] if with_rows else None,
                 )
             )
         return dict(streams)

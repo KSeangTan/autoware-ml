@@ -84,7 +84,11 @@ class _ObjectHistory:
             The events of the ground truth boxes.
         """
         gt_ids, pred_ids = match.matcher.gt_ids.tolist(), match.matcher.pred_ids
-        events = ClearMotEvents(*(np.zeros(len(gt_ids), dtype=bool) for _ in range(3)))
+        events = ClearMotEvents(
+            first_seen=np.zeros(len(gt_ids), dtype=bool),
+            id_switches=np.zeros(len(gt_ids), dtype=bool),
+            fragmentations=np.zeros(len(gt_ids), dtype=bool),
+        )
         for gt_index, gt_id in enumerate(gt_ids):
             events.first_seen[gt_index] = gt_id not in self._was_matched
             is_matched = gt_index in match.pairs

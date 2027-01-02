@@ -38,11 +38,15 @@ def _check_outcomes(rank: int, world_size: int) -> None:
     case.assertEqual(exchange.on_rank_zero(lambda: f"computed on {rank}"), "computed on 0")
 
     # The rank that failed raises its own error, the others name it
-    expected = (ValueError, "disk full") if rank == 1 else (RuntimeError, "rank 1: .*disk full")
-    with case.assertRaisesRegex(*expected):
+    error, message = (
+        (ValueError, "disk full") if rank == 1 else (RuntimeError, "rank 1: .*disk full")
+    )
+    with case.assertRaisesRegex(error, message):
         exchange.on_every_rank(_fail if rank == 1 else lambda: None)
-    expected = (ValueError, "disk full") if rank == 0 else (RuntimeError, "rank 0: .*disk full")
-    with case.assertRaisesRegex(*expected):
+    error, message = (
+        (ValueError, "disk full") if rank == 0 else (RuntimeError, "rank 0: .*disk full")
+    )
+    with case.assertRaisesRegex(error, message):
         exchange.on_rank_zero(_fail)
 
     # A failure leaves the group usable

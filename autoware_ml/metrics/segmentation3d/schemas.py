@@ -82,7 +82,9 @@ class SegmentationPointsTable(FrameRowTable):
         return (
             # Row of the point among the evaluated points of its frame
             pa.field("point_id", pa.int32(), nullable=False),
-            *(pa.field(name, pa.float32(), nullable=False) for name in ("x", "y", "z")),
+            pa.field("x", pa.float32(), nullable=False),
+            pa.field("y", pa.float32(), nullable=False),
+            pa.field("z", pa.float32(), nullable=False),
             pa.field("gt_label", pa.int32(), nullable=False),
             # Null for a label outside the classes, such as the ignore index
             pa.field("gt_class", NAME_TYPE),

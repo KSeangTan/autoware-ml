@@ -505,7 +505,7 @@ class MetricEvalMixin:
             temporary_file = best_file.with_name(f".{best_file.name}.tmp")
             temporary_file.write_text(json.dumps(best, indent=2) + "\n")
             temporary_file.rename(best_file)
-        kept = {latest.name, *best.values()}
+        kept = {latest.name} | set(best.values())
         for folder in sorted(latest.parent.iterdir()):
             if (
                 folder.is_dir()

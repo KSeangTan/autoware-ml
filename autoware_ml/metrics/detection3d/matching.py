@@ -532,7 +532,7 @@ class PreparedLabel:
             self.total_gt,
             self.scores[counted],
             true_positive[counted],
-            MatchErrors(*errors[:, counted]),
+            MatchErrors._make(errors[:, counted]),
         )
 
     def match_ttc(self, threshold: float) -> Float64[np.ndarray, " num_predictions"]:
@@ -602,7 +602,12 @@ def match_curve(
         heading_score=np.where(true_positive, _heading_scores(errors.orientation_error), 0.0),
         # TODO: attribute errors are not evaluated, every match carries the neutral 1.0.
         attribute_error=np.where(true_positive, 1.0, np.nan),
-        **errors._asdict(),
+        translation_error=errors.translation_error,
+        orientation_error=errors.orientation_error,
+        scale_error=errors.scale_error,
+        velocity_error=errors.velocity_error,
+        corner_error=errors.corner_error,
+        nearest_surface_error=errors.nearest_surface_error,
     )
 
 
@@ -701,8 +706,14 @@ def curve_metrics(curve: MatchCurve) -> CurveMetrics:
     heading_precision, heading_recall = _precision_recall(
         curve.cumulative_heading_tp, curve.cumulative_fp, curve.total_gt
     )
+    summary = ap_metrics(curve)
     return CurveMetrics(
-        **vars(ap_metrics(curve)),
+        ap=summary.ap,
+        max_f1=summary.max_f1,
+        optimal_conf=summary.optimal_conf,
+        optimal_index=summary.optimal_index,
+        optimal_recall=summary.optimal_recall,
+        optimal_precision=summary.optimal_precision,
         aph=_interpolated_ap(heading_precision, heading_recall, curve.total_gt),
     )
 

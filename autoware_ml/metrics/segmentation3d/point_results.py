@@ -60,7 +60,8 @@ class PointStats:
             The sums.
         """
         # An empty index turns an array without dimensions into its number
-        return cls(**{field.name: arrays[field.name][()] for field in fields(cls)})
+        kwargs = {field.name: arrays[field.name][()] for field in fields(cls)}
+        return cls(**kwargs)
 
 
 StatsT = TypeVar("StatsT", bound=PointStats)

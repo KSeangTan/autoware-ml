@@ -45,7 +45,7 @@ class TestDetectionMatchesTable(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            set(merged.schema().names), {*first.schema().names, *second.schema().names}
+            set(merged.schema().names), set(first.schema().names) | set(second.schema().names)
         )
 
 

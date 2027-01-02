@@ -170,8 +170,8 @@ def _point_suite() -> Segmentation3DPointCloudMetricSuite:
         class_names=_CLASS_NAMES[:2],
     )
     return Segmentation3DPointCloudMetricSuite(
-        components=[*_point_metrics(None), *_point_metrics(_AheadFilter()), boxes],
-        grouped_components=[*_point_metrics(None), *_point_metrics(_AheadFilter())],
+        components=_point_metrics(None) + _point_metrics(_AheadFilter()) + [boxes],
+        grouped_components=_point_metrics(None) + _point_metrics(_AheadFilter()),
         num_classes=4,
         class_names=_CLASS_NAMES,
         ranges=_RANGES,

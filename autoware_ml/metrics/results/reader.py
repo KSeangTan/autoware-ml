@@ -224,7 +224,7 @@ class ResultReader:
         Returns:
             The rows of every rank, without the rows of repeated frames.
         """
-        names = ["frame_id", *columns]
+        names = ["frame_id"] + list(columns)
         groups: dict[int, list[int]] = {}
         for rank, index in self._row_groups.get((bucket, label), ()):
             groups.setdefault(rank, []).append(index)
@@ -281,7 +281,7 @@ class ResultReader:
         keys = ["slice", "window", "gt_label", "pred_label"]
         table_schema = SegmentationCountsTable().schema()
         suite_column = table_schema.get_field_index("suite")
-        schema = pa.schema([table_schema.field(name) for name in (*keys, "num_points")])
+        schema = pa.schema([table_schema.field(name) for name in keys + ["num_points"]])
         sums = [schema.empty_table()]
         for rank in range(self.world_size):
             with self._open(SegmentationCountsTable, rank) as file:
@@ -289,7 +289,7 @@ class ResultReader:
                     group = file.metadata.row_group(index)
                     if self._only_value(group.column(suite_column)) != suite:
                         continue
-                    table = file.read_row_group(index, columns=["frame_id", *keys, "num_points"])
+                    table = file.read_row_group(index, columns=["frame_id"] + keys + ["num_points"])
                     summed = (
                         self._without_repeated(rank, table)
                         .group_by(keys)
