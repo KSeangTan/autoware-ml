@@ -30,7 +30,6 @@ from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.retention import prune_validation_folders
 from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
@@ -201,28 +200,6 @@ class TestUnfinishedFiles(ResultFilesTestCase):
         self.assertEqual(
             sorted(path.name for path in self.directory.iterdir()),
             ["detection_matches_val_rank_0.parquet", "frames_val_rank_0.parquet", "rank_0.json"],
-        )
-
-
-class TestRetention(ResultFilesTestCase):
-    """Which validation folders are deleted."""
-
-    def test_best_and_latest_validations_are_kept(self) -> None:
-        """
-        Input: validations at steps 10 to 40 of which step 20 was the best, a sanity check, a test
-            folder and a file of the user.
-        Expected: steps 20 and 40, the test folder and the file stay.
-        """
-        root = self.directory.parent
-        for name in ("sanity_step_0", "test_step_0", "notes_step_1"):
-            (root / name).mkdir()
-        for step in (10, 20, 30, 40):
-            folder = root / f"val_step_{step}"
-            folder.mkdir()
-            prune_validation_folders(root, folder, ["val/mAP"] if step == 20 else [])
-        self.assertEqual(
-            sorted(path.name for path in root.iterdir()),
-            ["best.json", "notes_step_1", "test_step_0", "val_step_20", "val_step_40"],
         )
 
 

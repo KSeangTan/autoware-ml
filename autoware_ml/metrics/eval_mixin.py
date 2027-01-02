@@ -34,7 +34,10 @@ other suite torchmetrics owns the cross-GPU sync, which runs inside ``result`` a
 
 from __future__ import annotations
 
+import json
 import logging
+import re
+import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, ClassVar
@@ -55,7 +58,6 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.config import EvaluationConfig, ValidationFileRetention
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
-from autoware_ml.metrics.results.retention import prune_validation_folders
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
@@ -104,6 +106,10 @@ class MetricEvalMixin:
 
     # Folder of the result files under the root directory of the trainer
     RESULTS_FOLDER: ClassVar[str] = "eval"
+    # File in that folder naming the validation behind every best checkpoint
+    _BEST_VALIDATIONS_FILE: ClassVar[str] = "best.json"
+    # The folders of a test run do not match, so they are never deleted
+    _VALIDATION_FOLDER: ClassVar[re.Pattern[str]] = re.compile(r"(val|sanity)_step_\d+")
 
     def __init__(
         self,
@@ -444,6 +450,31 @@ class MetricEvalMixin:
             if callback._last_global_step_saved == trainer.global_step
             and callback.current_score == callback.best_model_score
         ]
-        prune_validation_folders(
-            self._recorder.directory.parent, self._recorder.directory, selected_by
-        )
+        self._prune_validation_folders(self._recorder.directory, selected_by)
+
+    def _prune_validation_folders(self, latest: Path, selected_by: Sequence[str]) -> None:
+        """Delete the validation folders except the latest and the ones behind a best checkpoint.
+
+        The folder of every best checkpoint is noted in ``best.json``, so a resumed run keeps it
+        too.
+
+        Args:
+            latest: Folder of the validation that just finished, next to those of the run.
+            selected_by: Checkpoint callbacks that saved this validation as their best one.
+        """
+        best_file = latest.parent / self._BEST_VALIDATIONS_FILE
+        best: dict[str, str] = json.loads(best_file.read_text()) if best_file.exists() else {}
+        if selected_by:
+            best.update(dict.fromkeys(selected_by, latest.name))
+            temporary_file = best_file.with_name(f".{best_file.name}.tmp")
+            temporary_file.write_text(json.dumps(best, indent=2) + "\n")
+            temporary_file.rename(best_file)
+        kept = {latest.name, *best.values()}
+        for folder in sorted(latest.parent.iterdir()):
+            if (
+                folder.is_dir()
+                and self._VALIDATION_FOLDER.fullmatch(folder.name)
+                and folder.name not in kept
+            ):
+                logger.info("Deleting the validation files in %s.", folder)
+                shutil.rmtree(folder)
