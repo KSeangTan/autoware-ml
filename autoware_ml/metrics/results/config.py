@@ -49,8 +49,9 @@ class EvaluationConfig(BaseModel):
         ``box_table_stages``, named by the scene identifier the dataset gives. The points of a
         whole split would take far more space than every other table, so none are written by
         default. No metric reads the table.
-      num_eval_workers: Processes every rank matches its frames in at the end of the epoch, 0 to
-        match them in the process of the rank. It changes no metric and no file.
+      num_eval_workers: Processes every rank matches its boxes and streams in at the end of the
+        epoch and counts its points for the point metrics in during the epoch, 0 to do so in the
+        process of the rank. It changes no metric and no file.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")

@@ -298,10 +298,10 @@ evaluation:
   of a tracking suite. No metric reads them.
 - `point_table_scenes`: scene identifiers of which every evaluated point is written as well, with
   its predicted and its true class, at the `box_table_stages`. No metric reads them.
-- `num_eval_workers`: worker processes in which every rank matches its boxes and its streams at the
-  end of the epoch, 0 to match them in the process of the rank. They change no metric. Every rank
-  starts its own, on top of its dataloader workers. Segmentation metrics gain nothing, their points
-  are counted during the epoch.
+- `num_eval_workers`: worker processes of every rank, 0 to do their work in the process of the
+  rank. They match the boxes and the streams at the end of the epoch, and count the points for the
+  point metrics during the epoch. They change no metric. Every rank starts its own, on top of its
+  dataloader workers. The metrics of the confusion matrix do not use them.
 
 ### `logger`
 

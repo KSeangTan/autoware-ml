@@ -125,8 +125,10 @@ class PointMetric(Metric[PointResults], Generic[StatsT]):
     """A metric that reads the points of one frame at a time and keeps only sums.
 
     The suite calls :meth:`count` for every frame as it is evaluated and frees the points, so
-    neither the memory nor the result files hold them. :meth:`report` turns the sums over all frames
-    into values.
+    neither the memory nor the result files hold them. The call can run in a worker process on a
+    copy of the metric, so the metric has to be picklable and keeps nothing from one frame to the
+    next.
+    :meth:`report` turns the sums over all frames into values.
     """
 
     # Class of what the metric counts
@@ -196,16 +198,16 @@ class PointTotals(PointResults):
         self._last = {name: metric.zero(taxonomy) for name, metric in self.metrics.items()}
         self._before_last = dict(self._last)
 
-    def add(self, frame: FramePoints, frame_id: int | None) -> None:
-        """Count one frame.
+    def add(self, stats: Mapping[str, PointStats], frame_id: int | None) -> None:
+        """Add one frame.
 
         Args:
-            frame: Its points in the slice and range window.
+            stats: What every metric of :attr:`metrics` counted in the frame, by name.
             frame_id: Index of the frame in its split, or ``None``.
         """
-        for name, metric in self.metrics.items():
+        for name in self.metrics:
             self._before_last[name] += self._last[name]
-            self._last[name] = metric.count(frame, self.taxonomy)
+            self._last[name] = stats[name]
         self.last_frame_id = frame_id
         self._num_frames += 1
 

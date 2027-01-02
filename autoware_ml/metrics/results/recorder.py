@@ -72,13 +72,15 @@ class ResultRecorder:
             stream_continuity: Rule by which the model keeps its memory from one frame to the
                 next, ``None`` unless every batch position streams scene after scene.
             point_table_scenes: Scenes whose points are written, when the tables hold points.
-            num_eval_workers: Processes that match the frames of this rank, 0 for none.
+            num_eval_workers: Processes that match and count the frames of this rank, 0 for none.
         """
         self.directory = directory
         self._stage = stage
         self._suites = suites
         self._exchange = exchange
-        self._num_eval_workers = num_eval_workers
+        self._workers = EvaluationWorkers(num_eval_workers)
+        for suite in suites:
+            suite.use_workers(self._workers)
         self._frames = FrameLog(stream_continuity)
         self._writer = ResultWriter(
             directory,
@@ -168,7 +170,8 @@ class ResultRecorder:
         return reports
 
     def _write_files(self, epoch: int, global_step: int) -> None:
-        with EvaluationWorkers(self._num_eval_workers) as workers:
+        with self._workers as workers:
+            workers.wait()
             for suite in self._suites:
                 suite.compute_local(self._writer, self._frames, workers)
         self._frames.write(self._writer)

@@ -15,7 +15,8 @@ another.
    suite, filter slice and range window, and writes the outcome to its own files. A tracking suite
    matches every stream once per score threshold and writes its counts. A segmentation suite counts
    the points of every frame during the epoch and writes the counts.
-   With `evaluation.num_eval_workers` the rank matches its boxes and streams in worker processes.
+   With `evaluation.num_eval_workers` the rank matches its boxes and streams, and counts the points
+   for the point metrics, in worker processes.
    The process of the rank still writes the files, in the same order, so they come out the same.
 3. Rank 0 waits until every rank has written its files. Then it checks that they hold every frame
    of the split, and computes the metrics. It reads the files only, its own included.

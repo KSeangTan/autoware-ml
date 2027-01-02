@@ -54,6 +54,16 @@ class StoredResultSuite(MetricSuite[StateT]):
         super().reset()
         self._covered_frames = {}
 
+    def use_workers(self, workers: EvaluationWorkers) -> None:
+        """Take the workers of an evaluation before its first batch.
+
+        A suite that computes its results during the epoch overrides it to submit tasks in
+        :meth:`update`. Their results are in when :meth:`compute_local` runs.
+
+        Args:
+            workers: The workers, which also come to :meth:`compute_local`.
+        """
+
     def _reported_components(self) -> list[Metric[StateT]]:
         """Components of every view of the suite that report at its stage."""
         return [c for c in self._filterable_components() if self._stage in c.stages]

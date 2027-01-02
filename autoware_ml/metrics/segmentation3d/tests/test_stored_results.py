@@ -202,6 +202,7 @@ def _record(
     num_expected_frames: int,
     stage: EvalStage = EvalStage.TEST,
     scenes: tuple[str, ...] = (),
+    num_eval_workers: int = 0,
 ) -> Mapping[str, MetricReport]:
     """Evaluate the batches of this rank through the result files."""
     config = EvaluationConfig(point_table_scenes=scenes)
@@ -216,6 +217,7 @@ def _record(
         RankExchange(config.sync_timeout),
         stream_continuity=None,
         point_table_scenes=scenes,
+        num_eval_workers=num_eval_workers,
     )
     for batch in batches:
         recorder.update(batch)
@@ -291,6 +293,25 @@ class TestReportsOfResultFiles(_ResultFilesTestCase):
             with self.subTest(stage=stage):
                 reports = _record(self.directory, _suites(), batches, _NUM_FRAMES, stage)
                 _assert_equal_reports(self, reports, _in_memory(frames, stage), tolerance=0.0)
+
+    def test_workers_change_no_file(self) -> None:
+        """
+        Input: the same 13 frames in batches of 4, without workers and with two.
+        Expected: the in-memory values exactly, and the same bytes in every table.
+        """
+        frames = [_frame(index) for index in range(_NUM_FRAMES)]
+        batches = [
+            segmentation_eval_output(frames[start : start + 4])
+            for start in range(0, _NUM_FRAMES, 4)
+        ]
+        expected = _in_memory(frames, EvalStage.TEST)
+        for num_workers in (0, 2):
+            folder = self.directory / str(num_workers)
+            reports = _record(folder, _suites(), batches, _NUM_FRAMES, num_eval_workers=num_workers)
+            _assert_equal_reports(self, reports, expected, tolerance=0.0)
+        for path in (self.directory / "0").glob("*.parquet"):
+            other = self.directory / "2" / path.name
+            self.assertEqual(path.read_bytes(), other.read_bytes(), path.name)
 
     def test_slice_and_split_without_a_frame(self) -> None:
         """

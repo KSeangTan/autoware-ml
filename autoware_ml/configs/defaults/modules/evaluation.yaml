@@ -17,6 +17,7 @@ evaluation:
   # Scenes of which every segmented point is written at the same stages, by their scene identifier.
   # The points of a whole split would take far more space than every other table.
   point_table_scenes: []
-  # Processes every rank matches its frames in at the end of the epoch, 0 to match them in the
-  # process of the rank. They come on top of the dataloader workers of every rank.
+  # Processes every rank matches its boxes and streams in at the end of the epoch, and counts the
+  # points for the point metrics in during the epoch. 0 does both in the process of the rank. They
+  # come on top of the dataloader workers of every rank.
   num_eval_workers: 0

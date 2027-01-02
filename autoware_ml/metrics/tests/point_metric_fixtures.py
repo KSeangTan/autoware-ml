@@ -40,7 +40,9 @@ def evaluate_points(
     """
     totals = PointTotals(PointTaxonomy(len(class_names), -1, class_names), [metric])
     for frame_id, frame in enumerate(frames):
-        totals.add(frame, frame_id)
+        totals.add(
+            {name: metric.count(frame, totals.taxonomy) for name in totals.metrics}, frame_id
+        )
     return metric.evaluate(totals, EvalStage.TEST)
 
 
