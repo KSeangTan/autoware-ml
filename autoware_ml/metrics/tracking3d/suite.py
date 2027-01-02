@@ -44,8 +44,9 @@ from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
-from autoware_ml.metrics.tracking3d.results import StoredTrackingResults, TrackingState
+from autoware_ml.metrics.tracking3d.results import TrackingState
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
+from autoware_ml.metrics.tracking3d.stored_results import StoredTrackingResults
 from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import TrackingFrame
 from autoware_ml.metrics.tracking3d.tracking_tables import TrackingTableWriter

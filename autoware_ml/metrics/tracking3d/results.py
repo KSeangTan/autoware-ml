@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""What the tracking metrics read, from the frames in memory or from the result files."""
+"""What the tracking metrics read, and its counts from the frames in memory."""
 
 from __future__ import annotations
 
@@ -26,12 +26,9 @@ from typing import ClassVar, TypeVar
 from pydantic import BaseModel, ConfigDict
 
 from autoware_ml.metrics.base import Metric
-from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable
 from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import (
     ClearMotCounts,
-    HotaCounts,
     HotaCurve,
     IdentityCounts,
     TrackingFrame,
@@ -43,8 +40,9 @@ CountsT = TypeVar("CountsT", ClearMotCounts, IdentityCounts, HotaCurve)
 class TrackingResults(ABC):
     """Counts of every class over all streams, which the tracking metrics turn into values.
 
-    :class:`TrackingState` counts the frames in memory, :class:`StoredTrackingResults` adds up
-    the counts in the result files of every rank.
+    :class:`TrackingState` counts the frames in memory, and
+    :class:`~autoware_ml.metrics.tracking3d.stored_results.StoredTrackingResults` adds up the counts
+    in the result files of every rank.
 
     Attributes:
         class_names: Class names in label order.
@@ -162,74 +160,3 @@ class TrackingState(BaseModel, TrackingResults):
             for label in match.classes:
                 counts[label].append(count(match, label))
         return self._total_by_class(counts_type, counts)
-
-
-class StoredTrackingResults(TrackingResults):
-    """The counts of one suite, added up over the streams of every rank."""
-
-    def __init__(
-        self,
-        reader: ResultReader,
-        suite: str,
-        class_names: tuple[str, ...],
-        score_threshold: float,
-        sweep_score_thresholds: tuple[float, ...],
-    ) -> None:
-        """Read the counts of the suite.
-
-        Args:
-            reader: Reader of the result files.
-            suite: Log prefix of the suite.
-            class_names: Class names in label order.
-            score_threshold: Score from which a tracked box counts.
-            sweep_score_thresholds: Further score thresholds searched for the best MOTA.
-        """
-        self.class_names = class_names
-        self.score_threshold = score_threshold
-        self.sweep_score_thresholds = sweep_score_thresholds
-        # Rows of the streams by score threshold
-        self._rows: dict[float, list[Mapping[str, object]]] = defaultdict(list)
-        for row in reader.read_tracking_counts(suite).to_pylist():
-            self._rows[row["score_threshold"]].append(row)
-
-    def clear_mot_counts(self, score_threshold: float) -> Mapping[int, ClearMotCounts]:
-        """CLEAR MOT counts of every class, see :meth:`TrackingResults.clear_mot_counts`."""
-        return self._count(ClearMotCounts, score_threshold, self._clear_mot_row)
-
-    def identity_counts(self) -> Mapping[int, IdentityCounts]:
-        """Identity counts of every class at ``score_threshold``, in class order."""
-        return self._count(IdentityCounts, self.score_threshold, self._identity_row)
-
-    def hota_curves(self) -> Mapping[int, HotaCurve]:
-        """HOTA counts of every class at ``score_threshold``, in class order."""
-        return self._count(HotaCurve, self.score_threshold, self._hota_row)
-
-    def _count(
-        self,
-        counts_type: type[CountsT],
-        score_threshold: float,
-        parse: Callable[[Mapping[str, object]], CountsT],
-    ) -> Mapping[int, CountsT]:
-        """Parse the rows at a score threshold and add up the streams."""
-        counts: dict[int, list[CountsT]] = defaultdict(list)
-        for row in self._rows.get(score_threshold, ()):
-            counts[row["label"]].append(parse(row))
-        return self._total_by_class(counts_type, counts)
-
-    @staticmethod
-    def _clear_mot_row(row: Mapping[str, object]) -> ClearMotCounts:
-        return ClearMotCounts(**{name: row[name] for name in ClearMotCounts.model_fields})
-
-    @staticmethod
-    def _identity_row(row: Mapping[str, object]) -> IdentityCounts:
-        return IdentityCounts(**{name: row[name] for name in IdentityCounts.model_fields})
-
-    @staticmethod
-    def _hota_row(row: Mapping[str, object]) -> HotaCurve:
-        columns = [row[TrackingCountsTable.hota_column(name)] for name in HotaCounts.model_fields]
-        return HotaCurve(
-            counts=tuple(
-                HotaCounts(**dict(zip(HotaCounts.model_fields, values, strict=True)))
-                for values in zip(*columns, strict=True)
-            )
-        )
