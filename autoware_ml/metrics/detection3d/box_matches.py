@@ -112,37 +112,6 @@ class BoxMatches(NamedTuple):
     gt_status: Int64[np.ndarray, " num_gt_boxes"]
     gt_match: Int64[np.ndarray, " num_gt_boxes"]
 
-    def columns(self, threshold: float, pred: _FlatBoxes, gt: _FlatBoxes) -> dict[str, pa.Array]:
-        """The match columns of one threshold, the predictions first.
-
-        Args:
-            threshold: Match threshold in meters.
-            pred: The predictions that were matched.
-            gt: The ground truth boxes that were matched.
-
-        Returns:
-            The columns by name.
-        """
-        pred_hit, gt_hit = self.pred_match >= 0, self.gt_match >= 0
-        matched_ids = np.zeros(len(pred_hit) + len(gt_hit), dtype=np.int64)
-        matched_ids[: len(pred_hit)][pred_hit] = gt.ids[self.pred_match[pred_hit]]
-        matched_ids[len(pred_hit) :][gt_hit] = pred.ids[self.gt_match[gt_hit]]
-        matched_scores = np.zeros(len(matched_ids), dtype=np.float32)
-        matched_scores[len(pred_hit) :][gt_hit] = pred.scores[self.gt_match[gt_hit]]
-        return {
-            status_column(threshold): _coded(
-                np.concatenate([self.pred_status, self.gt_status]), _STATUSES
-            ),
-            matched_id_column(threshold): pa.array(
-                matched_ids, pa.int32(), mask=~np.concatenate([pred_hit, gt_hit])
-            ),
-            matched_score_column(threshold): pa.array(
-                matched_scores,
-                pa.float32(),
-                mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
-            ),
-        }
-
 
 class BoxMatchWriter:
     """Matches the boxes of this rank and writes them to ``detection_matches``."""
@@ -213,14 +182,14 @@ class BoxMatchWriter:
             row_frames = frame_ids[np.concatenate([label_pred.frames, label_gt.frames])]
             columns = {
                 **self._frames.columns_of(row_frames.tolist()),
-                "suite": _constant(bucket.suite, num_rows),
-                "slice": _constant(bucket.slice_name, num_rows),
-                "window": _constant(bucket.window, num_rows),
+                "suite": self._constant(bucket.suite, num_rows),
+                "slice": self._constant(bucket.slice_name, num_rows),
+                "window": self._constant(bucket.window, num_rows),
                 "label": pa.array(np.full(num_rows, label, dtype=np.int32)),
-                "class_name": _constant(
+                "class_name": self._constant(
                     label_metric_name(label, self._class_names if is_named else None), num_rows
                 ),
-                "kind": _coded(np.where(is_pred, 0, 1), _KINDS),
+                "kind": self._coded(np.where(is_pred, 0, 1), _KINDS),
                 "pred_id": pa.array(box_ids, pa.int32(), mask=~is_pred),
                 "gt_id": pa.array(box_ids, pa.int32(), mask=is_pred),
                 "score": pa.array(
@@ -230,7 +199,7 @@ class BoxMatchWriter:
                 ),
             }
             for threshold, outcome in zip(thresholds, outcomes, strict=True):
-                columns |= outcome.columns(threshold, label_pred, label_gt)
+                columns |= self._match_columns(threshold, outcome, label_pred, label_gt)
             self._writer.write(ResultTable.DETECTION_MATCHES, columns)
 
     def _match(
@@ -282,16 +251,50 @@ class BoxMatchWriter:
             outcomes.append(BoxMatches(pred_status, pred_match, gt_status, gt_match))
         return outcomes
 
+    def _match_columns(
+        self, threshold: float, outcome: BoxMatches, pred: _FlatBoxes, gt: _FlatBoxes
+    ) -> dict[str, pa.Array]:
+        """The match columns of one threshold, the predictions first.
 
-def _coded(codes: np.ndarray, values: Sequence[BoxKind | MatchStatus]) -> pa.Array:
-    """A text column from the position of every value in ``values``."""
-    return pa.DictionaryArray.from_arrays(
-        pa.array(codes, pa.int32()), pa.array([value.value for value in values], pa.string())
-    )
+        Args:
+            threshold: Match threshold in meters.
+            outcome: Outcome of the matching at the threshold.
+            pred: The predictions that were matched.
+            gt: The ground truth boxes that were matched.
 
+        Returns:
+            The columns by name.
+        """
+        pred_hit, gt_hit = outcome.pred_match >= 0, outcome.gt_match >= 0
+        matched_ids = np.zeros(len(pred_hit) + len(gt_hit), dtype=np.int64)
+        matched_ids[: len(pred_hit)][pred_hit] = gt.ids[outcome.pred_match[pred_hit]]
+        matched_ids[len(pred_hit) :][gt_hit] = pred.ids[outcome.gt_match[gt_hit]]
+        matched_scores = np.zeros(len(matched_ids), dtype=np.float32)
+        matched_scores[len(pred_hit) :][gt_hit] = pred.scores[outcome.gt_match[gt_hit]]
+        return {
+            status_column(threshold): self._coded(
+                np.concatenate([outcome.pred_status, outcome.gt_status]), _STATUSES
+            ),
+            matched_id_column(threshold): pa.array(
+                matched_ids, pa.int32(), mask=~np.concatenate([pred_hit, gt_hit])
+            ),
+            matched_score_column(threshold): pa.array(
+                matched_scores,
+                pa.float32(),
+                mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
+            ),
+        }
 
-def _constant(value: str, num_rows: int) -> pa.Array:
-    """A text column holding one value."""
-    return pa.DictionaryArray.from_arrays(
-        pa.array(np.zeros(num_rows, dtype=np.int32)), pa.array([value], pa.string())
-    )
+    @staticmethod
+    def _coded(codes: np.ndarray, values: Sequence[BoxKind | MatchStatus]) -> pa.Array:
+        """A text column from the position of every value in ``values``."""
+        return pa.DictionaryArray.from_arrays(
+            pa.array(codes, pa.int32()), pa.array([value.value for value in values], pa.string())
+        )
+
+    @staticmethod
+    def _constant(value: str, num_rows: int) -> pa.Array:
+        """A text column holding one value."""
+        return pa.DictionaryArray.from_arrays(
+            pa.array(np.zeros(num_rows, dtype=np.int32)), pa.array([value], pa.string())
+        )
