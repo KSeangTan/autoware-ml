@@ -112,153 +112,175 @@ class BoxMatches(NamedTuple):
     gt_status: Int64[np.ndarray, " num_gt_boxes"]
     gt_match: Int64[np.ndarray, " num_gt_boxes"]
 
+    def columns(self, threshold: float, pred: _FlatBoxes, gt: _FlatBoxes) -> dict[str, pa.Array]:
+        """The match columns of one threshold, the predictions first.
 
-def match_boxes(
-    pred: _FlatBoxes,
-    gt: _FlatBoxes,
-    ignored: _FlatBoxes,
-    thresholds: Sequence[float],
-    match_cost: MatchCost,
-) -> Sequence[BoxMatches]:
-    """Match the predictions of one class with its ground truth, every frame on its own.
+        Args:
+            threshold: Match threshold in meters.
+            pred: The predictions that were matched.
+            gt: The ground truth boxes that were matched.
 
-    The matching is the one of :class:`~autoware_ml.metrics.detection3d.matching.PreparedLabel`.
-    No pair crosses a frame, so the frames of a rank match alike whatever the other ranks hold.
-
-    Args:
-        pred: Predictions of the class.
-        gt: Counted ground truth boxes of the class.
-        ignored: Ground truth boxes of the class the suite ignores.
-        thresholds: Match thresholds in meters.
-        match_cost: Cost the matching pairs boxes by.
-
-    Returns:
-        The outcome per threshold, boxes referred to by their position in ``pred`` and ``gt``.
-    """
-    cost = cost_function(match_cost)
-    frames = np.unique(pred.frames)
-    pred_frames = pred.split(frames)
-    matcher = GreedyMatcher(
-        [cost(p, g) for p, g in zip(pred_frames, gt.split(frames), strict=True)],
-        [cost(p, i) for p, i in zip(pred_frames, ignored.split(frames), strict=True)],
-        pred.scores,
-    )
-    # The matcher numbers the ground truth boxes of the frames with predictions only
-    gt_positions = np.flatnonzero(np.isin(gt.frames, frames))
-    outcomes = []
-    for threshold in thresholds:
-        match = matcher.match(threshold)
-        pred_status = np.full(len(match.is_tp), _STATUS_CODE[MatchStatus.FALSE_POSITIVE])
-        pred_status[match.ignored] = _STATUS_CODE[MatchStatus.IGNORED]
-        pred_status[match.is_tp] = _STATUS_CODE[MatchStatus.TRUE_POSITIVE]
-        pred_match = np.full(len(match.is_tp), -1, dtype=np.int64)
-        pred_match[match.is_tp] = gt_positions[match.matched_gt_index[match.is_tp]]
-        gt_match = np.full(len(gt.frames), -1, dtype=np.int64)
-        gt_match[pred_match[match.is_tp]] = np.flatnonzero(match.is_tp)
-        gt_status = np.where(
-            gt_match >= 0,
-            _STATUS_CODE[MatchStatus.MATCHED],
-            _STATUS_CODE[MatchStatus.FALSE_NEGATIVE],
-        )
-        outcomes.append(BoxMatches(pred_status, pred_match, gt_status, gt_match))
-    return outcomes
-
-
-def write_box_matches(
-    writer: ResultWriter,
-    frames: FrameLog,
-    bucket: MatchBucket,
-    samples: Sequence[Detection3DSample],
-    class_names: tuple[str, ...] | None,
-    thresholds: Sequence[float],
-    match_cost: MatchCost,
-) -> None:
-    """Match the samples of one bucket and write a row for every box.
-
-    Args:
-        writer: Writer of the result files of this rank.
-        frames: Frames this rank evaluated.
-        bucket: Suite, slice and range window of the samples.
-        samples: The boxes of the bucket, with their ids.
-        class_names: Class names in label order, ``None`` for a suite without names.
-        thresholds: Match thresholds the metrics of the bucket read.
-        match_cost: Cost the matching pairs boxes by.
-    """
-    if not samples:
-        return
-    pred = _FlatBoxes.from_columns(
-        [sample.pred_boxes for sample in samples],
-        [sample.pred_labels for sample in samples],
-        ids=[sample.pred_ids for sample in samples],
-        scores=[sample.pred_scores for sample in samples],
-    )
-    gt = _FlatBoxes.from_columns(
-        [sample.gt_boxes for sample in samples],
-        [sample.gt_labels for sample in samples],
-        ids=[sample.gt_ids for sample in samples],
-    )
-    ignored = _FlatBoxes.from_columns(
-        [sample.ignored_gt_boxes for sample in samples],
-        [sample.ignored_gt_labels for sample in samples],
-    )
-    frame_ids = np.array([sample.frame_id for sample in samples], dtype=np.int64)
-    # A label outside the class names gets rows too, the box totals count it
-    for label in np.union1d(pred.labels, gt.labels).tolist():
-        label_pred = pred.select(pred.labels == label)
-        label_gt = gt.select(gt.labels == label)
-        outcomes = match_boxes(
-            label_pred, label_gt, ignored.select(ignored.labels == label), thresholds, match_cost
-        )
-        is_named = class_names is not None and 0 <= label < len(class_names)
-        num_pred, num_gt = len(label_pred.frames), len(label_gt.frames)
-        num_rows = num_pred + num_gt
-        is_pred = np.arange(num_rows) < num_pred
-        box_ids = np.concatenate([label_pred.ids, label_gt.ids])
-        row_frames = frame_ids[np.concatenate([label_pred.frames, label_gt.frames])]
-        columns = {
-            **frames.columns_of(row_frames.tolist()),
-            "suite": _constant(bucket.suite, num_rows),
-            "slice": _constant(bucket.slice_name, num_rows),
-            "window": _constant(bucket.window, num_rows),
-            "label": pa.array(np.full(num_rows, label, dtype=np.int32)),
-            "class_name": _constant(
-                label_metric_name(label, class_names if is_named else None), num_rows
+        Returns:
+            The columns by name.
+        """
+        pred_hit, gt_hit = self.pred_match >= 0, self.gt_match >= 0
+        matched_ids = np.zeros(len(pred_hit) + len(gt_hit), dtype=np.int64)
+        matched_ids[: len(pred_hit)][pred_hit] = gt.ids[self.pred_match[pred_hit]]
+        matched_ids[len(pred_hit) :][gt_hit] = pred.ids[self.gt_match[gt_hit]]
+        matched_scores = np.zeros(len(matched_ids), dtype=np.float32)
+        matched_scores[len(pred_hit) :][gt_hit] = pred.scores[self.gt_match[gt_hit]]
+        return {
+            status_column(threshold): _coded(
+                np.concatenate([self.pred_status, self.gt_status]), _STATUSES
             ),
-            "kind": _coded(np.where(is_pred, 0, 1), _KINDS),
-            "pred_id": pa.array(box_ids, pa.int32(), mask=~is_pred),
-            "gt_id": pa.array(box_ids, pa.int32(), mask=is_pred),
-            "score": pa.array(
-                np.concatenate([label_pred.scores, label_gt.scores]), pa.float32(), mask=~is_pred
+            matched_id_column(threshold): pa.array(
+                matched_ids, pa.int32(), mask=~np.concatenate([pred_hit, gt_hit])
+            ),
+            matched_score_column(threshold): pa.array(
+                matched_scores,
+                pa.float32(),
+                mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
             ),
         }
-        for threshold, outcome in zip(thresholds, outcomes, strict=True):
-            columns |= _match_columns(threshold, outcome, label_pred, label_gt)
-        writer.write(ResultTable.DETECTION_MATCHES, columns)
 
 
-def _match_columns(
-    threshold: float, outcome: BoxMatches, pred: _FlatBoxes, gt: _FlatBoxes
-) -> dict[str, pa.Array]:
-    """The match columns of one threshold, the predictions first."""
-    pred_hit, gt_hit = outcome.pred_match >= 0, outcome.gt_match >= 0
-    matched_ids = np.zeros(len(pred_hit) + len(gt_hit), dtype=np.int64)
-    matched_ids[: len(pred_hit)][pred_hit] = gt.ids[outcome.pred_match[pred_hit]]
-    matched_ids[len(pred_hit) :][gt_hit] = pred.ids[outcome.gt_match[gt_hit]]
-    matched_scores = np.zeros(len(matched_ids), dtype=np.float32)
-    matched_scores[len(pred_hit) :][gt_hit] = pred.scores[outcome.gt_match[gt_hit]]
-    return {
-        status_column(threshold): _coded(
-            np.concatenate([outcome.pred_status, outcome.gt_status]), _STATUSES
-        ),
-        matched_id_column(threshold): pa.array(
-            matched_ids, pa.int32(), mask=~np.concatenate([pred_hit, gt_hit])
-        ),
-        matched_score_column(threshold): pa.array(
-            matched_scores,
-            pa.float32(),
-            mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
-        ),
-    }
+class BoxMatchWriter:
+    """Matches the boxes of this rank and writes them to ``detection_matches``."""
+
+    def __init__(
+        self,
+        writer: ResultWriter,
+        frames: FrameLog,
+        class_names: tuple[str, ...] | None,
+        match_cost: MatchCost,
+    ) -> None:
+        """Keep what the buckets of a suite share.
+
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+            class_names: Class names in label order, ``None`` for a suite without names.
+            match_cost: Cost the matching pairs boxes by.
+        """
+        self._writer = writer
+        self._frames = frames
+        self._class_names = class_names
+        self._match_cost = match_cost
+
+    def write(
+        self,
+        bucket: MatchBucket,
+        samples: Sequence[Detection3DSample],
+        thresholds: Sequence[float],
+    ) -> None:
+        """Match the samples of one bucket and write a row for every box.
+
+        Args:
+            bucket: Suite, slice and range window of the samples.
+            samples: The boxes of the bucket, with their ids.
+            thresholds: Match thresholds the metrics of the bucket read.
+        """
+        if not samples:
+            return
+        pred = _FlatBoxes.from_columns(
+            [sample.pred_boxes for sample in samples],
+            [sample.pred_labels for sample in samples],
+            ids=[sample.pred_ids for sample in samples],
+            scores=[sample.pred_scores for sample in samples],
+        )
+        gt = _FlatBoxes.from_columns(
+            [sample.gt_boxes for sample in samples],
+            [sample.gt_labels for sample in samples],
+            ids=[sample.gt_ids for sample in samples],
+        )
+        ignored = _FlatBoxes.from_columns(
+            [sample.ignored_gt_boxes for sample in samples],
+            [sample.ignored_gt_labels for sample in samples],
+        )
+        frame_ids = np.array([sample.frame_id for sample in samples], dtype=np.int64)
+        # A label outside the class names gets rows too, the box totals count it
+        for label in np.union1d(pred.labels, gt.labels).tolist():
+            label_pred = pred.select(pred.labels == label)
+            label_gt = gt.select(gt.labels == label)
+            outcomes = self._match(
+                label_pred, label_gt, ignored.select(ignored.labels == label), thresholds
+            )
+            is_named = self._class_names is not None and 0 <= label < len(self._class_names)
+            num_pred, num_gt = len(label_pred.frames), len(label_gt.frames)
+            num_rows = num_pred + num_gt
+            is_pred = np.arange(num_rows) < num_pred
+            box_ids = np.concatenate([label_pred.ids, label_gt.ids])
+            row_frames = frame_ids[np.concatenate([label_pred.frames, label_gt.frames])]
+            columns = {
+                **self._frames.columns_of(row_frames.tolist()),
+                "suite": _constant(bucket.suite, num_rows),
+                "slice": _constant(bucket.slice_name, num_rows),
+                "window": _constant(bucket.window, num_rows),
+                "label": pa.array(np.full(num_rows, label, dtype=np.int32)),
+                "class_name": _constant(
+                    label_metric_name(label, self._class_names if is_named else None), num_rows
+                ),
+                "kind": _coded(np.where(is_pred, 0, 1), _KINDS),
+                "pred_id": pa.array(box_ids, pa.int32(), mask=~is_pred),
+                "gt_id": pa.array(box_ids, pa.int32(), mask=is_pred),
+                "score": pa.array(
+                    np.concatenate([label_pred.scores, label_gt.scores]),
+                    pa.float32(),
+                    mask=~is_pred,
+                ),
+            }
+            for threshold, outcome in zip(thresholds, outcomes, strict=True):
+                columns |= outcome.columns(threshold, label_pred, label_gt)
+            self._writer.write(ResultTable.DETECTION_MATCHES, columns)
+
+    def _match(
+        self,
+        pred: _FlatBoxes,
+        gt: _FlatBoxes,
+        ignored: _FlatBoxes,
+        thresholds: Sequence[float],
+    ) -> Sequence[BoxMatches]:
+        """Match the predictions of one class with its ground truth, every frame on its own.
+
+        The matching is the one of :class:`~autoware_ml.metrics.detection3d.matching.PreparedLabel`.
+        No pair crosses a frame, so the frames of a rank match alike whatever the other ranks hold.
+
+        Args:
+            pred: Predictions of the class.
+            gt: Counted ground truth boxes of the class.
+            ignored: Ground truth boxes of the class the suite ignores.
+            thresholds: Match thresholds in meters.
+
+        Returns:
+            The outcome per threshold, boxes referred to by their position in ``pred`` and ``gt``.
+        """
+        cost = cost_function(self._match_cost)
+        frames = np.unique(pred.frames)
+        pred_frames = pred.split(frames)
+        matcher = GreedyMatcher(
+            [cost(p, g) for p, g in zip(pred_frames, gt.split(frames), strict=True)],
+            [cost(p, i) for p, i in zip(pred_frames, ignored.split(frames), strict=True)],
+            pred.scores,
+        )
+        # The matcher numbers the ground truth boxes of the frames with predictions only
+        gt_positions = np.flatnonzero(np.isin(gt.frames, frames))
+        outcomes = []
+        for threshold in thresholds:
+            match = matcher.match(threshold)
+            pred_status = np.full(len(match.is_tp), _STATUS_CODE[MatchStatus.FALSE_POSITIVE])
+            pred_status[match.ignored] = _STATUS_CODE[MatchStatus.IGNORED]
+            pred_status[match.is_tp] = _STATUS_CODE[MatchStatus.TRUE_POSITIVE]
+            pred_match = np.full(len(match.is_tp), -1, dtype=np.int64)
+            pred_match[match.is_tp] = gt_positions[match.matched_gt_index[match.is_tp]]
+            gt_match = np.full(len(gt.frames), -1, dtype=np.int64)
+            gt_match[pred_match[match.is_tp]] = np.flatnonzero(match.is_tp)
+            gt_status = np.where(
+                gt_match >= 0,
+                _STATUS_CODE[MatchStatus.MATCHED],
+                _STATUS_CODE[MatchStatus.FALSE_NEGATIVE],
+            )
+            outcomes.append(BoxMatches(pred_status, pred_match, gt_status, gt_match))
+        return outcomes
 
 
 def _coded(codes: np.ndarray, values: Sequence[BoxKind | MatchStatus]) -> pa.Array:

@@ -32,83 +32,90 @@ _BOX_COLUMNS = ("x", "y", "z", "length", "width", "height", "yaw")
 _VELOCITY_COLUMNS = ("vx", "vy")
 
 
-def append_box_tables(
-    writer: ResultWriter,
-    frames: Sequence[tuple[FrameRecord, Detection3DEvalFrame]],
-    class_names: tuple[str, ...] | None,
-) -> None:
-    """Write every box of some frames, before any filter of a suite.
+class BoxTableWriter:
+    """Writes the boxes of this rank to ``bbox_predictions`` and ``bbox_gt``."""
 
-    Args:
-        writer: Writer of the result files of this rank.
-        frames: The frames with their records.
-        class_names: Class names in label order, ``None`` for a suite without names.
-    """
-    if not frames:
-        return
-    info = FrameColumns([record for record, _ in frames])
-    evaluated = [frame for _, frame in frames]
-    writer.append(
-        ResultTable.BBOX_PREDICTIONS,
-        {
-            **_box_columns(
-                info,
-                "pred_id",
-                [frame.predictions.bboxes_3d for frame in evaluated],
-                [frame.predictions.labels_3d for frame in evaluated],
-                class_names,
-            ),
-            "score": pa.array(
-                _join([frame.predictions.scores_3d for frame in evaluated]).astype(np.float32)
-            ),
-        },
-    )
-    columns = _box_columns(
-        info,
-        "gt_id",
-        [frame.gt_boxes for frame in evaluated],
-        [frame.gt_labels for frame in evaluated],
-        class_names,
-    )
-    for name, values in (
-        ("num_points", [frame.gt_num_points for frame in evaluated]),
-        ("instance_id", [frame.gt_instance_ids for frame in evaluated]),
-    ):
-        if all(value is not None for value in values):
-            columns[name] = pa.array(_join(values))
-    writer.append(ResultTable.BBOX_GT, columns)
+    def __init__(self, writer: ResultWriter, class_names: tuple[str, ...] | None) -> None:
+        """Keep what every batch shares.
 
+        Args:
+            writer: Writer of the result files of this rank.
+            class_names: Class names in label order, ``None`` for a suite without names.
+        """
+        self._writer = writer
+        self._class_names = class_names
 
-def _join(tensors: Sequence[torch.Tensor]) -> np.ndarray:
-    return torch.cat([tensor.detach() for tensor in tensors]).cpu().numpy()
+    def append(self, frames: Sequence[tuple[FrameRecord, Detection3DEvalFrame]]) -> None:
+        """Write every box of some frames, before any filter of a suite.
 
-
-def _box_columns(
-    info: FrameColumns,
-    id_column: str,
-    boxes: Sequence[Float32[torch.Tensor, "num_boxes num_box_params"]],
-    labels: Sequence[torch.Tensor],
-    class_names: tuple[str, ...] | None,
-) -> dict[str, pa.Array]:
-    """The columns both tables share."""
-    counts = [len(frame_boxes) for frame_boxes in boxes]
-    rows = _join(boxes)
-    label_ids = _join(labels)
-    names = _BOX_COLUMNS
-    if rows.shape[1] >= len(_BOX_COLUMNS) + len(_VELOCITY_COLUMNS):
-        names += _VELOCITY_COLUMNS
-    columns = {
-        **info.take(np.repeat(np.arange(len(boxes)), counts)),
-        id_column: pa.array(
-            np.concatenate([np.arange(count, dtype=np.int32) for count in counts]), pa.int32()
-        ),
-        "label": pa.array(label_ids, pa.int32()),
-        **{name: pa.array(rows[:, index]) for index, name in enumerate(names)},
-    }
-    if class_names is not None:
-        # A predicted label outside the classes has no name
-        outside = (label_ids < 0) | (label_ids >= len(class_names))
-        columns["class_name"] = pa.DictionaryArray.from_arrays(
-            pa.array(label_ids, pa.int32(), mask=outside), pa.array(class_names, pa.string())
+        Args:
+            frames: The frames with their records.
+        """
+        if not frames:
+            return
+        info = FrameColumns([record for record, _ in frames])
+        evaluated = [frame for _, frame in frames]
+        self._writer.append(
+            ResultTable.BBOX_PREDICTIONS,
+            {
+                **self._box_columns(
+                    info,
+                    "pred_id",
+                    [frame.predictions.bboxes_3d for frame in evaluated],
+                    [frame.predictions.labels_3d for frame in evaluated],
+                ),
+                "score": pa.array(
+                    self._join([frame.predictions.scores_3d for frame in evaluated]).astype(
+                        np.float32
+                    )
+                ),
+            },
         )
-    return columns
+        columns = self._box_columns(
+            info,
+            "gt_id",
+            [frame.gt_boxes for frame in evaluated],
+            [frame.gt_labels for frame in evaluated],
+        )
+        for name, values in (
+            ("num_points", [frame.gt_num_points for frame in evaluated]),
+            ("instance_id", [frame.gt_instance_ids for frame in evaluated]),
+        ):
+            if all(value is not None for value in values):
+                columns[name] = pa.array(self._join(values))
+        self._writer.append(ResultTable.BBOX_GT, columns)
+
+    @staticmethod
+    def _join(tensors: Sequence[torch.Tensor]) -> np.ndarray:
+        return torch.cat([tensor.detach() for tensor in tensors]).cpu().numpy()
+
+    def _box_columns(
+        self,
+        info: FrameColumns,
+        id_column: str,
+        boxes: Sequence[Float32[torch.Tensor, "num_boxes num_box_params"]],
+        labels: Sequence[torch.Tensor],
+    ) -> dict[str, pa.Array]:
+        """The columns both tables share."""
+        counts = [len(frame_boxes) for frame_boxes in boxes]
+        rows = self._join(boxes)
+        label_ids = self._join(labels)
+        names = _BOX_COLUMNS
+        if rows.shape[1] >= len(_BOX_COLUMNS) + len(_VELOCITY_COLUMNS):
+            names += _VELOCITY_COLUMNS
+        columns = {
+            **info.take(np.repeat(np.arange(len(boxes)), counts)),
+            id_column: pa.array(
+                np.concatenate([np.arange(count, dtype=np.int32) for count in counts]), pa.int32()
+            ),
+            "label": pa.array(label_ids, pa.int32()),
+            **{name: pa.array(rows[:, index]) for index, name in enumerate(names)},
+        }
+        if self._class_names is not None:
+            # A predicted label outside the classes has no name
+            outside = (label_ids < 0) | (label_ids >= len(self._class_names))
+            columns["class_name"] = pa.DictionaryArray.from_arrays(
+                pa.array(label_ids, pa.int32(), mask=outside),
+                pa.array(self._class_names, pa.string()),
+            )
+        return columns
