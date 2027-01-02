@@ -300,8 +300,10 @@ class Metric(ABC, Generic[StateT]):
     metric's values do not depend on the radial window (a frame count, say), so
     the suite reports it once per filter slice instead of once per range.
     ``reads_stored_results`` declares that the metric reads only what the result
-    files of the ranks hold, so its suite needs no gather. ``match_thresholds``
-    are the thresholds whose matches such a metric reads.
+    files of the ranks hold, so its suite needs no gather. Such a metric names
+    what it reads: ``match_thresholds`` the thresholds it reads the matches at,
+    ``error_thresholds`` the ones it also reads the errors of the matches at, and
+    ``class_agnostic_thresholds`` the ones of the matching that ignores classes.
     """
 
     needs_ttc: bool = False
@@ -310,6 +312,8 @@ class Metric(ABC, Generic[StateT]):
     range_invariant: bool = False
     reads_stored_results: bool = False
     match_thresholds: Sequence[float] = ()
+    error_thresholds: Sequence[float] = ()
+    class_agnostic_thresholds: Sequence[float] = ()
 
     def __init__(
         self,

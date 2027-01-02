@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from autoware_ml.metrics.base import EvalStage, Metric
 from autoware_ml.metrics.detection3d.matching import (
-    Detection3DState,
+    DetectionResults,
     mean_tp_errors,
     mean_valid,
     nds,
@@ -32,11 +32,13 @@ from autoware_ml.metrics.detection3d.structures import (
 from autoware_ml.metrics.report import MetricReport
 
 
-class Nds(Metric[Detection3DState]):
+class Nds(Metric[DetectionResults]):
     """Combines mean AP (and mean APH) with the TP errors at a recall target into
     the NDS-style summary scores. Self-contained: it computes its own matching and
     errors rather than reading other metrics' outputs.
     """
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -63,6 +65,7 @@ class Nds(Metric[Detection3DState]):
         self.thresholds = tuple(float(threshold) for threshold in thresholds)
         if not self.thresholds:
             raise ValueError("thresholds must not be empty.")
+        self.error_thresholds = self.thresholds
         # nuScenes computes the TP errors at dist_th_tp only. Averaging them over
         # all four match thresholds would weight easy classes 4x against hard ones.
         self.tp_threshold = float(tp_threshold)
@@ -72,7 +75,7 @@ class Nds(Metric[Detection3DState]):
                 "the aggregate operating point must be an explicitly configured threshold."
             )
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Compute NDS-style summary scores from detection match curves.
 
         Args:

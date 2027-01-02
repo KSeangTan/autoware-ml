@@ -106,6 +106,7 @@ class FrameLog:
         self._records: list[FrameRecord] = []
         self._stream_ids = StreamIds() if is_streaming else None
         self._covered_slices: dict[int, list[str]] = {}
+        self._ttc_suites: dict[int, list[str]] = {}
         self._positions: dict[int, int] = {}
         self._columns: FrameColumns | None = None
 
@@ -164,6 +165,16 @@ class FrameLog:
         for frame_id in frame_ids:
             self._covered_slices.setdefault(frame_id, []).append(covered_slice)
 
+    def cover_ttc(self, suite: str, frame_ids: Sequence[int]) -> None:
+        """Note the frames the collision provider of a suite covers.
+
+        Args:
+            suite: Log prefix of the suite.
+            frame_ids: Frames whose scene has a map.
+        """
+        for frame_id in frame_ids:
+            self._ttc_suites.setdefault(frame_id, []).append(suite)
+
     def columns_of(self, frame_ids: Sequence[int]) -> dict[str, pa.Array]:
         """The frame columns of rows that name their frame by its id.
 
@@ -199,6 +210,10 @@ class FrameLog:
                 "num_gt": pa.array(columns["num_gt"], pa.int32()),
                 "covered_slices": pa.array(
                     [self._covered_slices.get(record.frame_id, []) for record in self._records],
+                    pa.list_(name),
+                ),
+                "ttc_suites": pa.array(
+                    [self._ttc_suites.get(record.frame_id, []) for record in self._records],
                     pa.list_(name),
                 ),
                 "ego_pose": pa.array(columns["ego_pose"], pa.list_(pa.float32())),

@@ -50,8 +50,9 @@ flowchart TD
   false positive and the truck a miss. Every prediction takes part, whatever its score, and the
   curve keeps the score order, so one match serves every score of the precision and recall curve.
 - **Class agnostic** - A prediction claims a box of any class. `ConfusionMatrix` reads the two
-  labels of every pair, `CriticalFPFN` counts the boxes left without a pair. Both count at a
-  score, so they match the predictions from that score on.
+  labels of every pair, `CriticalFPFN` counts the boxes left without a pair. Both count
+  from a score on. The predictions claim in score order, so the ones below that score change
+  nothing above it and one match serves every score.
 - **Ignored boxes** - In every path a prediction left without a counted box claims an ignored
   box the same way and leaves the evaluation, see
   [Boxes below the point filter](#boxes-below-the-point-filter).

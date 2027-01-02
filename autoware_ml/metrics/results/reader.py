@@ -25,6 +25,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
+from jaxtyping import Bool
 
 from autoware_ml.metrics.results.schemas import FORMAT_VERSION, RankMarker, ResultTable
 from autoware_ml.metrics.base import EvalStage
@@ -170,21 +171,26 @@ class ResultReader:
         """The evaluated frames, every frame once."""
         return self._frames
 
-    def num_scored_frames(self, covered_slice: str | None = None) -> int:
+    def num_scored_frames(
+        self, covered_slice: str | None = None, ttc_suite: str | None = None
+    ) -> int:
         """Number of frames the metrics count.
 
         Args:
             covered_slice: Filtered slice, as ``<suite>/<slice>``, that has to cover the frame.
                 ``None`` counts the whole scene.
+            ttc_suite: Suite whose collision provider has to cover the frame, ``None`` for any
+                frame.
 
         Returns:
             The number of frames.
         """
-        scored = self._frames.filter(self._frames["scored"])
-        if covered_slice is None:
-            return scored.num_rows
-        covered = pc.list_flatten(scored["covered_slices"])
-        return int(pc.sum(pc.equal(covered, covered_slice)).as_py() or 0)
+        counted = self._frames["scored"].to_numpy().astype(bool)
+        if covered_slice is not None:
+            counted = counted & _lists_with(self._frames["covered_slices"], covered_slice)
+        if ttc_suite is not None:
+            counted = counted & _lists_with(self._frames["ttc_suites"], ttc_suite)
+        return int(counted.sum())
 
     def labels(self, bucket: MatchBucket) -> Sequence[int]:
         """Classes with a box in a bucket.
@@ -226,6 +232,11 @@ class ResultReader:
         """Close the files."""
         for file in self._match_files:
             file.close()
+
+
+def _lists_with(column: pa.ChunkedArray, value: str) -> Bool[np.ndarray, " num_rows"]:
+    """Which lists of a column hold a value."""
+    return np.array([value in values for values in column.to_pylist()], dtype=bool)
 
 
 _GROUP_COLUMNS = ("suite", "slice", "window", "label")

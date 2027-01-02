@@ -21,18 +21,21 @@ Every rank writes one Parquet file per table, ``<table>_<split>_rank_<n>.parquet
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable
+from dataclasses import dataclass
 from enum import Enum
+from typing import Self
 
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
 from autoware_ml.metrics.detection3d.naming import threshold_token
-from autoware_ml.metrics.base import EvalStage
+from autoware_ml.metrics.detection3d.structures import MatchErrors
+from autoware_ml.metrics.base import EvalStage, Metric
 
 # Raised whenever a column is added, removed or changes its meaning. The reader refuses files of
 # another version.
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 _NAME = pa.dictionary(pa.int32(), pa.string())
 
@@ -135,6 +138,45 @@ class RankMarker(BaseModel):
         return f"rank_{rank}.json"
 
 
+@dataclass(frozen=True)
+class MatchLayout:
+    """Which match columns ``detection_matches`` holds.
+
+    Attributes:
+        thresholds: Thresholds of the matching within the classes, ascending.
+        error_thresholds: Thresholds the errors of the matches are held at, some of
+            ``thresholds``.
+        class_agnostic_thresholds: Thresholds of the matching that ignores the classes, ascending.
+        ttc: Whether the time-to-collision of every box is held.
+    """
+
+    thresholds: tuple[float, ...] = ()
+    error_thresholds: tuple[float, ...] = ()
+    class_agnostic_thresholds: tuple[float, ...] = ()
+    ttc: bool = False
+
+    @classmethod
+    def of_metrics(cls, metrics: Iterable[Metric]) -> Self:
+        """The columns some metrics read.
+
+        Args:
+            metrics: The metrics.
+
+        Returns:
+            The layout.
+        """
+        metrics = tuple(metrics)
+        errors = {t for metric in metrics for t in metric.error_thresholds}
+        return cls(
+            thresholds=tuple(sorted(errors.union(*(m.match_thresholds for m in metrics)))),
+            error_thresholds=tuple(sorted(errors)),
+            class_agnostic_thresholds=tuple(
+                sorted({t for metric in metrics for t in metric.class_agnostic_thresholds})
+            ),
+            ttc=any(metric.needs_ttc for metric in metrics),
+        )
+
+
 def status_column(threshold: float) -> str:
     """Column of the match status at a threshold, e.g. ``status_0p5m``.
 
@@ -171,12 +213,57 @@ def matched_score_column(threshold: float) -> str:
     return f"matched_score_{threshold_token(threshold)}"
 
 
-def table_schema(table: ResultTable, match_thresholds: Sequence[float]) -> pa.Schema:
+def error_column(error: str, threshold: float) -> str:
+    """Column of one error of the matches at a threshold, e.g. ``translation_error_2m``.
+
+    Args:
+        error: Name of the error, a field of :class:`MatchErrors`.
+        threshold: Match threshold in meters.
+
+    Returns:
+        The column name.
+    """
+    return f"{error}_{threshold_token(threshold)}"
+
+
+def class_agnostic_column(column: str) -> str:
+    """Column of the matching that ignores the classes, e.g. ``class_agnostic_status_2m``.
+
+    Args:
+        column: The column of the matching within the classes.
+
+    Returns:
+        The column name.
+    """
+    return f"class_agnostic_{column}"
+
+
+def matched_label_column(threshold: float) -> str:
+    """Column of the class of the box on the other side of a class-agnostic match.
+
+    Args:
+        threshold: Match threshold in meters.
+
+    Returns:
+        The column name.
+    """
+    return class_agnostic_column(f"matched_label_{threshold_token(threshold)}")
+
+
+def _match_fields(threshold: float) -> tuple[pa.Field, ...]:
+    return (
+        pa.field(status_column(threshold), _NAME),
+        pa.field(matched_id_column(threshold), pa.int32()),
+        pa.field(matched_score_column(threshold), pa.float32()),
+    )
+
+
+def table_schema(table: ResultTable, match_layout: MatchLayout) -> pa.Schema:
     """Columns of one table.
 
     Args:
         table: The table.
-        match_thresholds: Thresholds ``detection_matches`` holds the match columns of.
+        match_layout: Match columns of ``detection_matches``.
 
     Returns:
         The Arrow schema.
@@ -189,6 +276,8 @@ def table_schema(table: ResultTable, match_thresholds: Sequence[float]) -> pa.Sc
             pa.field("num_gt", pa.int32(), nullable=False),
             # Filtered slices that cover the frame, as "<suite>/<slice>"
             pa.field("covered_slices", pa.list_(pa.string()), nullable=False),
+            # Suites whose collision provider has a map of the scene
+            pa.field("ttc_suites", pa.list_(pa.string()), nullable=False),
             # Row-major 4x4 pose of the frame in the map. Not a fixed-size list, Parquet cannot read
             # one back that holds nulls.
             pa.field("ego_pose", pa.list_(pa.float32())),
@@ -207,13 +296,22 @@ def table_schema(table: ResultTable, match_thresholds: Sequence[float]) -> pa.Sc
             pa.field("pred_id", pa.int32()),
             pa.field("gt_id", pa.int32()),
             pa.field("score", pa.float32()),
+            # Time-to-collision to ego in seconds, infinite for a box that cannot be reached and
+            # NaN for a prediction no metric reads it of
+            *((pa.field("ttc", pa.float32()),) if match_layout.ttc else ()),
+            *(field for t in match_layout.thresholds for field in _match_fields(t)),
+            # In double precision, the metrics average them
+            *(
+                pa.field(error_column(error, threshold), pa.float64())
+                for threshold in match_layout.error_thresholds
+                for error in MatchErrors._fields
+            ),
             *(
                 field
-                for threshold in match_thresholds
+                for threshold in match_layout.class_agnostic_thresholds
                 for field in (
-                    pa.field(status_column(threshold), _NAME),
-                    pa.field(matched_id_column(threshold), pa.int32()),
-                    pa.field(matched_score_column(threshold), pa.float32()),
+                    *(f.with_name(class_agnostic_column(f.name)) for f in _match_fields(threshold)),
+                    pa.field(matched_label_column(threshold), pa.int32()),
                 )
             ),
         )

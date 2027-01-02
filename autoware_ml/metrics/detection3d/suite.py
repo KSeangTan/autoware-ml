@@ -59,6 +59,7 @@ from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
+from autoware_ml.metrics.results.schemas import MatchLayout
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
@@ -212,6 +213,15 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
         """
+        if self.collision is not None:
+            frames.cover_ttc(
+                self.prefix,
+                [
+                    frame_id
+                    for frame_id, covered in zip(self._frame_ids, self.ttc_covered, strict=True)
+                    if bool(covered)
+                ],
+            )
         match_writer = BoxMatchWriter(writer, frames, self._report_names, self.match_cost)
         for metric_filter, components in self._filter_groups(self.active_components()):
             samples = self._collect_samples(metric_filter, with_ids=True)
@@ -222,12 +232,12 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 )
             if all(component.range_invariant for component in components):
                 continue
-            thresholds = sorted({t for c in components for t in c.match_thresholds})
+            layout = MatchLayout.of_metrics(components)
             for metric_range, suffix in self._stage_windows():
                 match_writer.write(
                     MatchBucket(self.prefix, metric_filter.name, suffix),
                     samples if metric_range is None else clip_to_range(samples, metric_range),
-                    thresholds,
+                    layout,
                 )
 
     def finalize(self, reader: ResultReader) -> MetricReport:
@@ -245,6 +255,10 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 self._log_filter_coverage(
                     metric_filter, reader.num_scored_frames(key), reader.num_scored_frames()
                 )
+        if self.collision is not None:
+            self._log_ttc_coverage(
+                reader.num_scored_frames(ttc_suite=self.prefix), reader.num_scored_frames()
+            )
         return self._compute_report(
             self.active_components(),
             lambda metric_range, metric_filter: StoredDetectionResults(
@@ -256,6 +270,7 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 ),
                 self.covered_slice_key(metric_filter.name) if metric_filter.name else None,
                 self._report_names,
+                self.match_cost,
             ),
         )
 
@@ -270,21 +285,25 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         Returns:
             The suite's report.
         """
-        self._log_ttc_coverage()
+        if self.collision is not None:
+            self._log_ttc_coverage(
+                int(self.ttc_frames_covered.item()), int(self.ttc_frames_seen.item())
+            )
         return super().compute()
 
-    def _log_ttc_coverage(self) -> None:
+    @staticmethod
+    def _log_ttc_coverage(covered: int, seen: int) -> None:
         """Log how many frames the collision provider covered (map + ego pose).
 
         Uncovered frames are excluded from the criticality metrics' denominators
         (the whole-scene metrics keep them), so a partial-map dataset is never
         silently deflated.
+
+        Args:
+            covered: Scored frames whose scene has a map.
+            seen: Scored frames.
         """
-        if self.collision is None or not rank_zero():
-            return
-        seen = int(self.ttc_frames_seen.item())
-        covered = int(self.ttc_frames_covered.item())
-        if not seen:
+        if not seen or not rank_zero():
             return
         if covered < seen:
             logger.warning(
