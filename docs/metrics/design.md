@@ -525,7 +525,9 @@ class FarErrorRate(PointMetric[FarErrorStats]):
         return report
 ```
 
-`count` also runs on a frame without a point, which gives the sums of an empty slice.
+`count` also runs on a frame without a point, which gives the sums of an empty slice. It can run in
+a worker process on a copy of the metric, so the metric has to be picklable and must not keep
+anything from one frame to the next.
 
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
 new metric family that needs new state is a new suite, see [Class structure](#class-structure).

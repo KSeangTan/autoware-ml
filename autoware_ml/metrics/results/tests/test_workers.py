@@ -88,6 +88,36 @@ class TestEvaluationWorkers(unittest.TestCase):
                 self.assertLess(taken - num_results, 4)
         self.assertEqual(taken, 20)
 
+    def test_submitted_tasks_are_collected_in_order(self) -> None:
+        """
+        Input: 20 tasks submitted one by one, without workers and with two.
+        Expected: the results come in the order of the tasks, no more than four tasks are under way,
+            and none is after the wait.
+        """
+        for num_workers in (0, 2):
+            with self.subTest(num_workers=num_workers), EvaluationWorkers(num_workers) as workers:
+                squares: list[int] = []
+                for value in range(20):
+                    workers.submit(_Square(value), lambda result: squares.append(result[0]))
+                    self.assertLess(value + 1 - len(squares), 4)
+                workers.wait()
+                self.assertEqual(squares, [value**2 for value in range(20)])
+
+    def test_the_error_of_a_submitted_task_is_raised(self) -> None:
+        """
+        Input: a submitted task that fails, and one whose process dies.
+        Expected: the wait raises the error, and names the setting for the dead process.
+        """
+        cases = (
+            (_Fail(), ValueError, "carry no labels"),
+            (_Die(), RuntimeError, "num_eval_workers"),
+        )
+        for task, error, message in cases:
+            with self.subTest(task=task), EvaluationWorkers(2) as workers:
+                workers.submit(task, self.fail)
+                with self.assertRaisesRegex(error, message):
+                    workers.wait()
+
     def test_the_error_of_a_task_is_raised(self) -> None:
         """
         Input: a task that fails between others.

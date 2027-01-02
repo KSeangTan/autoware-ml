@@ -29,12 +29,14 @@ A grouped view folds the labels onto the behaviour taxonomy and reads its own un
 reduced from the group-marginalized distribution, under a ``grouped/`` key prefix.
 
 The metrics search neighbours in every frame, which makes them slow, so configs run them at test.
+The worker processes of the evaluation can count the frames, several at a time.
 Validation uses the confusion suite.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import copy
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -66,7 +68,13 @@ from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
-from autoware_ml.metrics.segmentation3d.point_results import PointResults, PointTotals
+from autoware_ml.metrics.segmentation3d.point_count import PointCountTask, PointSelection
+from autoware_ml.metrics.segmentation3d.point_results import (
+    PointMetric,
+    PointResults,
+    PointStats,
+    PointTotals,
+)
 from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
 from autoware_ml.metrics.segmentation3d.schemas import SegmentationStatsTable
 from autoware_ml.metrics.segmentation3d.stored_results import StoredPointResults, StoredPointStats
@@ -189,11 +197,23 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
         self._register_component_filters()
         # Sums over the frames of this rank. The ranks exchange them through the result files.
         self._totals: dict[_Bucket, PointTotals] = {}
+        self._count_metrics: Mapping[_Bucket, Mapping[str, PointMetric]] = {}
+        self._workers = EvaluationWorkers(0)
 
     def reset(self) -> None:
-        """Clear the sums."""
+        """Clear the sums, and count in this process until an evaluation brings its workers."""
         super().reset()
         self._totals = {}
+        self._count_metrics = {}
+        self._workers = EvaluationWorkers(0)
+
+    def use_workers(self, workers: EvaluationWorkers) -> None:
+        """Count the points in the workers of an evaluation.
+
+        Args:
+            workers: The workers.
+        """
+        self._workers = workers
 
     def _filterable_components(self) -> list[Metric[PointResults]]:
         """Both views' components: the grouped ones read the same masks."""
@@ -339,6 +359,7 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
         """
         if not self._totals:
             self._totals = self._new_totals()
+            self._count_metrics = self._metrics_without_filter()
         for frame in self._scored_frames(eval_output):
             points_by_view = self._points_by_view(frame)
             self._note_frame()
@@ -357,27 +378,64 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
                 index = self._filter_index(metric_filter)
                 if index is not None and available[index]:
                     self._cover_frame(metric_filter, frame.frame_id)
-            windows = [
-                (
-                    metric_range,
-                    self._range_mask(points.coord[:, :2], metric_range),
-                    self._range_mask(points.gt_boxes[:, :2], metric_range),
-                )
-                for metric_range, _ in self._stage_windows()
-            ]
-            for view, (_, components) in self._views().items():
+            buckets, selections = [], []
+            for view, (taxonomy, components) in self._views().items():
                 for metric_filter, _ in self._filter_groups(components):
                     index = self._filter_index(metric_filter)
                     if index is not None and not available[index]:
                         # A scene without a lanelet map, left out of the slice
                         continue
-                    for metric_range, in_range, boxes_in_range in windows:
-                        if index is not None:
-                            in_range = in_range & point_masks[:, index].numpy()
-                            boxes_in_range = boxes_in_range & box_masks[:, index].numpy()
-                        self._totals[self._bucket(view, metric_range, metric_filter)].add(
-                            points_by_view[view].select(in_range, boxes_in_range), frame.frame_id
+                    kept_points = None if index is None else point_masks[:, index].numpy()
+                    kept_boxes = None if index is None else box_masks[:, index].numpy()
+                    for metric_range, _ in self._stage_windows():
+                        bucket = self._bucket(view, metric_range, metric_filter)
+                        buckets.append(bucket)
+                        selections.append(
+                            PointSelection(
+                                view=view,
+                                taxonomy=taxonomy,
+                                metrics=self._count_metrics[bucket],
+                                metric_range=metric_range,
+                                points=kept_points,
+                                boxes=kept_boxes,
+                            )
                         )
+            self._workers.submit(
+                PointCountTask(points_by_view, selections),
+                partial(self._add_counts, buckets, frame.frame_id),
+            )
+
+    def _add_counts(
+        self,
+        buckets: Sequence[_Bucket],
+        frame_id: int | None,
+        counts: Sequence[Mapping[str, PointStats]],
+    ) -> None:
+        """Add what the metrics counted in one frame.
+
+        Args:
+            buckets: The buckets the frame belongs to.
+            frame_id: Index of the frame in its split, or ``None``.
+            counts: The counts of every bucket, by the name of the metric.
+        """
+        for bucket, stats in zip(buckets, counts, strict=True):
+            self._totals[bucket].add(stats, frame_id)
+
+    def _metrics_without_filter(self) -> dict[_Bucket, Mapping[str, PointMetric]]:
+        """The metrics of every bucket for the workers, which get the points already filtered.
+
+        A region filter holds the lanelet maps it loaded, far too much to send with every frame.
+        """
+        copies: dict[int, PointMetric] = {}
+        for totals in self._totals.values():
+            for metric in totals.metrics.values():
+                if id(metric) not in copies:
+                    copies[id(metric)] = copy(metric)
+                    copies[id(metric)].filter = IDENTITY
+        return {
+            bucket: {name: copies[id(metric)] for name, metric in totals.metrics.items()}
+            for bucket, totals in self._totals.items()
+        }
 
     def _points_by_view(self, frame: Segmentation3DEvalFrame) -> Mapping[str, FramePoints]:
         """The points of one frame on the host, checked once for every bucket.
@@ -540,18 +598,6 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
             return torch.zeros((num_rows, len(columns)), dtype=torch.bool)
         return torch.stack(columns, dim=1).cpu()
 
-    @staticmethod
-    def _range_mask(
-        xy: Float[np.ndarray, "num_rows 2"], metric_range: MetricRange | None
-    ) -> Bool[np.ndarray, " num_rows"]:
-        if metric_range is None:
-            return np.ones(len(xy), dtype=bool)
-        distance = np.linalg.norm(xy, axis=1)
-        keep = distance >= metric_range.min_distance
-        if metric_range.max_distance is not None:
-            keep &= distance < metric_range.max_distance
-        return keep
-
     def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
         """Tables the suite writes, the recorder adds the points themselves.
 
@@ -571,7 +617,7 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
-            workers: Unused, the points were counted during the epoch.
+            workers: Unused, :meth:`update` handed them the points.
         """
         self._write_coverage(frames)
         rows = [
