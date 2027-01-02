@@ -49,6 +49,8 @@ class EvaluationConfig(BaseModel):
         ``box_table_stages``, named by the scene identifier the dataset gives. The points of a
         whole split would take far more space than every other table, so none are written by
         default. No metric reads the table.
+      num_eval_workers: Processes every rank matches its frames in at the end of the epoch, 0 to
+        match them in the process of the rank. It changes no metric and no file.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -57,6 +59,7 @@ class EvaluationConfig(BaseModel):
     keep_validation_files: ValidationFileRetention = ValidationFileRetention.BEST_AND_LATEST
     box_table_stages: tuple[EvalStage, ...] = (EvalStage.TEST,)
     point_table_scenes: tuple[str, ...] = ()
+    num_eval_workers: int = Field(default=0, ge=0)
 
     @property
     def sync_timeout(self) -> timedelta:

@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Matches of the frames of one rank, written box by box to ``detection_matches``."""
+"""Matches of the frames of one rank, as the rows of ``detection_matches``."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import NamedTuple
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import groupby
+from typing import ClassVar, NamedTuple, Self
 
 import numpy as np
 import pyarrow as pa
@@ -33,9 +35,10 @@ from autoware_ml.metrics.detection3d.matching import (
 from autoware_ml.metrics.detection3d.naming import label_metric_name
 from autoware_ml.metrics.detection3d.schemas import BoxKind, DetectionMatchesTable
 from autoware_ml.metrics.detection3d.structures import Detection3DSample, MatchErrors
-from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.frame_log import FrameColumns, FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket
 from autoware_ml.metrics.results.schemas import MatchStatus
+from autoware_ml.metrics.results.workers import EvaluationTask
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
@@ -122,69 +125,137 @@ class BoxMatches(NamedTuple):
         )
 
 
-class BoxMatchWriter:
-    """Matches the boxes of this rank and writes them to ``detection_matches``."""
+class BoxMatchRows(NamedTuple):
+    """Rows of ``detection_matches`` of some frames in one bucket.
 
-    def __init__(
-        self,
-        writer: ResultWriter,
-        frames: FrameLog,
-        class_names: tuple[str, ...] | None,
-        match_cost: MatchCost,
-    ) -> None:
-        """Keep what the buckets of a suite share.
+    Attributes:
+        bucket: Suite, slice and range window of the rows.
+        by_label: Rows of every class with a box.
+    """
+
+    bucket: MatchBucket
+    by_label: Mapping[int, pa.Table]
+
+    @staticmethod
+    def write(rows: Iterable[BoxMatchRows], writer: ResultWriter) -> None:
+        """Write the rows, those of one class and bucket as one row group.
 
         Args:
+            rows: The rows, the ones of a bucket one after the other.
             writer: Writer of the result files of this rank.
-            frames: Frames this rank evaluated.
-            class_names: Class names in label order, ``None`` for a suite without names.
-            match_cost: Cost the matching within the classes pairs boxes by.
         """
-        self._writer = writer
-        self._frames = frames
-        self._class_names = class_names
-        self._match_cost = match_cost
+        for _, parts in groupby(rows, key=lambda part: part.bucket):
+            tables: dict[int, list[pa.Table]] = {}
+            for part in parts:
+                for label, table in part.by_label.items():
+                    tables.setdefault(label, []).append(table)
+            for label in sorted(tables):
+                table = pa.concat_tables(tables[label]).unify_dictionaries().combine_chunks()
+                writer.write(DetectionMatchesTable, dict(zip(table.column_names, table.columns)))
 
-    def write(
-        self,
+
+@dataclass(frozen=True)
+class BoxMatchTask(EvaluationTask[BoxMatchRows]):
+    """Matches the boxes of some frames in one bucket.
+
+    Attributes:
+        bucket: Suite, slice and range window of the boxes.
+        table: The table with the match columns the metrics of the bucket read.
+        frames: Columns of the frames, which the boxes name by position.
+        pred: The predictions.
+        gt: The counted ground truth boxes.
+        ignored: The ground truth boxes the suite ignores.
+        pred_ttc: Time-to-collision of every prediction, empty unless a metric reads it.
+        gt_ttc: Time-to-collision of every ground truth box, empty unless a metric reads it.
+        class_names: Class names in label order, ``None`` for a suite without names.
+        match_cost: Cost the matching within the classes pairs boxes by.
+    """
+
+    # Frames matched by one task. No pair of boxes crosses a frame, so it changes no match.
+    FRAMES_PER_TASK: ClassVar[int] = 250
+
+    bucket: MatchBucket
+    table: DetectionMatchesTable
+    frames: FrameColumns
+    pred: _FlatBoxes
+    gt: _FlatBoxes
+    ignored: _FlatBoxes
+    pred_ttc: Float64[np.ndarray, " num_predictions"]
+    gt_ttc: Float64[np.ndarray, " num_gt_boxes"]
+    class_names: tuple[str, ...] | None
+    match_cost: MatchCost
+
+    @classmethod
+    def split(
+        cls,
         bucket: MatchBucket,
         samples: Sequence[Detection3DSample],
         table: DetectionMatchesTable,
-    ) -> None:
-        """Match the samples of one bucket and write a row for every box.
+        frames: FrameLog,
+        class_names: tuple[str, ...] | None,
+        match_cost: MatchCost,
+    ) -> Iterator[Self]:
+        """Split the samples of a bucket into tasks.
 
         Args:
             bucket: Suite, slice and range window of the samples.
             samples: The boxes of the bucket, with their ids.
             table: The table with the match columns the metrics of the bucket read.
+            frames: Frames this rank evaluated.
+            class_names: Class names in label order, ``None`` for a suite without names.
+            match_cost: Cost the matching within the classes pairs boxes by.
+
+        Yields:
+            The tasks, in the order of the samples.
 
         Raises:
             ValueError: If a metric reads the time-to-collision and the samples carry none.
         """
-        if not samples:
-            return
-        pred = _FlatBoxes.from_columns(
-            [sample.pred_boxes for sample in samples],
-            [sample.pred_labels for sample in samples],
-            ids=[sample.pred_ids for sample in samples],
-            scores=[sample.pred_scores for sample in samples],
+        for start in range(0, len(samples), cls.FRAMES_PER_TASK):
+            part = samples[start : start + cls.FRAMES_PER_TASK]
+            ttc = [sample_ttc(sample) for sample in part] if table.ttc else []
+            yield cls(
+                bucket=bucket,
+                table=table,
+                frames=frames.select([sample.frame_id for sample in part]),
+                pred=_FlatBoxes.from_columns(
+                    [sample.pred_boxes for sample in part],
+                    [sample.pred_labels for sample in part],
+                    ids=[sample.pred_ids for sample in part],
+                    scores=[sample.pred_scores for sample in part],
+                ),
+                gt=_FlatBoxes.from_columns(
+                    [sample.gt_boxes for sample in part],
+                    [sample.gt_labels for sample in part],
+                    ids=[sample.gt_ids for sample in part],
+                ),
+                ignored=_FlatBoxes.from_columns(
+                    [sample.ignored_gt_boxes for sample in part],
+                    [sample.ignored_gt_labels for sample in part],
+                ),
+                pred_ttc=np.concatenate([np.zeros(0), *(frame.pred for frame in ttc)]),
+                gt_ttc=np.concatenate([np.zeros(0), *(frame.gt for frame in ttc)]),
+                class_names=class_names,
+                match_cost=match_cost,
+            )
+
+    def run(self) -> BoxMatchRows:
+        """Match the boxes and describe each of them by a row.
+
+        Returns:
+            The rows.
+        """
+        bucket, table, pred, gt, ignored = (
+            self.bucket,
+            self.table,
+            self.pred,
+            self.gt,
+            self.ignored,
         )
-        gt = _FlatBoxes.from_columns(
-            [sample.gt_boxes for sample in samples],
-            [sample.gt_labels for sample in samples],
-            ids=[sample.gt_ids for sample in samples],
-        )
-        ignored = _FlatBoxes.from_columns(
-            [sample.ignored_gt_boxes for sample in samples],
-            [sample.ignored_gt_labels for sample in samples],
-        )
-        ttc = [sample_ttc(sample) for sample in samples] if table.ttc else []
-        pred_ttc = np.concatenate([np.zeros(0), *(frame.pred for frame in ttc)])
-        gt_ttc = np.concatenate([np.zeros(0), *(frame.gt for frame in ttc)])
+        rows = {}
         class_agnostic = self._match(
             pred, gt, ignored, table.class_agnostic_thresholds, MatchCost.CENTER
         )
-        frame_ids = np.array([sample.frame_id for sample in samples], dtype=np.int64)
         # A label outside the class names gets rows too, the box totals count it
         for label in np.union1d(pred.labels, gt.labels).tolist():
             pred_mask, gt_mask = pred.labels == label, gt.labels == label
@@ -194,22 +265,21 @@ class BoxMatchWriter:
                 label_gt,
                 ignored.select(ignored.labels == label),
                 table.thresholds,
-                self._match_cost,
+                self.match_cost,
             )
-            is_named = self._class_names is not None and 0 <= label < len(self._class_names)
+            is_named = self.class_names is not None and 0 <= label < len(self.class_names)
             num_pred, num_gt = len(label_pred.frames), len(label_gt.frames)
             num_rows = num_pred + num_gt
             is_pred = np.arange(num_rows) < num_pred
             box_ids = np.concatenate([label_pred.ids, label_gt.ids])
-            row_frames = frame_ids[np.concatenate([label_pred.frames, label_gt.frames])]
             columns = {
-                **self._frames.columns_of(row_frames.tolist()),
+                **self.frames.take(np.concatenate([label_pred.frames, label_gt.frames])),
                 "suite": self._constant(bucket.suite, num_rows),
                 "slice": self._constant(bucket.slice_name, num_rows),
                 "window": self._constant(bucket.window, num_rows),
                 "label": pa.array(np.full(num_rows, label, dtype=np.int32)),
                 "class_name": self._constant(
-                    label_metric_name(label, self._class_names if is_named else None), num_rows
+                    label_metric_name(label, self.class_names if is_named else None), num_rows
                 ),
                 "kind": self._coded(np.where(is_pred, 0, 1), _KINDS),
                 "pred_id": pa.array(box_ids, pa.int32(), mask=~is_pred),
@@ -221,7 +291,7 @@ class BoxMatchWriter:
                 ),
             }
             if table.ttc:
-                row_ttc = np.concatenate([pred_ttc[pred_mask], gt_ttc[gt_mask]])
+                row_ttc = np.concatenate([self.pred_ttc[pred_mask], self.gt_ttc[gt_mask]])
                 columns["ttc"] = pa.array(row_ttc.astype(np.float32))
             for threshold, outcome in zip(table.thresholds, outcomes, strict=True):
                 columns |= self._match_columns(threshold, outcome, label_pred, label_gt)
@@ -238,7 +308,8 @@ class BoxMatchWriter:
                 columns[DetectionMatchesTable.matched_label_column(threshold)] = (
                     self._matched_labels(outcome, pred, gt)
                 )
-            self._writer.write(DetectionMatchesTable, columns)
+            rows[label] = pa.table(columns)
+        return BoxMatchRows(bucket, rows)
 
     @staticmethod
     def _match(

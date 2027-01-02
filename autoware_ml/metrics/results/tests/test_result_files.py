@@ -206,11 +206,12 @@ class TestEvaluationConfig(unittest.TestCase):
 
     def test_timeout_is_configurable(self) -> None:
         """
-        Input: a timeout of 90 minutes, and timeouts of zero and of a misspelled key.
+        Input: a timeout of 90 minutes, a timeout of zero and one of a misspelled key, and a
+            negative number of workers.
         Expected: the process group gets 90 minutes, the others are refused.
         """
         self.assertEqual(EvaluationConfig(sync_timeout_minutes=90).sync_timeout.seconds, 5400)
-        for arguments in ({"sync_timeout_minutes": 0}, {"timeout": 90}):
+        for arguments in ({"sync_timeout_minutes": 0}, {"timeout": 90}, {"num_eval_workers": -1}):
             with self.assertRaises(ValidationError):
                 EvaluationConfig(**arguments)
 

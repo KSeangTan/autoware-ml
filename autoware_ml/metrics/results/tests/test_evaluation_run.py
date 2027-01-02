@@ -198,7 +198,7 @@ class _Model(MetricEvalMixin, L.LightningModule):
 class TestTraining(unittest.TestCase):
     """A training run with Lightning, its samplers and its checkpoint callback."""
 
-    def fit(self, devices: int) -> None:
+    def fit(self, devices: int, num_eval_workers: int = 0) -> None:
         """Train three epochs and check the metrics, the checkpoint and the files left."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -221,8 +221,10 @@ class TestTraining(unittest.TestCase):
                 enable_progress_bar=False,
                 enable_model_summary=False,
             )
+            model = _Model()
+            model.evaluation_config = EvaluationConfig(num_eval_workers=num_eval_workers)
             trainer.fit(
-                _Model(),
+                model,
                 DataLoader(torch.arange(4.0), batch_size=1),
                 DataLoader(torch.arange(_NUM_FRAMES), batch_size=2),
             )
@@ -256,6 +258,14 @@ class TestTraining(unittest.TestCase):
         Expected: the same metrics as in one process, the repeated frame counts once.
         """
         self.fit(devices=2)
+
+    @unittest.skipUnless(GLOO_AVAILABLE, "gloo backend unavailable")
+    def test_fit_with_workers_on_two_processes(self) -> None:
+        """
+        Input: the same training on two processes with two workers each.
+        Expected: the same metrics as in one process.
+        """
+        self.fit(devices=2, num_eval_workers=2)
 
     def test_best_checkpoint_saved_after_the_cleanup_is_refused(self) -> None:
         """

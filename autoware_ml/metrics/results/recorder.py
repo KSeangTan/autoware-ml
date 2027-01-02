@@ -33,6 +33,7 @@ from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.segmentation3d.point_table import PointTableWriter
 from autoware_ml.metrics.segmentation3d.schemas import SegmentationPointsTable
@@ -58,6 +59,7 @@ class ResultRecorder:
         exchange: RankExchange,
         stream_continuity: StreamContinuity | None,
         point_table_scenes: Sequence[str] = (),
+        num_eval_workers: int = 0,
     ) -> None:
         """Open the files of this rank.
 
@@ -70,11 +72,13 @@ class ResultRecorder:
             stream_continuity: Rule by which the model keeps its memory from one frame to the
                 next, ``None`` unless every batch position streams scene after scene.
             point_table_scenes: Scenes whose points are written, when the tables hold points.
+            num_eval_workers: Processes that match the frames of this rank, 0 for none.
         """
         self.directory = directory
         self._stage = stage
         self._suites = suites
         self._exchange = exchange
+        self._num_eval_workers = num_eval_workers
         self._frames = FrameLog(stream_continuity)
         self._writer = ResultWriter(
             directory,
@@ -164,8 +168,9 @@ class ResultRecorder:
         return reports
 
     def _write_files(self, epoch: int, global_step: int) -> None:
-        for suite in self._suites:
-            suite.compute_local(self._writer, self._frames)
+        with EvaluationWorkers(self._num_eval_workers) as workers:
+            for suite in self._suites:
+                suite.compute_local(self._writer, self._frames, workers)
         self._frames.write(self._writer)
         self._writer.finish(epoch, global_step)
 
