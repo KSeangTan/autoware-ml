@@ -17,18 +17,20 @@
 from __future__ import annotations
 
 from autoware_ml.metrics.base import EvalStage, Metric
-from autoware_ml.metrics.detection3d.matching import Detection3DState, mean_valid
+from autoware_ml.metrics.detection3d.matching import DetectionResults, mean_valid
 from autoware_ml.metrics.detection3d.naming import label_metric_name, threshold_token
 from autoware_ml.metrics.detection3d.structures import DEFAULT_MATCH_THRESHOLDS
 from autoware_ml.metrics.report import MetricReport
 
 
-class MeanAP(Metric[Detection3DState]):
+class MeanAP(Metric[DetectionResults]):
     """Class-mean AP. Validation reports only mAP and per-class AP, so epochs
     stay fast. Test adds the per-class GT count and the per-threshold AP curve
     details (match count, max F1, optimal-confidence operating point). The AP is
     averaged over ``thresholds`` (the nuScenes center-distance set by default).
     """
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -47,12 +49,13 @@ class MeanAP(Metric[Detection3DState]):
         self.thresholds = tuple(float(threshold) for threshold in thresholds)
         if not self.thresholds:
             raise ValueError("thresholds must not be empty.")
+        self.match_thresholds = self.thresholds
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Compute mean AP metrics for the accumulated detection state.
 
         Args:
-            state: Detection state with cached match curves.
+            state: Detection results of one slice and range window.
             stage: Evaluation stage requesting the metrics.
 
         Returns:
@@ -69,7 +72,7 @@ class MeanAP(Metric[Detection3DState]):
             return report
 
         per_class_ap = {
-            label: mean_valid([state.curve_metrics(label, t).ap for t in self.thresholds])
+            label: mean_valid([state.ap_metrics(label, t).ap for t in self.thresholds])
             for label in labels
         }
         report.record("mAP", mean_valid(list(per_class_ap.values())))
@@ -82,14 +85,14 @@ class MeanAP(Metric[Detection3DState]):
             name = label_metric_name(label, state.class_names)
             report.record(
                 f"gt_count_{name}",
-                float(state.match_curve(label, self.thresholds[0]).total_gt),
+                float(state.scored_matches(label, self.thresholds[0]).total_gt),
             )
             for threshold in self.thresholds:
-                curve = state.match_curve(label, threshold)
-                metrics = state.curve_metrics(label, threshold)
+                matches = state.scored_matches(label, threshold)
+                metrics = state.ap_metrics(label, threshold)
                 token = threshold_token(threshold)
                 report.record(f"AP_{name}_{token}", metrics.ap)
-                report.record(f"num_match_{name}_{token}", float(curve.num_match))
+                report.record(f"num_match_{name}_{token}", float(matches.num_match))
                 report.record(f"max_f1_{name}_{token}", metrics.max_f1)
                 report.record(f"optimal_conf_{name}_{token}", metrics.optimal_conf)
                 report.record(f"optimal_recall_{name}_{token}", metrics.optimal_recall)

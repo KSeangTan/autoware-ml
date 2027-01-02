@@ -91,6 +91,9 @@ class ModelGTSample(NamedTuple):
     # the dataset, see ModelGTBatch.padding_mask.
     is_padding: bool = False
 
+    # Index of the sample in the split it is served from. Assigned by the dataset.
+    sample_index: int | None = None
+
     # File references of the scenario of the motion task, resolved against the dataset
     # root; the loading transforms read them into motion_gt_sample. None when the sample
     # carries no scenario.
@@ -158,6 +161,10 @@ class ModelGTBatch(NamedTuple):
     # Agent tracks and vector maps of every scenario, None when the samples carry none.
     motion_gt_batch: MotionGTBatch | None = None
 
+    # Index of every sample in its split, which tells the evaluated frames apart across the
+    # ranks. None when the samples were not served by a dataset.
+    sample_indices: Sequence[int] | None = None
+
     def to_device(self, device: torch.device) -> ModelGTBatch:
         """
         Move the ModelGTBatch to the specified device.
@@ -192,6 +199,7 @@ class ModelGTBatch(NamedTuple):
             motion_gt_batch=self.motion_gt_batch.to_device(device)
             if self.motion_gt_batch is not None
             else None,
+            sample_indices=self.sample_indices,
         )
 
     @property
@@ -243,6 +251,27 @@ class ModelGTBatch(NamedTuple):
           int: The key frames that pad no lane, zero for a batch without any.
         """
         return int(self.supervised_mask().sum().item())
+
+    @staticmethod
+    def collate_sample_indices(gt_samples: Sequence[ModelGTSample]) -> Sequence[int] | None:
+        """
+        Collect the index of every sample in its split.
+
+        Args:
+          gt_samples: Sequence of ModelGTSample to be collated.
+
+        Returns:
+          Sequence[int] | None: The indices, None when no sample carries one.
+
+        Raises:
+          ValueError: If only some of the samples carry an index.
+        """
+        indices = [s.sample_index for s in gt_samples if s.sample_index is not None]
+        if not indices:
+            return None
+        if len(indices) != len(gt_samples):
+            raise ValueError("All samples must have a sample_index for collating.")
+        return tuple(indices)
 
     @staticmethod
     def collate_pointcloud_gt_samples(
@@ -567,4 +596,5 @@ class ModelGTBatch(NamedTuple):
                 [sample.is_padding for sample in gt_samples], dtype=torch.bool
             ),
             motion_gt_batch=motion_gt_batch,
+            sample_indices=ModelGTBatch.collate_sample_indices(gt_samples),
         )

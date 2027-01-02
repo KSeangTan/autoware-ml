@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from functools import partial
+import tempfile
 import unittest
 from unittest.mock import Mock
 
@@ -27,9 +28,11 @@ from autoware_ml.dataclasses.batch.detection2d import Detection2DGTBatch, Detect
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
 from autoware_ml.dataclasses.geometry.images import ImageGTBatch
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
+from autoware_ml.datamodule.streaming_data_module import StreamingDataModule
 from autoware_ml.metrics.base import MetricSuite
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
+from autoware_ml.metrics.tests.eval_output_fixtures import evaluation_trainer
 from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.sparse4d.ground_truth_encoders.denoising import (
     DenoisingQueryGenerator,
@@ -485,6 +488,15 @@ class TestSparse4DDetectionModel(unittest.TestCase):
         suite = Detection3DMetricSuite(components=[MeanAP(thresholds=(0.5,))])
         model = _detector(metric_suites=[suite]).eval()
         batch = _frame()
+        batch = batch.replace(
+            multi_task_gt_batch=batch.multi_task_gt_batch._replace(sample_indices=(0,))
+        )
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        trainer = evaluation_trainer(directory.name, num_frames=1)
+        trainer.datamodule = Mock(spec=StreamingDataModule)
+        model.trainer = trainer
+        model.setup("validate")
 
         with torch.no_grad():
             outputs = model(batch)

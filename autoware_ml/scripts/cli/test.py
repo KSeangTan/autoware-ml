@@ -124,6 +124,7 @@ def run_evaluation(
         set_eval=True,
         enforce_full_coverage=True,
     )
+    model.evaluation_config = hydra.utils.instantiate(cfg.evaluation)
 
     logger.info("Instantiating callbacks...")
     callbacks = instantiate_callbacks(cfg, logger_enabled=trainer_logger is not None)

@@ -88,6 +88,11 @@ sequenceDiagram
     M->>L: log under val/prefix/key
 ```
 
+The diagram shows a suite that gathers its state. A suite whose active metrics all read stored
+results goes through [result files](result_files.md) instead: every rank matches its own frames and
+writes the matches, and rank 0 computes the metrics from the files. `stores_results` tells which
+way a suite goes. Nothing in the config selects it.
+
 ## Built-in suites
 
 Each piece of state is registered with `add_state(name, default, dist_reduce_fx)`, the reduce
@@ -132,6 +137,7 @@ optional, so a model fills the one(s) its task produces.
 | `is_padding`      | the frame only pads a streaming lane                                                                                                                  | always (defaults to `False`)                                                                 |
 | `key_frame`       | the frame is a key frame of its scene, a frame between key frames carries no annotations                                                              | always                                                                                       |
 | `frame_meta`      | the frame's `FrameMetaSample`                                                                                                                         | a region filter, a collision provider, `min_observed_points` or the tracking suite           |
+| `frame_id`        | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`                                                                          | a suite that goes through [result files](result_files.md), or the box tables                 |
 
 `Segmentation3DEvalFrame`:
 
@@ -466,19 +472,25 @@ class PerClassAccuracy(Metric):
         return report
 ```
 
+A detection metric that needs only the match curves and the box and frame counts can read them from
+the result files. It sets `reads_stored_results = True`, names the thresholds it reads in
+`match_thresholds`, and calls only what `DetectionResults` declares on its state. One metric
+without the flag makes its whole suite gather at the stages that metric runs in.
+
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
 new metric family that needs new state is a new suite, which implements `update` and `state_for`.
 
 ## Distributed runs
 
-| Quantity | How it combines across GPUs                                                       |
-| -------- | --------------------------------------------------------------------------------- |
-| Loss     | Lightning reduces the scalar with `sync_dist=True`                                |
-| Metric   | torchmetrics reduces each state by its `dist_reduce_fx`, then `compute` runs once |
+| Quantity                            | How it combines across GPUs                                                       |
+| ----------------------------------- | --------------------------------------------------------------------------------- |
+| Loss                                | Lightning reduces the scalar with `sync_dist=True`                                |
+| Metric of a suite that stores files | rank 0 computes it from the [result files](result_files.md) and broadcasts it     |
+| Metric of any other suite           | torchmetrics reduces each state by its `dist_reduce_fx`, then `compute` runs once |
 
-Losses are means, so a mean across GPUs is correct. Metrics are not always linear, so each state
-declares how it combines and torchmetrics applies it before computing. After sync the state is
-identical on every rank, so the result is logged without `sync_dist`.
+Losses are means, so a mean across GPUs is correct. Metrics are not always linear, so they are
+computed from the results of all ranks. Every rank ends up with the same value, so it is logged
+without `sync_dist`.
 
 !!! note "Distributed eval padding"
     `autoware-ml test` runs on a single device by default, so there is no padding and the metrics
@@ -487,9 +499,8 @@ identical on every rank, so the result is logged without `sync_dist`.
     multi-GPU training or test with `--use-config-devices` on several GPUs.
 
     Under DDP the validation sampler pads the last batch with repeated frames so the dataset
-    divides evenly across ranks, which double counts at most `world_size - 1` frames. On a normal
-    validation set this is well under a tenth of a percent and is left uncorrected. A detection
-    suite could drop the duplicates by frame id, but a segmentation suite cannot, because its
-    confusion matrix has already pooled the points and a single frame can no longer be removed.
+    divides evenly across ranks. A suite that goes through [result files](result_files.md) drops
+    the repeated frames by their id. Any other suite double counts at most `world_size - 1` frames,
+    well under a tenth of a percent of a normal validation set.
     Bit exact multi-device eval would instead use a non padding sampler at the datamodule level,
     which is out of scope for the metrics.

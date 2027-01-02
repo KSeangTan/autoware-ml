@@ -32,6 +32,15 @@ from autoware_ml.datamodule.base_dataset import (
 )
 from autoware_ml.transforms.base import BaseTransform, TransformsCompose
 
+_SAMPLE = ModelGTSample(
+    lidar_point_cloud_samples=None,
+    image_samples=None,
+    point_cloud_data=None,
+    camera_image_data=None,
+    detection3d_gt_bboxes_3d=None,
+    segmentation3d_gt_sample=None,
+)
+
 
 class _Rotate(BaseTransform):
     """Record the angle applied to every sample, drawn for its stream or for it alone."""
@@ -184,21 +193,23 @@ class TestStreamSlot(unittest.TestCase):
         plain padding slot on index 3, the second sample of the second source.
         Expected: the source is handed a slot of the same kind on its own index.
         Check: the source receives a StreamPaddingSlot on index 1 carrying the seed of the
-        stream, then a plain PaddingSlot.
+        stream, then a plain PaddingSlot. The samples carry index 3, theirs in the split.
         """
         split = ConcatDataset([self.dataset, _AugmentedDataset()], repeats=[1, 1])
 
         served: list[int] = []
         with mock.patch.object(
-            _AugmentedDataset, "__getitem__", lambda self, index: served.append(index)
+            _AugmentedDataset,
+            "__getitem__",
+            lambda self, index: served.append(index) or _SAMPLE._replace(sample_index=int(index)),
         ):
-            split[StreamPaddingSlot(3, self.STREAM)]
-            split[PaddingSlot(3)]
+            samples = [split[StreamPaddingSlot(3, self.STREAM)], split[PaddingSlot(3)]]
 
         self.assertIsInstance(served[0], StreamPaddingSlot)
         self.assertEqual(served[0].stream_seed, self.STREAM)
         self.assertEqual(served[0], 1)
         self.assertIs(type(served[1]), PaddingSlot)
+        self.assertEqual([sample.sample_index for sample in samples], [3, 3])
 
 
 if __name__ == "__main__":

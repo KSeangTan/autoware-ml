@@ -29,6 +29,7 @@ nav = [
   ]},
   { "Metrics" = [
     { "Design" = "metrics/design.md" },
+    { "Result files" = "metrics/result_files.md" },
     { "Detection" = "metrics/detection_3d.md" },
     { "Segmentation" = "metrics/segmentation_3d.md" },
     { "Tracking" = "metrics/tracking_3d.md" },

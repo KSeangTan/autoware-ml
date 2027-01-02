@@ -24,17 +24,25 @@ calls ``update`` per batch, and ``result`` at epoch end, logging under
 ``{split}/{prefix}/{key}``.
 
 Each suite is cloned per stage and registered as a submodule, so Lightning moves
-its state to the right device. torchmetrics owns the cross-GPU sync, which runs
-inside ``result`` at epoch end.
+its state to the right device.
+
+A suite whose metrics read only result files (``stores_results``) goes through a
+:class:`~autoware_ml.metrics.results.recorder.ResultRecorder`: every rank writes the matches of
+its own frames, rank 0 computes the metrics from the files and hands them to every rank. For any
+other suite torchmetrics owns the cross-GPU sync, which runs inside ``result`` at epoch end.
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from typing import Any
+from pathlib import Path
+from typing import Any, ClassVar
 
 import torch.nn as nn
+from lightning.pytorch.callbacks import ModelCheckpoint
+from lightning.pytorch.trainer.states import TrainerFn
+from torch.utils.data import DataLoader
 
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.dataclasses.models.model_outputs import ModelOutputs
@@ -44,6 +52,11 @@ from autoware_ml.metrics.detection3d.eval_output import detection3d_eval_output
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.segmentation3d.eval_output import segmentation3d_eval_output
 from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.config import EvaluationConfig, ValidationFileRetention
+from autoware_ml.metrics.results.rank_exchange import RankExchange
+from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
+from autoware_ml.metrics.results.retention import prune_validation_folders
+from autoware_ml.metrics.results.schemas import ResultTable
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +94,15 @@ def resolve_metric_suites(
 
 
 class MetricEvalMixin:
-    """Owns the metric suites and the validation/test epoch lifecycle."""
+    """Owns the metric suites and the validation/test epoch lifecycle.
+
+    Attributes:
+        evaluation_config: Settings of the result files and of the wait between the ranks. The
+            entrypoints set it from the ``evaluation`` config node before the trainer starts.
+    """
+
+    # Folder of the result files under the root directory of the trainer
+    RESULTS_FOLDER: ClassVar[str] = "eval"
 
     def __init__(
         self,
@@ -101,6 +122,10 @@ class MetricEvalMixin:
             **kwargs: Keyword arguments forwarded to the next base.
         """
         super().__init__(*args, **kwargs)
+        self.evaluation_config = EvaluationConfig()
+        self._rank_exchange: RankExchange | None = None
+        self._results_root: Path | None = None
+        self._recorder: ResultRecorder | None = None
         metric_suites = resolve_metric_suites(metric_suites, metrics)
         prototypes = list(metric_suites) if metric_suites else []
         for suite in prototypes:
@@ -193,15 +218,85 @@ class MetricEvalMixin:
     def _stage_suites(self, stage: EvalStage) -> nn.ModuleList:
         return self._suites_by_stage[stage.value]
 
-    def on_validation_epoch_start(self) -> None:
-        """Reset the validation metric state for a fresh epoch."""
-        for suite in self._stage_suites(EvalStage.VAL):
+    def setup(self, stage: str) -> None:
+        """Agree with the other ranks on the folder of the result files.
+
+        The process group of the evaluation is created here because every rank has to do so at the
+        same point, and every rank passes the setup of the trainer.
+
+        Args:
+            stage: Lightning stage being set up.
+        """
+        super().setup(stage)
+        if stage == "fit" and self._result_tables(EvalStage.VAL):
+            self._check_best_checkpoint_callbacks()
+        if any(self._result_tables(stage) for stage in EvalStage) and self._rank_exchange is None:
+            self._rank_exchange = RankExchange(self.evaluation_config.sync_timeout)
+            # The root directory can hold the start time of the process, which differs by rank
+            root = str(Path(self.trainer.default_root_dir) / self.RESULTS_FOLDER)
+            self._results_root = Path(self._rank_exchange.on_rank_zero(lambda: root))
+
+    def _monitoring_checkpoints(self) -> list[ModelCheckpoint]:
+        """Callbacks that save the best checkpoint by a metric."""
+        return [
+            callback
+            for callback in self.trainer.checkpoint_callbacks
+            if isinstance(callback, ModelCheckpoint) and callback.monitor is not None
+        ]
+
+    def _check_best_checkpoint_callbacks(self) -> None:
+        """Refuse a best checkpoint saved after the files of its validation may be gone.
+
+        Raises:
+            ValueError: If such a callback may save at the end of the training epoch.
+        """
+        if self.evaluation_config.keep_validation_files is ValidationFileRetention.ALL:
+            return
+        for callback in self._monitoring_checkpoints():
+            # Lightning exposes the setting nowhere else. None lets it decide, mostly for the
+            # end of the training epoch.
+            if callback._save_on_train_epoch_end is not False:
+                raise ValueError(
+                    f"The ModelCheckpoint that monitors {callback.monitor!r} can save after the "
+                    "validation files were cleaned up, which would delete the files of the best "
+                    "validation. Set save_on_train_epoch_end: false on it, or "
+                    "evaluation.keep_validation_files: all."
+                )
+
+    def _result_tables(self, stage: EvalStage) -> Sequence[ResultTable]:
+        """Tables the evaluation of a stage writes, none when no suite needs result files."""
+        return result_tables(
+            self._stage_suites(stage), stage, self.evaluation_config.box_table_stages
+        )
+
+    def _start_evaluation(self, stage: EvalStage) -> None:
+        """Reset the suites of a stage and open the result files of this rank."""
+        suites = self._stage_suites(stage)
+        for suite in suites:
             suite.reset()
+        tables = self._result_tables(stage)
+        self._recorder = None
+        if not tables:
+            return
+        if self._rank_exchange is None or self._results_root is None:
+            raise RuntimeError("setup() has to run before an evaluation writes result files.")
+        name = "sanity" if self.trainer.sanity_checking else stage.value
+        self._recorder = ResultRecorder(
+            directory=self._results_root / f"{name}_step_{self.trainer.global_step}",
+            stage=stage,
+            suites=suites,
+            tables=tables,
+            exchange=self._rank_exchange,
+            is_streaming=self.requires_streaming,
+        )
+
+    def on_validation_epoch_start(self) -> None:
+        """Start the validation metrics of a fresh epoch."""
+        self._start_evaluation(EvalStage.VAL)
 
     def on_test_epoch_start(self) -> None:
-        """Reset the test metric state for a fresh epoch."""
-        for suite in self._stage_suites(EvalStage.TEST):
-            suite.reset()
+        """Start the test metrics of a fresh epoch."""
+        self._start_evaluation(EvalStage.TEST)
 
     def on_validation_batch_end(
         self, outputs: Any, batch: Any, batch_idx: int, dataloader_idx: int = 0
@@ -249,6 +344,8 @@ class MetricEvalMixin:
         eval_output = self.build_eval_output(batch, self.decode_outputs(batch, raw_outputs))
         if batch_idx == 0:
             self._check_requirements(list(suites), eval_output)
+        if self._recorder is not None:
+            self._recorder.update(eval_output)
         for suite in suites:
             suite.update(eval_output)
 
@@ -262,10 +359,73 @@ class MetricEvalMixin:
                 )
 
     def _log_metrics(self, stage: EvalStage) -> None:
+        stored: Mapping[str, MetricReport] = {}
+        if self._recorder is not None:
+            stored = self._recorder.reports(
+                epoch=self.trainer.current_epoch,
+                global_step=self.trainer.global_step,
+                num_expected_frames=self._num_expected_frames(stage),
+            )
         report = MetricReport()
         for suite in self._stage_suites(stage):
-            report.merge(suite.result(stage), prefix=suite.prefix)
+            report.merge(
+                stored[suite.prefix] if suite.stores_results else suite.result(stage),
+                prefix=suite.prefix,
+            )
         if not len(report):
             return
-        # Values are already global and identical on every rank after sync, so no sync_dist.
+        # Values are already global and identical on every rank, so no sync_dist.
         self.log_dict(report.to_log_dict(stage.value), on_step=False, on_epoch=True, logger=True)
+
+    def _num_expected_frames(self, stage: EvalStage) -> int | None:
+        """Frames of the evaluated split, ``None`` when the trainer runs some batches only.
+
+        Args:
+            stage: Evaluation stage.
+
+        Returns:
+            The number of frames.
+
+        Raises:
+            ValueError: If the stage has several dataloaders, whose frame ids would collide.
+        """
+        trainer = self.trainer
+        if stage is EvalStage.TEST:
+            loaders, num_batches = trainer.test_dataloaders, trainer.num_test_batches
+        elif trainer.sanity_checking:
+            return None
+        else:
+            loaders, num_batches = trainer.val_dataloaders, trainer.num_val_batches
+        if len(num_batches) != 1:
+            raise ValueError(
+                f"The result files hold one split, the trainer runs {len(num_batches)} "
+                f"{stage.value} dataloaders. Join their datasets into one."
+            )
+        loader: DataLoader = loaders[0] if isinstance(loaders, Sequence) else loaders
+        return len(loader.dataset) if num_batches[0] == len(loader) else None
+
+    def on_validation_end(self) -> None:
+        """Delete the files of validations nobody needs any more.
+
+        The checkpoint callbacks have saved by now, so it is known whether this validation is the
+        best one.
+        """
+        trainer = self.trainer
+        if (
+            self._recorder is None
+            or trainer.state.fn != TrainerFn.FITTING
+            or trainer.sanity_checking
+            or not trainer.is_global_zero
+            or self.evaluation_config.keep_validation_files is ValidationFileRetention.ALL
+        ):
+            return
+        selected_by = [
+            callback.state_key
+            for callback in self._monitoring_checkpoints()
+            # Lightning exposes the step of the last save nowhere else
+            if callback._last_global_step_saved == trainer.global_step
+            and callback.current_score == callback.best_model_score
+        ]
+        prune_validation_folders(
+            self._recorder.directory.parent, self._recorder.directory, selected_by
+        )

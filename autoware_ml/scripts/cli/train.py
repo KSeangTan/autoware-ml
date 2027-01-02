@@ -132,6 +132,7 @@ def run_training(cfg: DictConfig, run: RunContext | None, trainer_logger: Logger
         enforce_full_coverage=False,
         skip_mismatched_weights=bool(cfg.get("skip_mismatched_weights", False)),
     )
+    model.evaluation_config = hydra.utils.instantiate(cfg.evaluation)
 
     logger.info("Instantiating callbacks...")
     callbacks = instantiate_callbacks(cfg, logger_enabled=trainer_logger is not None)

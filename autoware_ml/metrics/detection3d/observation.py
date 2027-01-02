@@ -32,17 +32,49 @@ from jaxtyping import Bool
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame
 
 
+class StreamIds:
+    """Numbers the streams of a streaming evaluation.
+
+    A batch position streams the frames of one scene after the other, so a new scene on a position
+    starts a new stream. The numbers are interleaved over the ranks, so none repeats.
+    """
+
+    def __init__(self) -> None:
+        """Start without a stream."""
+        self._lanes: dict[int, tuple[str, int]] = {}
+        self._num_streams = 0
+
+    def advance(self, lane: int, scene_token: str) -> int:
+        """Move a batch position on by one frame.
+
+        Args:
+            lane: Batch position.
+            scene_token: Scene of the frame.
+
+        Returns:
+            The identity of the stream the frame belongs to.
+        """
+        current = self._lanes.get(lane)
+        if current is not None and current[0] == scene_token:
+            return current[1]
+        rank, world_size = (
+            (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
+        )
+        stream_id = self._num_streams * world_size + rank
+        self._num_streams += 1
+        self._lanes[lane] = (scene_token, stream_id)
+        return stream_id
+
+
 @dataclass
 class _LaneObservation:
     """Instances one batch position has observed in its current stream.
 
     Attributes:
-        scene_token: Scene the position streams.
         stream_id: Identity of the stream, unique across the ranks of the evaluation.
         seen: Instance ids observed so far.
     """
 
-    scene_token: str
     stream_id: int
     seen: set[int] = field(default_factory=set)
 
@@ -76,7 +108,7 @@ class StreamObserver:
     def reset(self) -> None:
         """Forget every stream."""
         self._lanes: dict[int, _LaneObservation] = {}
-        self._num_streams = 0
+        self._stream_ids = StreamIds()
 
     def stream_id(self, lane: int) -> int:
         """Identity of the stream a batch position serves, as of its last observed frame.
@@ -91,15 +123,6 @@ class StreamObserver:
             KeyError: If the position has observed no frame yet.
         """
         return self._lanes[lane].stream_id
-
-    def _new_stream_id(self) -> int:
-        """Hand out the identity of a new stream, interleaved over the ranks so none repeats."""
-        rank, world_size = (
-            (dist.get_rank(), dist.get_world_size()) if dist.is_initialized() else (0, 1)
-        )
-        stream_id = self._num_streams * world_size + rank
-        self._num_streams += 1
-        return stream_id
 
     def observe(self, lane: int, frame: Detection3DEvalFrame) -> Bool[torch.Tensor, " num_gts"]:
         """Add the objects a frame shows and tell which of its boxes are observed.
@@ -120,10 +143,10 @@ class StreamObserver:
                 "Observing a stream needs the instance ids and the point counts of the boxes and "
                 "the scene of every frame."
             )
-        scene_token = frame.frame_meta.scene_token
+        stream_id = self._stream_ids.advance(lane, frame.frame_meta.scene_token)
         state = self._lanes.get(lane)
-        if state is None or state.scene_token != scene_token:
-            state = _LaneObservation(scene_token, self._new_stream_id())
+        if state is None or state.stream_id != stream_id:
+            state = _LaneObservation(stream_id)
             self._lanes[lane] = state
         ids = frame.gt_instance_ids
         state.seen.update(ids[frame.gt_num_points >= self.min_observed_points].tolist())

@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from jaxtyping import Float
+from jaxtyping import Float, Int64
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.base import (
@@ -39,10 +39,12 @@ from autoware_ml.metrics.base import (
     MetricFilter,
     MetricRange,
     MetricSuite,
+    range_suffix,
     rank_zero,
 )
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.class_groups import fold_labels_tensor
+from autoware_ml.metrics.detection3d.box_matches import write_box_matches
 from autoware_ml.metrics.detection3d.matching import (
     Detection3DState,
     clip_to_range,
@@ -51,9 +53,16 @@ from autoware_ml.metrics.detection3d.matching import (
 )
 from autoware_ml.metrics.detection3d.naming import metric_token
 from autoware_ml.metrics.detection3d.observation import StreamObserver
+from autoware_ml.metrics.detection3d.stored_results import (
+    StoredDetectionResults,
+    covered_slice_key,
+)
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
+from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
 logger = logging.getLogger(__name__)
@@ -188,6 +197,78 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             self.add_state("pred_region_masks", default=[], dist_reduce_fx=None)
             self.add_state("region_available", default=[], dist_reduce_fx=None)
 
+        # Identities of the frames and boxes of this rank, aligned with the list states. They only
+        # go to the result files, so they are no synced state.
+        self._frame_ids: list[int | None] = []
+        self._gt_ids: list[Int64[torch.Tensor, " num_gt_boxes"]] = []
+
+    @property
+    def stores_results(self) -> bool:
+        """Whether every metric of the stage reads only what the result files hold."""
+        components = self.active_components()
+        return bool(components) and all(c.reads_stored_results for c in components)
+
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Match the frames of this rank and write a row for every box.
+
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+        """
+        for metric_filter, components in self._filter_groups(self.active_components()):
+            samples = self._collect_samples(metric_filter, with_ids=True)
+            if metric_filter.name:
+                frames.cover(
+                    covered_slice_key(self.prefix, metric_filter.name),
+                    [sample.frame_id for sample in samples],
+                )
+            if all(component.range_invariant for component in components):
+                continue
+            thresholds = sorted({t for c in components for t in c.match_thresholds})
+            for metric_range, suffix in self._stage_windows():
+                write_box_matches(
+                    writer,
+                    frames,
+                    MatchBucket(self.prefix, metric_filter.name, suffix),
+                    samples if metric_range is None else clip_to_range(samples, metric_range),
+                    self._report_names,
+                    thresholds,
+                    self.match_cost,
+                )
+
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        """Compute the metrics from the matches of every rank.
+
+        Args:
+            reader: Reader of the result files.
+
+        Returns:
+            The suite's report.
+        """
+        for metric_filter, _ in self._filter_groups(self.active_components()):
+            if metric_filter.name:
+                key = covered_slice_key(self.prefix, metric_filter.name)
+                self._log_filter_coverage(
+                    metric_filter, reader.num_scored_frames(key), reader.num_scored_frames()
+                )
+        return self._compute_report(
+            self.active_components(),
+            lambda metric_range, metric_filter: StoredDetectionResults(
+                reader,
+                MatchBucket(
+                    self.prefix,
+                    metric_filter.name,
+                    "" if metric_range is None else range_suffix(metric_range),
+                ),
+                self._report_names,
+            ),
+        )
+
+    @property
+    def _report_names(self) -> tuple[str, ...] | None:
+        """Class names of the reported labels, the behaviour groups in a grouped suite."""
+        return self._grouped_names if self._group_lut is not None else self.class_names
+
     def compute(self) -> MetricReport:
         """Log TTC frame coverage once per epoch, then run the metric groups.
 
@@ -243,6 +324,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
     def reset(self) -> None:
         """Clear the accumulated frames and forget what every stream observed."""
         super().reset()
+        self._frame_ids = []
+        self._gt_ids = []
         if self.observer is not None:
             self.observer.reset()
 
@@ -285,13 +368,18 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                 "carries no gt_num_points, the GT filter cannot be applied."
             )
 
+        # The matching of the result files runs on the host. A state that is gathered stays on the
+        # device of the model, where the collectives of the GPUs need it.
+        device = torch.device("cpu") if self.stores_results else None
         for i, frame in enumerate(output.frames):
             prediction = frame.predictions
-            frame_boxes = frame.gt_boxes.detach().to(dtype=torch.float32)
-            frame_labels = frame.gt_labels.detach().to(dtype=torch.long)
+            frame_boxes = frame.gt_boxes.detach().to(device=device, dtype=torch.float32)
+            frame_labels = frame.gt_labels.detach().to(device=device, dtype=torch.long)
+            self._frame_ids.append(frame.frame_id)
             self.unscored.append(torch.tensor([not frame.scored], device=frame_boxes.device))
             if not frame.scored:
-                self._append_unscored_frame(frame_boxes, prediction.bboxes_3d)
+                self._append_unscored_frame(frame_boxes, prediction.bboxes_3d.to(device=device))
+                self._gt_ids.append(torch.zeros(0, dtype=torch.long))
                 continue
             if self.class_names and labels_outside_classes(frame_labels, len(self.class_names)):
                 raise ValueError(
@@ -312,9 +400,10 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             # The boxes in range that only the point or the observation filter drops are ignored
             ignored = gt_keep_mask(frame_boxes, frame_labels, None, max_distances, 0) & ~keep
 
-            pred_boxes = prediction.bboxes_3d.detach().to(dtype=torch.float32)
-            pred_scores = prediction.scores_3d.detach().to(dtype=torch.float32)
-            pred_labels = prediction.labels_3d.detach().to(dtype=torch.long)
+            pred_boxes = prediction.bboxes_3d.detach().to(device=device, dtype=torch.float32)
+            pred_scores = prediction.scores_3d.detach().to(device=device, dtype=torch.float32)
+            pred_labels = prediction.labels_3d.detach().to(device=device, dtype=torch.long)
+            self._gt_ids.append(torch.nonzero(keep).flatten())
             gt_boxes = frame_boxes[keep]
             gt_labels = frame_labels[keep]
             ignored_gt_boxes = frame_boxes[ignored]
@@ -554,6 +643,26 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
         Returns:
             Detection state consumed by the configured metric components.
         """
+        samples = self._collect_samples(metric_filter)
+        if metric_range is not None:
+            samples = clip_to_range(samples, metric_range)
+        return Detection3DState(
+            samples=samples, class_names=self._report_names, match_cost=self.match_cost
+        )
+
+    def _collect_samples(
+        self, metric_filter: MetricFilter, with_ids: bool = False
+    ) -> list[Detection3DSample]:
+        """The scored frames of a slice, see :meth:`state_for`.
+
+        Args:
+            metric_filter: Filter of the slice.
+            with_ids: Whether the samples name their frame and boxes for the result files. Only
+                the frames of this rank have ids, so the state must not be gathered.
+
+        Returns:
+            One sample per frame.
+        """
         column = self._filter_index(metric_filter)
 
         samples = []
@@ -577,6 +686,9 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
             if self.collision is not None:
                 gt_ttc = self.gt_ttc[index].to("cpu", copy=True)
                 pred_ttc = self.pred_ttc[index].to("cpu", copy=True)
+            frame_id = self._frame_ids[index] if with_ids else None
+            pred_ids = torch.arange(len(pred_labels)) if with_ids else None
+            gt_ids = self._gt_ids[index].cpu() if with_ids else None
             ttc_covered = (
                 bool(self.ttc_covered[index].item()) if self.collision is not None else True
             )
@@ -594,6 +706,8 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                     gt_ttc = gt_ttc[gt_mask]
                 if pred_ttc is not None:
                     pred_ttc = pred_ttc[pred_mask]
+                if pred_ids is not None and gt_ids is not None:
+                    pred_ids, gt_ids = pred_ids[pred_mask], gt_ids[gt_mask]
             # Validated once at update, masking and folding keep every dtype and row count.
             samples.append(
                 Detection3DSample.model_construct(
@@ -607,15 +721,12 @@ class Detection3DMetricSuite(MetricSuite[Detection3DState]):
                     gt_ttc=gt_ttc,
                     pred_ttc=pred_ttc,
                     ttc_covered=ttc_covered,
+                    pred_ids=pred_ids,
+                    gt_ids=gt_ids,
+                    frame_id=frame_id,
                 )
             )
-        if metric_range is not None:
-            samples = clip_to_range(samples, metric_range)
-        return Detection3DState(
-            samples=samples,
-            class_names=self._grouped_names if self._group_lut is not None else self.class_names,
-            match_cost=self.match_cost,
-        )
+        return samples
 
     def _fold(self, labels: torch.Tensor) -> torch.Tensor:
         """Fold trained-class labels onto the behaviour taxonomy (identity if unset)."""

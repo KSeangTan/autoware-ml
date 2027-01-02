@@ -72,6 +72,15 @@ autoware-ml test --config-name <task>/<model>/<config> \
 
 The test command creates a dedicated MLflow run linked to the source training run.
 
+Detection results are written to the `eval/` folder of the run, see
+[Result files](../metrics/result_files.md). On several GPUs every rank waits up to
+`evaluation.sync_timeout_minutes` for the others, raise it for a split that needs longer:
+
+```bash
+autoware-ml train --config-name <task>/<model>/<config> \
+    evaluation.sync_timeout_minutes=120
+```
+
 ## Common Overrides
 
 Override any config value via command line:

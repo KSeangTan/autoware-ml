@@ -57,6 +57,8 @@ class Detection3DEvalFrame(BaseModel):
         the temporal state of the model only, carries no annotations, and the metrics leave it
         out.
       frame_meta: Pose, scene and lanelet map of the frame, when the dataset attaches them.
+      frame_id: Index of the frame in the evaluated split, when a dataset serves it. The result
+        files tell the frames apart by it.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -69,6 +71,7 @@ class Detection3DEvalFrame(BaseModel):
     is_padding: bool = False
     key_frame: bool
     frame_meta: InstanceOf[FrameMetaSample] | None = None
+    frame_id: int | None = None
 
     @property
     def scored(self) -> bool:
