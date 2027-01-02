@@ -27,7 +27,7 @@ from pydantic import BaseModel, ConfigDict
 
 from autoware_ml.metrics.base import Metric
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import hota_column
+from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable
 from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import (
     ClearMotCounts,
@@ -226,7 +226,7 @@ class StoredTrackingResults(TrackingResults):
 
     @staticmethod
     def _hota_row(row: Mapping[str, object]) -> HotaCurve:
-        columns = [row[hota_column(name)] for name in HotaCounts.model_fields]
+        columns = [row[TrackingCountsTable.hota_column(name)] for name in HotaCounts.model_fields]
         return HotaCurve(
             counts=tuple(
                 HotaCounts(**dict(zip(HotaCounts.model_fields, values, strict=True)))

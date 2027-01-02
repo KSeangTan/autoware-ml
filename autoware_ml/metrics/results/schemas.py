@@ -12,72 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tables of the result files and their columns.
+"""Base of the tables of the result files, and what the tables of every task share.
 
 Every rank writes one Parquet file per table, ``<table>_<split>_rank_<n>.parquet``, and the marker
-``rank_<n>.json`` once all of them are complete. Every table of frames or boxes repeats the columns
-of :data:`FRAME_FIELDS`, so a file can be read without the others. A row of ``tracking_counts``
-describes a whole stream instead.
+``rank_<n>.json`` once all of them are complete. A task keeps its tables in a ``schemas`` module in
+its own folder, as :mod:`autoware_ml.metrics.detection3d.schemas` does.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import dataclass
+from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from enum import Enum
-from typing import Self
+from pathlib import Path
+from typing import ClassVar, Self
 
 import pyarrow as pa
 from pydantic import BaseModel, ConfigDict
 
-from autoware_ml.metrics.detection3d.naming import threshold_token
-from autoware_ml.metrics.detection3d.structures import MatchErrors
-from autoware_ml.metrics.base import EvalStage, Metric
-from autoware_ml.metrics.tracking3d.structures import (
-    ClearMotCounts,
-    HotaCounts,
-    IdentityCounts,
-)
+from autoware_ml.metrics.base import EvalStage
 
 # Raised whenever a column is added, removed or changes its meaning. The reader refuses files of
 # another version.
 FORMAT_VERSION = 3
 
-_NAME = pa.dictionary(pa.int32(), pa.string())
-
-# Identity of a frame, the first columns of every table of frames or boxes. ``frame_id`` is the index of the frame in
-# the evaluated split. The other columns are null when the dataset attaches no frame metadata, and
-# ``stream_id`` is null as well for a model that does not stream.
-FRAME_FIELDS: tuple[pa.Field, ...] = (
-    pa.field("frame_id", pa.int64(), nullable=False),
-    pa.field("scene", _NAME),
-    pa.field("stream_id", pa.int64()),
-    pa.field("timestamp", pa.float64()),
-)
-
-_BOX_FIELDS: tuple[pa.Field, ...] = (
-    pa.field("label", pa.int32(), nullable=False),
-    pa.field("class_name", _NAME),
-    *(pa.field(name, pa.float32(), nullable=False) for name in ("x", "y", "z")),
-    *(pa.field(name, pa.float32(), nullable=False) for name in ("length", "width", "height")),
-    pa.field("yaw", pa.float32(), nullable=False),
-    # Null for a model or a dataset without velocities
-    pa.field("vx", pa.float32()),
-    pa.field("vy", pa.float32()),
-)
+# Type of a text column whose values repeat
+NAME_TYPE = pa.dictionary(pa.int32(), pa.string())
 
 
-class ResultTable(str, Enum):
-    """Tables a rank writes, one file each."""
+class ResultTable(ABC):
+    """A table a rank writes, one file each.
 
-    FRAMES = "frames"
-    DETECTION_MATCHES = "detection_matches"
-    TRACKING_COUNTS = "tracking_counts"
-    TRACKING_MATCHES = "tracking_matches"
-    BBOX_PREDICTIONS = "bbox_predictions"
-    BBOX_GT = "bbox_gt"
+    The class names the table, for the writer and the reader alike. An object also knows the
+    columns of one evaluation, which can depend on the metrics that read them.
 
-    def file_name(self, stage: EvalStage, rank: int) -> str:
+    Attributes:
+        name: Name of the table, the start of its file names.
+    """
+
+    name: ClassVar[str]
+
+    @classmethod
+    def file_name(cls, stage: EvalStage, rank: int) -> str:
         """Name of the file one rank writes this table to.
 
         Args:
@@ -87,14 +63,89 @@ class ResultTable(str, Enum):
         Returns:
             The file name.
         """
-        return f"{self.value}_{stage.value}_rank_{rank}.parquet"
+        return f"{cls.name}{cls._file_suffix(stage, rank)}"
+
+    @staticmethod
+    def files_of_rank(directory: Path, stage: EvalStage, rank: int) -> Sequence[Path]:
+        """Files of every table one rank completed.
+
+        Args:
+            directory: Folder of the evaluation.
+            stage: Evaluation stage.
+            rank: Rank that wrote the files.
+
+        Returns:
+            The paths.
+        """
+        return list(directory.glob(f"*{ResultTable._file_suffix(stage, rank)}"))
+
+    @staticmethod
+    def _file_suffix(stage: EvalStage, rank: int) -> str:
+        return f"_{stage.value}_rank_{rank}.parquet"
+
+    @abstractmethod
+    def schema(self) -> pa.Schema:
+        """Columns of the table."""
+
+    def merge(self, other: Self) -> Self:
+        """The table that holds the columns of two suites.
+
+        Args:
+            other: The same table of another suite.
+
+        Returns:
+            The table, this one unless its columns depend on the suite.
+        """
+        return self
 
 
-class BoxKind(str, Enum):
-    """What a row of ``detection_matches`` describes."""
+class FrameRowTable(ResultTable):
+    """A table whose rows describe a frame or a box of it.
 
-    PREDICTION = "pred"
-    GROUND_TRUTH = "gt"
+    Every such table repeats the columns of the frame, so a file can be read without the others.
+
+    Attributes:
+        FRAME_FIELDS: Identity of the frame, the first columns. ``frame_id`` is the index of the
+            frame in the evaluated split. The other columns are null when the dataset attaches no
+            frame metadata, and ``stream_id`` is null as well for a model that does not stream.
+    """
+
+    FRAME_FIELDS: ClassVar[tuple[pa.Field, ...]] = (
+        pa.field("frame_id", pa.int64(), nullable=False),
+        pa.field("scene", NAME_TYPE),
+        pa.field("stream_id", pa.int64()),
+        pa.field("timestamp", pa.float64()),
+    )
+
+    def schema(self) -> pa.Schema:
+        """Columns of the frame, then those of the table."""
+        return pa.schema((*self.FRAME_FIELDS, *self._fields()))
+
+    @abstractmethod
+    def _fields(self) -> Sequence[pa.Field]:
+        """Columns after the columns of the frame."""
+
+
+class FramesTable(FrameRowTable):
+    """Every evaluated frame, with or without boxes."""
+
+    name = "frames"
+
+    def _fields(self) -> Sequence[pa.Field]:
+        return (
+            # False for a frame between key frames, which no metric counts
+            pa.field("scored", pa.bool_(), nullable=False),
+            pa.field("num_predictions", pa.int32(), nullable=False),
+            pa.field("num_gt", pa.int32(), nullable=False),
+            # Filtered slices that cover the frame, as "<suite>/<slice>"
+            pa.field("covered_slices", pa.list_(pa.string()), nullable=False),
+            # Suites whose collision provider has a map of the scene
+            pa.field("ttc_suites", pa.list_(pa.string()), nullable=False),
+            # Row-major 4x4 pose of the frame in the map. Not a fixed-size list, Parquet cannot read
+            # one back that holds nulls.
+            pa.field("ego_pose", pa.list_(pa.float32())),
+            pa.field("map_path", NAME_TYPE),
+        )
 
 
 class MatchStatus(str, Enum):
@@ -131,7 +182,7 @@ class RankMarker(BaseModel):
     world_size: int
     epoch: int
     global_step: int
-    num_rows: dict[ResultTable, int]
+    num_rows: dict[str, int]
 
     @staticmethod
     def file_name(rank: int) -> str:
@@ -144,259 +195,3 @@ class RankMarker(BaseModel):
             The file name.
         """
         return f"rank_{rank}.json"
-
-
-@dataclass(frozen=True)
-class MatchLayout:
-    """Which match columns ``detection_matches`` holds.
-
-    Attributes:
-        thresholds: Thresholds of the matching within the classes, ascending.
-        error_thresholds: Thresholds the errors of the matches are held at, some of
-            ``thresholds``.
-        class_agnostic_thresholds: Thresholds of the matching that ignores the classes, ascending.
-        ttc: Whether the time-to-collision of every box is held.
-    """
-
-    thresholds: tuple[float, ...] = ()
-    error_thresholds: tuple[float, ...] = ()
-    class_agnostic_thresholds: tuple[float, ...] = ()
-    ttc: bool = False
-
-    @classmethod
-    def of_metrics(cls, metrics: Iterable[Metric]) -> Self:
-        """The columns some metrics read.
-
-        Args:
-            metrics: The metrics.
-
-        Returns:
-            The layout.
-        """
-        metrics = tuple(metrics)
-        errors = {t for metric in metrics for t in metric.error_thresholds}
-        return cls(
-            thresholds=tuple(sorted(errors.union(*(m.match_thresholds for m in metrics)))),
-            error_thresholds=tuple(sorted(errors)),
-            class_agnostic_thresholds=tuple(
-                sorted({t for metric in metrics for t in metric.class_agnostic_thresholds})
-            ),
-            ttc=any(metric.needs_ttc for metric in metrics),
-        )
-
-
-def status_column(threshold: float) -> str:
-    """Column of the match status at a threshold, e.g. ``status_0p5m``.
-
-    Args:
-        threshold: Match threshold in meters.
-
-    Returns:
-        The column name.
-    """
-    return f"status_{threshold_token(threshold)}"
-
-
-def matched_id_column(threshold: float) -> str:
-    """Column of the id of the box on the other side of a match at a threshold.
-
-    Args:
-        threshold: Match threshold in meters.
-
-    Returns:
-        The column name.
-    """
-    return f"matched_id_{threshold_token(threshold)}"
-
-
-def matched_score_column(threshold: float) -> str:
-    """Column of the score of the prediction a ground truth box is matched with at a threshold.
-
-    Args:
-        threshold: Match threshold in meters.
-
-    Returns:
-        The column name.
-    """
-    return f"matched_score_{threshold_token(threshold)}"
-
-
-def error_column(error: str, threshold: float) -> str:
-    """Column of one error of the matches at a threshold, e.g. ``translation_error_2m``.
-
-    Args:
-        error: Name of the error, a field of :class:`MatchErrors`.
-        threshold: Match threshold in meters.
-
-    Returns:
-        The column name.
-    """
-    return f"{error}_{threshold_token(threshold)}"
-
-
-def class_agnostic_column(column: str) -> str:
-    """Column of the matching that ignores the classes, e.g. ``class_agnostic_status_2m``.
-
-    Args:
-        column: The column of the matching within the classes.
-
-    Returns:
-        The column name.
-    """
-    return f"class_agnostic_{column}"
-
-
-def matched_label_column(threshold: float) -> str:
-    """Column of the class of the box on the other side of a class-agnostic match.
-
-    Args:
-        threshold: Match threshold in meters.
-
-    Returns:
-        The column name.
-    """
-    return class_agnostic_column(f"matched_label_{threshold_token(threshold)}")
-
-
-def hota_column(count: str) -> str:
-    """Column of one HOTA count, a list over the localization thresholds, e.g. ``hota_tp``.
-
-    Args:
-        count: Name of the count, a field of :class:`HotaCounts`.
-
-    Returns:
-        The column name.
-    """
-    return f"hota_{count}"
-
-
-def _count_fields(counts_type: type[BaseModel], nullable: bool) -> tuple[pa.Field, ...]:
-    """One column per count, sums of distances and ratios in double precision."""
-    return tuple(
-        pa.field(name, pa.float64() if field.annotation is float else pa.int64(), nullable=nullable)
-        for name, field in counts_type.model_fields.items()
-    )
-
-
-def _tracking_counts_schema() -> pa.Schema:
-    return pa.schema(
-        (
-            pa.field("scene", _NAME, nullable=False),
-            pa.field("stream_id", pa.int64(), nullable=False),
-            # Scored frames of the stream
-            pa.field("num_frames", pa.int32(), nullable=False),
-            pa.field("suite", _NAME, nullable=False),
-            pa.field("label", pa.int32(), nullable=False),
-            pa.field("class_name", _NAME, nullable=False),
-            # Score from which a tracked box counts
-            pa.field("score_threshold", pa.float64(), nullable=False),
-            *_count_fields(ClearMotCounts, nullable=False),
-            # Null when no metric of the suite reads them, and at the thresholds of the sweep
-            *_count_fields(IdentityCounts, nullable=True),
-            # Not fixed-size lists, Parquet cannot read one back that holds nulls
-            *(
-                pa.field(hota_column(field.name), pa.list_(field.type))
-                for field in _count_fields(HotaCounts, nullable=True)
-            ),
-        )
-    )
-
-
-def _match_fields(threshold: float) -> tuple[pa.Field, ...]:
-    return (
-        pa.field(status_column(threshold), _NAME),
-        pa.field(matched_id_column(threshold), pa.int32()),
-        pa.field(matched_score_column(threshold), pa.float32()),
-    )
-
-
-def table_schema(table: ResultTable, match_layout: MatchLayout) -> pa.Schema:
-    """Columns of one table.
-
-    Args:
-        table: The table.
-        match_layout: Match columns of ``detection_matches``.
-
-    Returns:
-        The Arrow schema.
-    """
-    if table is ResultTable.TRACKING_COUNTS:
-        return _tracking_counts_schema()
-    if table is ResultTable.FRAMES:
-        fields = (
-            # False for a frame between key frames, which no metric counts
-            pa.field("scored", pa.bool_(), nullable=False),
-            pa.field("num_predictions", pa.int32(), nullable=False),
-            pa.field("num_gt", pa.int32(), nullable=False),
-            # Filtered slices that cover the frame, as "<suite>/<slice>"
-            pa.field("covered_slices", pa.list_(pa.string()), nullable=False),
-            # Suites whose collision provider has a map of the scene
-            pa.field("ttc_suites", pa.list_(pa.string()), nullable=False),
-            # Row-major 4x4 pose of the frame in the map. Not a fixed-size list, Parquet cannot read
-            # one back that holds nulls.
-            pa.field("ego_pose", pa.list_(pa.float32())),
-            pa.field("map_path", _NAME),
-        )
-    elif table is ResultTable.DETECTION_MATCHES:
-        fields = (
-            pa.field("suite", _NAME, nullable=False),
-            # Empty for the whole scene and for the unclipped window
-            pa.field("slice", _NAME, nullable=False),
-            pa.field("window", _NAME, nullable=False),
-            pa.field("label", pa.int32(), nullable=False),
-            pa.field("class_name", _NAME, nullable=False),
-            pa.field("kind", _NAME, nullable=False),
-            # Row of the box among the predictions, or the ground truth boxes, of its frame
-            pa.field("pred_id", pa.int32()),
-            pa.field("gt_id", pa.int32()),
-            pa.field("score", pa.float32()),
-            # Time-to-collision to ego in seconds, infinite for a box that cannot be reached and
-            # NaN for a prediction no metric reads it of
-            *((pa.field("ttc", pa.float32()),) if match_layout.ttc else ()),
-            *(field for t in match_layout.thresholds for field in _match_fields(t)),
-            # In double precision, the metrics average them
-            *(
-                pa.field(error_column(error, threshold), pa.float64())
-                for threshold in match_layout.error_thresholds
-                for error in MatchErrors._fields
-            ),
-            *(
-                field
-                for threshold in match_layout.class_agnostic_thresholds
-                for field in (
-                    *(f.with_name(class_agnostic_column(f.name)) for f in _match_fields(threshold)),
-                    pa.field(matched_label_column(threshold), pa.int32()),
-                )
-            ),
-        )
-    elif table is ResultTable.TRACKING_MATCHES:
-        fields = (
-            pa.field("suite", _NAME, nullable=False),
-            pa.field("label", pa.int32(), nullable=False),
-            pa.field("class_name", _NAME, nullable=False),
-            pa.field("status", _NAME, nullable=False),
-            # Rows of the boxes in their frame, as in the box tables. Null on the side without one
-            pa.field("gt_id", pa.int32()),
-            pa.field("pred_id", pa.int32()),
-            pa.field("instance_id", pa.int64()),
-            pa.field("track_id", pa.int64()),
-            pa.field("score", pa.float32()),
-            # BEV center distance of a matched pair in meters
-            pa.field("distance", pa.float64()),
-            pa.field("id_switch", pa.bool_(), nullable=False),
-            pa.field("fragmentation", pa.bool_(), nullable=False),
-        )
-    elif table is ResultTable.BBOX_PREDICTIONS:
-        fields = (
-            pa.field("pred_id", pa.int32(), nullable=False),
-            pa.field("score", pa.float32(), nullable=False),
-            *_BOX_FIELDS,
-        )
-    else:
-        fields = (
-            pa.field("gt_id", pa.int32(), nullable=False),
-            *_BOX_FIELDS,
-            pa.field("num_points", pa.int32()),
-            pa.field("instance_id", pa.int64()),
-        )
-    return pa.schema((*FRAME_FIELDS, *fields))

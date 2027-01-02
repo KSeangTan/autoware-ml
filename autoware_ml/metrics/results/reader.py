@@ -27,8 +27,10 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 from jaxtyping import Bool
 
-from autoware_ml.metrics.results.schemas import FORMAT_VERSION, RankMarker, ResultTable
 from autoware_ml.metrics.base import EvalStage
+from autoware_ml.metrics.detection3d.schemas import DetectionMatchesTable
+from autoware_ml.metrics.results.schemas import FORMAT_VERSION, FramesTable, RankMarker, ResultTable
+from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable
 
 logger = logging.getLogger(__name__)
 
@@ -84,7 +86,7 @@ class ResultReader:
         self._frames, self._repeated = self._read_frames(num_expected_frames)
         self._match_files: list[pq.ParquetFile] = []
         self._row_groups: dict[_GroupKey, list[tuple[int, int]]] = {}
-        if ResultTable.DETECTION_MATCHES in self._markers[0].num_rows:
+        if DetectionMatchesTable.name in self._markers[0].num_rows:
             self._index_matches()
 
     def _read_marker(self, rank: int) -> RankMarker:
@@ -103,11 +105,11 @@ class ResultReader:
             )
         return marker
 
-    def _open(self, table: ResultTable, rank: int) -> pq.ParquetFile:
+    def _open(self, table: type[ResultTable], rank: int) -> pq.ParquetFile:
         """Open one file and check that it holds the rows its rank wrote."""
         path = self.directory / table.file_name(self.stage, rank)
         file = pq.ParquetFile(path)
-        expected = self._markers[rank].num_rows[table]
+        expected = self._markers[rank].num_rows[table.name]
         if file.metadata.num_rows != expected:
             raise ValueError(f"{path} holds {file.metadata.num_rows} rows, rank wrote {expected}.")
         return file
@@ -118,7 +120,7 @@ class ResultReader:
         Returns:
             The frames without repeated ones, and per rank the ids of its repeated frames.
         """
-        tables = [self._open(ResultTable.FRAMES, rank).read() for rank in range(self.world_size)]
+        tables = [self._open(FramesTable, rank).read() for rank in range(self.world_size)]
         seen = np.zeros(0, dtype=np.int64)
         kept: list[pa.Table] = []
         repeated: list[pa.Array] = []
@@ -148,7 +150,7 @@ class ResultReader:
     def _index_matches(self) -> None:
         """Note which row groups hold which bucket and class, from the statistics of the files."""
         for rank in range(self.world_size):
-            file = self._open(ResultTable.DETECTION_MATCHES, rank)
+            file = self._open(DetectionMatchesTable, rank)
             self._match_files.append(file)
             columns = [file.schema_arrow.get_field_index(name) for name in _GROUP_COLUMNS]
             for index in range(file.metadata.num_row_groups):
@@ -250,7 +252,7 @@ class ResultReader:
             )
         tables = []
         for rank in range(self.world_size):
-            with self._open(ResultTable.TRACKING_COUNTS, rank) as file:
+            with self._open(TrackingCountsTable, rank) as file:
                 table = file.read()
             tables.append(table.filter(pc.equal(table["suite"], suite)))
         return pa.concat_tables(tables)

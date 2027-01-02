@@ -53,13 +53,14 @@ from autoware_ml.metrics.detection3d.matching import (
 )
 from autoware_ml.metrics.detection3d.naming import metric_token
 from autoware_ml.metrics.detection3d.observation import StreamObserver
+from autoware_ml.metrics.detection3d.schemas import DetectionMatchesTable
 from autoware_ml.metrics.detection3d.stored_results import StoredDetectionResults
 from autoware_ml.metrics.detection3d.structures import Detection3DSample
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
-from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
@@ -208,9 +209,9 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
             writes_boxes: Unused, the matches are the only table of the suite.
 
         Returns:
-            The table of the matches.
+            The table of the matches, with the columns the metrics of the stage read.
         """
-        return [ResultTable.DETECTION_MATCHES]
+        return [DetectionMatchesTable.of_metrics(self.active_components())]
 
     def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
         """Match the frames of this rank and write a row for every box.
@@ -238,12 +239,12 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
                 )
             if all(component.range_invariant for component in components):
                 continue
-            layout = MatchLayout.of_metrics(components)
+            table = DetectionMatchesTable.of_metrics(components)
             for metric_range, suffix in self._stage_windows():
                 match_writer.write(
                     MatchBucket(self.prefix, metric_filter.name, suffix),
                     samples if metric_range is None else clip_to_range(samples, metric_range),
-                    layout,
+                    table,
                 )
 
     def finalize(self, reader: ResultReader) -> MetricReport:

@@ -23,13 +23,14 @@ from pathlib import Path
 
 from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.detection3d.box_tables import BoxTableWriter
+from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable, BoxPredictionsTable
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
@@ -53,13 +54,22 @@ def result_tables(
         box_table_stages: Stages the boxes and the tracking matches are written at.
 
     Returns:
-        The tables, none when no suite stores results and no box table is asked for.
+        The tables, each once with the columns of every suite, none when no suite stores results
+        and no box table is asked for.
     """
     writes_boxes = stage in box_table_stages
-    tables = [table for s in _stored_suites(suites) for table in s.result_tables(writes_boxes)]
+    tables: list[ResultTable] = [
+        table for s in _stored_suites(suites) for table in s.result_tables(writes_boxes)
+    ]
     if writes_boxes and any(isinstance(s, Detection3DMetricSuite) for s in suites):
-        tables += [ResultTable.BBOX_PREDICTIONS, ResultTable.BBOX_GT]
-    return list(dict.fromkeys([ResultTable.FRAMES, *tables])) if tables else []
+        tables += [BoxPredictionsTable(), BoxGroundTruthTable()]
+    if not tables:
+        return []
+    merged: dict[type[ResultTable], ResultTable] = {FramesTable: FramesTable()}
+    for table in tables:
+        known = merged.get(type(table))
+        merged[type(table)] = table if known is None else known.merge(table)
+    return list(merged.values())
 
 
 class ResultRecorder:
@@ -100,9 +110,6 @@ class ResultRecorder:
             exchange.rank,
             exchange.world_size,
             tables,
-            MatchLayout.of_metrics(
-                component for suite in self._suites for component in suite.active_components()
-            ),
         )
         box_class_names = next(
             (suite.class_names for suite in suites if isinstance(suite, Detection3DMetricSuite)),
@@ -126,7 +133,7 @@ class ResultRecorder:
             for lane, frame in enumerate(eval_output.detection3d.frames)
             if (record := self._frames.add(lane, frame)) is not None
         ]
-        if ResultTable.BBOX_PREDICTIONS in self._writer.tables:
+        if BoxPredictionsTable in self._writer.tables:
             self._box_writer.append(added)
 
     def reports(

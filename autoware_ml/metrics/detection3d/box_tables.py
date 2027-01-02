@@ -23,9 +23,9 @@ import pyarrow as pa
 import torch
 from jaxtyping import Float32
 
+from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable, BoxPredictionsTable
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame
 from autoware_ml.metrics.results.frame_log import FrameColumns, FrameRecord
-from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
 
 _BOX_COLUMNS = ("x", "y", "z", "length", "width", "height", "yaw")
@@ -56,7 +56,7 @@ class BoxTableWriter:
         info = FrameColumns([record for record, _ in frames])
         evaluated = [frame for _, frame in frames]
         self._writer.append(
-            ResultTable.BBOX_PREDICTIONS,
+            BoxPredictionsTable,
             {
                 **self._box_columns(
                     info,
@@ -83,7 +83,7 @@ class BoxTableWriter:
         ):
             if all(value is not None for value in values):
                 columns[name] = pa.array(self._join(values))
-        self._writer.append(ResultTable.BBOX_GT, columns)
+        self._writer.append(BoxGroundTruthTable, columns)
 
     @staticmethod
     def _join(tensors: Sequence[torch.Tensor]) -> np.ndarray:

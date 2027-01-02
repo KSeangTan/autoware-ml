@@ -32,6 +32,7 @@ from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSa
 from autoware_ml.metrics.base import EvalStage, Metric
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.detection3d.box_counts import BoxCounts
+from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_mixin import MetricEvalMixin
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame
@@ -40,7 +41,7 @@ from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
-from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
     evaluation_trainer,
@@ -49,6 +50,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
 from autoware_ml.metrics.tracking3d.hota import Hota
 from autoware_ml.metrics.tracking3d.idf1 import Idf1
 from autoware_ml.metrics.tracking3d.mota import Mota
+from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.suite import TrackingMetricSuite
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 from autoware_ml.utils.tests.distributed_fixtures import GLOO_AVAILABLE, spawn_gloo_workers
@@ -222,7 +224,7 @@ class StoredTrackingTestCase(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.directory = Path(directory.name)
 
-    def rows(self, table: ResultTable, stage: EvalStage = EvalStage.TEST) -> list[dict]:
+    def rows(self, table: type[ResultTable], stage: EvalStage = EvalStage.TEST) -> list[dict]:
         """Rows of a table of rank 0."""
         return pq.read_table(self.directory / table.file_name(stage, 0)).to_pylist()
 
@@ -243,11 +245,11 @@ class TestSameMetricsAsInMemory(StoredTrackingTestCase):
         self.assertEqual(actual, expected)
         self.assertGreater(actual["id_switches"], 0.0)
         self.assertGreater(actual["hota"], 0.0)
-        counts = self.rows(ResultTable.TRACKING_COUNTS)
+        counts = self.rows(TrackingCountsTable)
         # The gap cuts every scene in two
         self.assertEqual(len({row["stream_id"] for row in counts}), 2 * _NUM_SCENES)
         self.assertEqual({row["score_threshold"] for row in counts}, {0.1, 0.3, 0.6})
-        frames = {(row["stream_id"], row["scene"]) for row in self.rows(ResultTable.FRAMES)}
+        frames = {(row["stream_id"], row["scene"]) for row in self.rows(FramesTable)}
         self.assertEqual({(row["stream_id"], row["scene"]) for row in counts}, frames)
 
     @unittest.skipUnless(GLOO_AVAILABLE, "gloo backend unavailable")
@@ -327,9 +329,9 @@ class TestModelEvaluation(StoredTrackingTestCase):
         self.assertEqual(model.logged["test/track/id_switches"], 0.0)
         self.assertEqual(model.logged["test/det3d/num_gts_car"], 2.0)
         self.directory = next((self.directory / "eval").iterdir())
-        rows = self.rows(ResultTable.FRAMES)
+        rows = self.rows(FramesTable)
         self.assertEqual([row["stream_id"] for row in rows], [0, 0, 1])
-        self.assertEqual(len(self.rows(ResultTable.BBOX_GT)), 3)
+        self.assertEqual(len(self.rows(BoxGroundTruthTable)), 3)
 
 
 class TestTrackingTables(StoredTrackingTestCase):
@@ -362,7 +364,7 @@ class TestTrackingTables(StoredTrackingTestCase):
             "id_switch",
             "fragmentation",
         )
-        rows = self.rows(ResultTable.TRACKING_MATCHES)
+        rows = self.rows(TrackingMatchesTable)
 
         self.assertEqual(
             [tuple(row[column] for column in columns) for row in rows],
@@ -387,9 +389,9 @@ class TestTrackingTables(StoredTrackingTestCase):
             with self.subTest(stage=stage):
                 suite = _suite()
                 suite.bind_stage(stage)
-                tables = result_tables([suite], stage, (EvalStage.TEST,))
-                self.assertIn(ResultTable.TRACKING_COUNTS, tables)
-                self.assertEqual(ResultTable.TRACKING_MATCHES in tables, writes_matches)
+                tables = [type(t) for t in result_tables([suite], stage, (EvalStage.TEST,))]
+                self.assertIn(TrackingCountsTable, tables)
+                self.assertEqual(TrackingMatchesTable in tables, writes_matches)
 
     def test_only_the_counts_a_metric_reads_are_written(self) -> None:
         """
@@ -398,7 +400,7 @@ class TestTrackingTables(StoredTrackingTestCase):
         """
         suite = _suite(components=[Idf1()], sweep_score_thresholds=(0.1,))
         report = _record(suite, [[_frame(0, [(0.0, 1)], [(0.5, 5, 0.9)])]], self.directory, 1)
-        rows = self.rows(ResultTable.TRACKING_COUNTS)
+        rows = self.rows(TrackingCountsTable)
 
         self.assertEqual(report["idf1"], 1.0)
         self.assertEqual([row["score_threshold"] for row in rows], [0.3])
@@ -413,7 +415,7 @@ class TestTrackingTables(StoredTrackingTestCase):
         """
         report = _record(_suite(), [[_frame(0, [], [])]], self.directory, 1)
 
-        self.assertEqual(self.rows(ResultTable.TRACKING_COUNTS), [])
+        self.assertEqual(self.rows(TrackingCountsTable), [])
         self.assertEqual(report["num_gt"], 0.0)
         self.assertIsNone(report["mota"])
 

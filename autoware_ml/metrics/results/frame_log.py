@@ -26,7 +26,7 @@ from jaxtyping import Int64
 
 from autoware_ml.metrics.detection3d.observation import StreamIds
 from autoware_ml.metrics.eval_output import Detection3DEvalFrame
-from autoware_ml.metrics.results.schemas import FRAME_FIELDS, ResultTable
+from autoware_ml.metrics.results.schemas import FrameRowTable, FramesTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
@@ -68,7 +68,7 @@ class FrameColumns:
         """
         self._columns = {
             field.name: _to_arrow([getattr(record, field.name) for record in records], field.type)
-            for field in FRAME_FIELDS
+            for field in FrameRowTable.FRAME_FIELDS
         }
 
     def take(self, positions: Int64[np.ndarray, " num_rows"]) -> dict[str, pa.Array]:
@@ -205,7 +205,7 @@ class FrameLog:
         columns: Mapping[str, Sequence[object]] = FrameRecord(*zip(*self._records))._asdict()
         name = pa.string()
         writer.write(
-            ResultTable.FRAMES,
+            FramesTable,
             {
                 **FrameColumns(self._records).take(np.arange(len(self._records))),
                 "scored": pa.array(columns["scored"], pa.bool_()),

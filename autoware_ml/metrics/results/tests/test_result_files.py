@@ -27,10 +27,11 @@ import torch
 from pydantic import ValidationError
 
 from autoware_ml.metrics.base import EvalStage
+from autoware_ml.metrics.detection3d.schemas import DetectionMatchesTable
 from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
+from autoware_ml.metrics.results.schemas import FramesTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 from autoware_ml.metrics.tests.eval_output_fixtures import (
@@ -58,8 +59,7 @@ class ResultFilesTestCase(unittest.TestCase):
             EvalStage.VAL,
             rank,
             world_size,
-            [ResultTable.FRAMES, ResultTable.DETECTION_MATCHES],
-            MatchLayout(thresholds=(0.5,)),
+            [FramesTable(), DetectionMatchesTable(thresholds=(0.5,))],
         )
         frames = FrameLog(stream_continuity=None)
         for frame_id in frame_ids:
@@ -145,9 +145,7 @@ class TestFrameCheck(ResultFilesTestCase):
                     frame_id=frame_id,
                 ),
             )
-        writer = ResultWriter(
-            self.directory, EvalStage.VAL, 0, 1, [ResultTable.FRAMES], MatchLayout()
-        )
+        writer = ResultWriter(self.directory, EvalStage.VAL, 0, 1, [FramesTable()])
         frames.write(writer)
         writer.finish(epoch=0, global_step=0)
 
