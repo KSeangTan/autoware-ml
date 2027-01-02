@@ -40,8 +40,6 @@ from autoware_ml.metrics.report import MetricReport
 class HeadingFlipRate(Metric[DetectionResults]):
     """Per-class fraction (and count) of true positives with a reversed heading."""
 
-    reads_stored_results = True
-
     def __init__(
         self,
         tp_threshold: float = DEFAULT_TP_THRESHOLD,

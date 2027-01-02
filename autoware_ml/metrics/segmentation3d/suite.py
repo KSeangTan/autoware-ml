@@ -16,17 +16,16 @@
 
 ``Segmentation3DConfusionMatrixMetricSuite`` accumulates one fixed-size confusion
 matrix per (filter, range) bucket in a single stacked ``(F+1, R+1, C, C)``
-``"sum"`` state, where slice ``[0, 0]`` is whole-scene, filter slices 1..F are the
+state, where slice ``[0, 0]`` is whole-scene, filter slices 1..F are the
 configured evaluation filters (region / corridor / collision) and range slices 1..R the
-radial windows, so memory never grows with the dataset and torchmetrics sums the
-matrices across ranks exactly. The frame count comes from the base suite's counters.
+radial windows. The frame count comes from the base suite's counters.
 Per-point filter membership is resolved at ``update`` from each segmentation frame's
 metadata (where the ego pose lives), which is what lets a bounded matrix support the
 filter axis at all. It knows nothing about which metrics run: it hands each a ``ConfusionState``.
 
-When every metric of the stage reads the result files, each rank writes the matrix of every frame
-it evaluated, and rank 0 adds them up. The rows name their frame, so a frame the sampler gave to two
-ranks counts once and the files hold the scores of every scene.
+Each rank writes the matrix of every frame it evaluated, and rank 0 adds them up. The rows name
+their frame, so a frame the sampler gave to two ranks counts once and the files hold the scores of
+every scene.
 """
 
 from __future__ import annotations
@@ -126,7 +125,7 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
 
         # One matrix per (filter, range) bucket. Accumulation always uses the
         # trained classes and the behaviour-group fold is a compute-time view, so
-        # the synced state is identical with or without grouping.
+        # the accumulated state is identical with or without grouping.
         self.add_state(
             "confusion",
             default=torch.zeros(
@@ -136,10 +135,8 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
                 num_classes,
                 dtype=torch.long,
             ),
-            dist_reduce_fx="sum",
         )
-        # Matrices of the frames of this rank. They only go to the result files, so they are no
-        # synced state.
+        # Matrices of the frames of this rank. They only go to the result files.
         self._frame_cells: list[_FrameCells] = []
 
     def reset(self) -> None:
@@ -167,7 +164,6 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
             eval_output: The typed eval output the model built for one batch.
         """
         active_filter_keys = self._stage_filter_keys()
-        stores_results = self.stores_results
         for frame in self._scored_frames(eval_output):
             predictions = frame.pred.detach().reshape(-1)
             targets = frame.target.detach().reshape(-1)
@@ -198,7 +194,7 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
                 keep = self._keep_points(metric_filter, xyz, frame.frame_meta, host_xyz)
                 self._accumulate(counts, index + 1, predictions[keep], targets[keep], coord[keep])
             self.confusion += counts
-            if stores_results and frame.frame_id is not None:
+            if frame.frame_id is not None:
                 flat = counts.flatten()
                 cells = torch.nonzero(flat).flatten()
                 self._frame_cells.append(
@@ -245,7 +241,7 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
             The confusion state for the bucket.
         """
         # Indexing the stacked state gives a view of it, so copy: an in-place edit of one
-        # bucket's matrix must not reach the synced state.
+        # bucket's matrix must not reach the accumulated state.
         confusion = self.confusion[self._bucket(metric_range, metric_filter)].clone()
         return self._confusion_state(confusion, self.frame_count(metric_filter))
 

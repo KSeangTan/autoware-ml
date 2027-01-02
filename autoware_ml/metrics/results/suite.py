@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Base of the metric suites that go through the result files."""
+"""Base of the metric suites of an evaluation, which goes through the result files."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from autoware_ml.metrics.results.writer import ResultWriter
 
 
 class StoredResultSuite(MetricSuite[StateT]):
-    """A suite whose ranks write what the metrics read, instead of gathering their state.
+    """A suite whose ranks write what the metrics read.
 
     Every rank calls :meth:`compute_local` for its own frames, and rank 0 computes the metrics in
     :meth:`finalize` from the files of all ranks.
@@ -45,7 +45,7 @@ class StoredResultSuite(MetricSuite[StateT]):
         """
         super().__init__(*args, **kwargs)
         # Frames of this rank that every filter covers, by the cache key of the filter. They only
-        # go to the result files, so they are no synced state.
+        # go to the result files.
         self._covered_frames: dict[str, list[int]] = {}
 
     def reset(self) -> None:
@@ -56,12 +56,6 @@ class StoredResultSuite(MetricSuite[StateT]):
     def _reported_components(self) -> list[Metric[StateT]]:
         """Components of every view of the suite that report at its stage."""
         return [c for c in self._filterable_components() if self._stage in c.stages]
-
-    @property
-    def stores_results(self) -> bool:
-        """Whether every metric of the stage reads only what the result files hold."""
-        components = self._reported_components()
-        return bool(components) and all(c.reads_stored_results for c in components)
 
     def _register_component_filters(self) -> None:
         """Collect the distinct filters, see :meth:`MetricSuite._register_component_filters`.

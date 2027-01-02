@@ -103,7 +103,6 @@ class TrackingMetric(Metric[TrackingResults]):
         needs_hota_curves: Whether the metric reads the HOTA counts.
     """
 
-    reads_stored_results = True
     needs_score_sweep: ClassVar[bool] = False
     needs_identity_counts: ClassVar[bool] = False
     needs_hota_curves: ClassVar[bool] = False

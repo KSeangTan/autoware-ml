@@ -51,6 +51,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
 from autoware_ml.metrics.tracking3d.hota import Hota
 from autoware_ml.metrics.tracking3d.idf1 import Idf1
 from autoware_ml.metrics.tracking3d.mota import Mota
+from autoware_ml.metrics.tracking3d.results import TrackingMetric
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.suite import TrackingMetricSuite
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
@@ -419,24 +420,21 @@ class TestTrackingTables(StoredTrackingTestCase):
         self.assertEqual(report["num_gt"], 0.0)
         self.assertIsNone(report["mota"])
 
-    def test_a_metric_that_reads_the_frames_gathers(self) -> None:
+    def test_a_metric_that_reads_the_frames_is_refused(self) -> None:
         """
-        Input: a suite with a metric that does not read the counts alone.
-        Expected: the suite writes no files.
+        Input: a suite with a metric that reads the frames in memory.
+        Expected: AttributeError naming what the files do not hold.
         """
 
-        class _Frames(Metric):
+        class _Frames(TrackingMetric):
             def evaluate(self, state, stage) -> MetricReport:
                 report = MetricReport()
                 report.record("num_frames", float(sum(len(stream) for stream in state.streams)))
                 return report
 
-        suite = _suite(components=[Mota(), _Frames()])
-        self.assertFalse(suite.stores_results)
-        config = EvaluationConfig(box_table_stages=())
-        self.assertEqual(evaluation_tables(suite, EvalStage.TEST, config), [])
-        suite.update(detection_eval_output([_frame(0, [(0.0, 1)], [(0.5, 5, 0.9)])]))
-        self.assertEqual(_values(suite.result(EvalStage.TEST))["num_frames"], 1.0)
+        frames = [_frame(0, [(0.0, 1)], [(0.5, 5, 0.9)])]
+        with self.assertRaisesRegex(AttributeError, "streams"):
+            _record(_suite(components=[Mota(), _Frames()]), [frames], self.directory, 1)
 
     def test_frames_on_two_ranks_are_refused(self) -> None:
         """

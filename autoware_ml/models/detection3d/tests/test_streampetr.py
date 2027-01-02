@@ -32,6 +32,7 @@ import onnxruntime
 import torch
 import torch.nn as nn
 
+from autoware_ml.datamodule.streaming_data_module import StreamingDataModule
 from autoware_ml.dataclasses.batch.detection2d import Detection2DGTBatch, Detection2DGTSample
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaBatch
 from autoware_ml.dataclasses.geometry.images import ImageGTBatch
@@ -39,6 +40,13 @@ from autoware_ml.dataclasses.models.detection3d.predictions import Detection3DSa
 from autoware_ml.dataclasses.models.model_batch_inputs import ModelBatchInputs
 from autoware_ml.metrics.base import EvalStage, MetricFilter, MetricRange, MetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.reader import ResultReader
+from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.metrics.tests.eval_output_fixtures import evaluation_trainer
 from autoware_ml.models.common.necks.lss_fpn import GeneralizedLSSFPN
 from autoware_ml.models.detection2d.heads.focal2d import FocalHead2D
 from autoware_ml.models.detection3d.heads.streampetr import StreamPETRHead
@@ -102,7 +110,7 @@ class _TinyMultiScaleBackbone(torch.nn.Module):
         return c3, c4, c5
 
 
-class _ResetCountingSuite(MetricSuite[None]):
+class _ResetCountingSuite(StoredResultSuite[None]):
     """A stateless suite that only counts how often it is reset."""
 
     prefix = "fake"
@@ -133,6 +141,17 @@ class _ResetCountingSuite(MetricSuite[None]):
 
     def requirements(self) -> MetricRequirements:
         return MetricRequirements()
+
+    def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
+        del writes_boxes
+        return []
+
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        del writer, frames
+
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        del reader
+        return MetricReport()
 
 
 def _build_model(
@@ -1201,6 +1220,11 @@ class TestStreamPETRPhaseHooks(unittest.TestCase):
         val_suite = model._stage_suites(EvalStage.VAL)[0]
         test_suite = model._stage_suites(EvalStage.TEST)[0]
         resets_after_construction = (val_suite.resets, test_suite.resets)
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        model.trainer = evaluation_trainer(directory.name, num_frames=1)
+        model.trainer.datamodule = mock.Mock(spec=StreamingDataModule)
+        model.setup("validate")
 
         model.on_validation_epoch_start()
         model.on_test_epoch_start()

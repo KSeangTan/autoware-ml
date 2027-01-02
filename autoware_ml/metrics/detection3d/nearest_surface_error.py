@@ -39,8 +39,6 @@ class NearestSurfaceError(Metric[DetectionResults]):
     tails), the worst absolute error, and the signed mean bias.
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         tp_threshold: float = DEFAULT_TP_THRESHOLD,

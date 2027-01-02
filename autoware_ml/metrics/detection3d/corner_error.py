@@ -35,8 +35,6 @@ from autoware_ml.metrics.report import MetricReport
 class CornerError(Metric[DetectionResults]):
     """Mean / p95 / max true-positive corner displacement, per class (meters)."""
 
-    reads_stored_results = True
-
     def __init__(
         self,
         tp_threshold: float = DEFAULT_TP_THRESHOLD,

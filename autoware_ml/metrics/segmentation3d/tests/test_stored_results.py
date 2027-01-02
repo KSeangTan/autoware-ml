@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import tempfile
 import unittest
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import lightning as L
@@ -488,38 +488,17 @@ class TestJointModel(_ResultFilesTestCase):
                 _record(self.directory / name, self._suites(), batches, 2)
 
 
-class _PointsMean(Metric):
-    """A metric that reads the points and not the files."""
-
-    def evaluate(self, state: object, stage: EvalStage) -> MetricReport:
-        return MetricReport()
-
-
 class TestSuiteChecks(unittest.TestCase):
     """Configurations the result files cannot hold are refused when the suite is built."""
 
-    def _build_points(self) -> MetricSuite:
-        return Segmentation3DPointCloudMetricSuite(components=[_PointsMean()], num_classes=4)
-
-    def _build_filters(self) -> MetricSuite:
-        filters = (_AheadFilter(), _BehindFilter())
-        return Segmentation3DConfusionMatrixMetricSuite(
-            components=[IoU(filter=metric_filter) for metric_filter in filters], num_classes=4
-        )
-
-    def test_refused_components(self) -> None:
+    def test_two_filters_of_one_name_are_refused(self) -> None:
         """
-        Input: a point suite with a metric that reads no stored results, and a suite with two
-            different filters of one name.
-        Expected: ValueError naming the metric and the filter.
+        Input: a suite with two different filters of one name.
+        Expected: ValueError naming the filter.
         """
-        builds: tuple[tuple[Callable[[], MetricSuite], str], ...] = (
-            (self._build_points, "_PointsMean.*PointMetric"),
-            (self._build_filters, "different filters named .*ahead"),
-        )
-        for build, message in builds:
-            with self.subTest(build=build.__name__), self.assertRaisesRegex(ValueError, message):
-                build()
+        components = [IoU(filter=_AheadFilter()), IoU(filter=_BehindFilter())]
+        with self.assertRaisesRegex(ValueError, "different filters named .*ahead"):
+            Segmentation3DConfusionMatrixMetricSuite(components=components, num_classes=4)
 
     def test_report_of_a_stage_that_was_not_counted(self) -> None:
         """

@@ -31,7 +31,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from jaxtyping import Float, Int64
+from jaxtyping import Int64
 
 from autoware_ml.metrics.base import Metric, MetricFilter, MetricRange
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
@@ -102,8 +102,8 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
         if class_table is not None:
             class_table.check_class_names(self.class_names)
         self.max_distances = None if class_table is None else class_table.max_distances
+        # One entry per scored frame, in host memory where the matching runs
         for name in (
-            "unscored",
             "stream_ids",
             "gt_xy",
             "gt_labels",
@@ -115,14 +115,13 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             "ignored_xy",
             "ignored_labels",
         ):
-            self.add_state(name, default=[], dist_reduce_fx=None)
+            self.add_state(name, default=[])
         self._forget_rows()
 
     def _forget_rows(self) -> None:
         """Clear the identities of the frames and boxes of this rank.
 
-        They are aligned with the list states and only go to the result files, so they are no
-        synced state.
+        They are aligned with the list states and only go to the result files.
         """
         self._frame_ids: list[int | None] = []
         self._gt_rows: list[Int64[np.ndarray, " num_gts"]] = []
@@ -165,9 +164,7 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             raise ValueError(
                 "The tracking suite needs the detection3d frames, the eval output carries none."
             )
-        # The matching of the result files runs on the host. A state that is gathered stays on the
-        # device of the model, where the collectives of the GPUs need it.
-        host = torch.device("cpu") if self.stores_results else None
+        device = torch.device("cpu")
         for index, frame in enumerate(output.frames):
             prediction = frame.predictions
             if prediction.instance_ids is None:
@@ -176,19 +173,12 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
                 raise ValueError(
                     f"Frame {index} lacks its object identities or its scene and timestamp."
                 )
-            boxes = frame.gt_boxes.detach().to(device=host, dtype=torch.float32)
-            device = boxes.device
-            self.unscored.append(torch.tensor([not frame.scored], device=device))
             if not frame.scored:
                 if not frame.is_padding:
                     self.observer.follow(index, frame)
-                # An unscored frame keeps empty entries so every rank gathers as many
-                self.stream_ids.append(torch.tensor([-1], dtype=torch.long, device=device))
-                self._append_empty_frame(boxes, prediction.bboxes_3d.to(device=host))
-                no_rows = torch.zeros(0, dtype=torch.long)
-                self._note_rows(frame.frame_id, no_rows, no_rows)
                 continue
             self._note_frame()
+            boxes = frame.gt_boxes.detach().to(device=device, dtype=torch.float32)
             labels = frame.gt_labels.to(device=device, dtype=torch.long)
             num_classes = len(self.class_names)
             for name, frame_labels in (("ground truth", labels), ("tracked", prediction.labels_3d)):
@@ -199,9 +189,7 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             in_range = gt_keep_mask(boxes, labels, None, self.max_distances, 0)
             observed = self.observer.observe(index, frame).to(device) & in_range
             # The observer starts a new stream where the model starts a new memory
-            self.stream_ids.append(
-                torch.tensor([self.observer.stream_id(index)], dtype=torch.long, device=device)
-            )
+            self.stream_ids.append(torch.tensor([self.observer.stream_id(index)]))
             tracked = prediction.instance_ids >= 0
             track_ids = prediction.instance_ids[tracked]
             if torch.unique(track_ids).numel() != track_ids.numel():
@@ -209,16 +197,15 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
                     f"Frame {index} gives a track more than one box, a query decodes into one box."
                 )
             keep = tracked & (prediction.scores_3d >= self.min_score_threshold)
-            pred_boxes = prediction.bboxes_3d.detach().to(device=host, dtype=torch.float32)
-            keep = keep.to(pred_boxes.device)
-            pred_boxes = pred_boxes[keep]
-            pred_labels = prediction.labels_3d.to(pred_boxes.device)[keep].long()
+            keep = keep.to(device)
+            pred_boxes = prediction.bboxes_3d.detach().to(device=device, dtype=torch.float32)[keep]
+            pred_labels = prediction.labels_3d.to(device)[keep].long()
             # The class distance bounds the tracked boxes as it bounds the ground truth
             near = gt_keep_mask(pred_boxes, pred_labels, None, self.max_distances, 0)
             pred_boxes = pred_boxes[near]
             pred_labels = pred_labels[near]
-            pred_scores = prediction.scores_3d.detach().to(pred_boxes.device)[keep][near].float()
-            pred_ids = prediction.instance_ids.to(pred_boxes.device)[keep][near].long()
+            pred_scores = prediction.scores_3d.detach().to(device)[keep][near].float()
+            pred_ids = prediction.instance_ids.to(device)[keep][near].long()
             # A box beyond the distance of its class, or one the stream has not observed, is
             # ignored, the matching lets an unmatched tracked box claim it
             ignored = ~observed
@@ -251,29 +238,8 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             pred_rows: Rows of the kept tracked boxes among the predictions of the frame.
         """
         self._frame_ids.append(frame_id)
-        self._gt_rows.append(gt_rows.cpu().numpy())
-        self._pred_rows.append(pred_rows.cpu().numpy())
-
-    def _append_empty_frame(
-        self,
-        gt_boxes: Float[torch.Tensor, "num_gts box_dim"],
-        pred_boxes: Float[torch.Tensor, "num_preds box_dim"],
-    ) -> None:
-        """Give an unscored frame empty ground truth and prediction entries.
-
-        Args:
-            gt_boxes: Ground truth boxes of the frame, for their device.
-            pred_boxes: Predicted boxes of the frame, for their device.
-        """
-        self.gt_xy.append(gt_boxes[:0, :2])
-        self.gt_labels.append(torch.zeros(0, dtype=torch.long, device=gt_boxes.device))
-        self.gt_ids.append(torch.zeros(0, dtype=torch.long, device=gt_boxes.device))
-        self.pred_xy.append(pred_boxes.detach().float()[:0, :2])
-        self.pred_labels.append(torch.zeros(0, dtype=torch.long, device=pred_boxes.device))
-        self.pred_ids.append(torch.zeros(0, dtype=torch.long, device=pred_boxes.device))
-        self.pred_scores.append(torch.zeros(0, device=pred_boxes.device))
-        self.ignored_xy.append(gt_boxes[:0, :2])
-        self.ignored_labels.append(torch.zeros(0, dtype=torch.long, device=gt_boxes.device))
+        self._gt_rows.append(gt_rows.numpy())
+        self._pred_rows.append(pred_rows.numpy())
 
     def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
         """The counts of every stream, and every match when the boxes are written too.
@@ -338,7 +304,7 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
     def state_for(
         self, metric_range: MetricRange | None, metric_filter: MetricFilter
     ) -> TrackingState:
-        """Group the frames by stream, without unscored frames.
+        """Group the frames by stream.
 
         Args:
             metric_range: Unused, the suite refuses range windows.
@@ -363,15 +329,12 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
 
         Args:
             with_rows: Whether the frames name themselves and their boxes for the result files.
-                Only the frames of this rank have ids, so the state must not be gathered.
 
         Returns:
             The frames by stream.
         """
         streams: dict[int, list[TrackingFrame]] = defaultdict(list)
         for index in range(len(self.stream_ids)):
-            if bool(self.unscored[index]):
-                continue
             rows = (
                 {
                     "frame_id": self._frame_ids[index],
@@ -383,15 +346,15 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             )
             streams[int(self.stream_ids[index])].append(
                 TrackingFrame(
-                    gt_xy=self.gt_xy[index].cpu().numpy(),
-                    gt_labels=self.gt_labels[index].cpu().numpy(),
-                    gt_ids=self.gt_ids[index].cpu().numpy(),
-                    pred_xy=self.pred_xy[index].cpu().numpy(),
-                    pred_labels=self.pred_labels[index].cpu().numpy(),
-                    pred_ids=self.pred_ids[index].cpu().numpy(),
-                    pred_scores=self.pred_scores[index].cpu().numpy(),
-                    ignored_xy=self.ignored_xy[index].cpu().numpy(),
-                    ignored_labels=self.ignored_labels[index].cpu().numpy(),
+                    gt_xy=self.gt_xy[index].numpy(),
+                    gt_labels=self.gt_labels[index].numpy(),
+                    gt_ids=self.gt_ids[index].numpy(),
+                    pred_xy=self.pred_xy[index].numpy(),
+                    pred_labels=self.pred_labels[index].numpy(),
+                    pred_ids=self.pred_ids[index].numpy(),
+                    pred_scores=self.pred_scores[index].numpy(),
+                    ignored_xy=self.ignored_xy[index].numpy(),
+                    ignored_labels=self.ignored_labels[index].numpy(),
                     **rows,
                 )
             )

@@ -38,8 +38,6 @@ class Nds(Metric[DetectionResults]):
     errors rather than reading other metrics' outputs.
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         recall_target: float = 0.10,

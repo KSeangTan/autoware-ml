@@ -927,7 +927,7 @@ class DetectionResults(ABC):
 
     :class:`Detection3DState` answers from the boxes in memory,
     :class:`~autoware_ml.metrics.detection3d.stored_results.StoredDetectionResults` from the
-    result files of every rank. A metric that reads nothing else sets ``reads_stored_results``.
+    result files of every rank. An evaluation uses the files, so a metric reads nothing else.
 
     Attributes:
         class_names: Ordered class names for metric keys, or ``None`` to fall back to
@@ -1102,7 +1102,7 @@ class _ClassAgnosticBoxes(NamedTuple):
 
 @dataclass
 class Detection3DState(DetectionResults):
-    """Synced detection state the suite hands to each metric.
+    """Detection state in memory the suite hands to each metric.
 
     Attributes:
         samples: Per-frame samples (already GT-filtered, optionally range-clipped).

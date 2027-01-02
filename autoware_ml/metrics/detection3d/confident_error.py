@@ -36,8 +36,6 @@ class ConfidentErrorRate(Metric[DetectionResults]):
     """Confident-FP rate: of the false positives above ``min_score`` (the
     reporting floor), the fraction scored at or above ``score_threshold``."""
 
-    reads_stored_results = True
-
     def __init__(
         self,
         tp_threshold: float = DEFAULT_TP_THRESHOLD,

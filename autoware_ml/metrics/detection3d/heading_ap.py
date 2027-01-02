@@ -29,8 +29,6 @@ class HeadingAP(Metric[DetectionResults]):
     curve carries. Averaged over ``thresholds``.
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         thresholds: tuple[float, ...] = DEFAULT_MATCH_THRESHOLDS,

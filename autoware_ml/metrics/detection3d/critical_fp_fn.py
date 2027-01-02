@@ -46,7 +46,6 @@ from autoware_ml.metrics.report import MetricReport
 class CriticalFPFN(Metric[DetectionResults]):
     """Per-frame false positives / negatives in the ego reachable set, per confidence."""
 
-    reads_stored_results = True
     needs_ttc = True
 
     def __init__(

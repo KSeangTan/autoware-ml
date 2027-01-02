@@ -38,8 +38,6 @@ from autoware_ml.types.metrics import MatchCost
 class ConfusionMatrix(Metric[DetectionResults]):
     """True vs. predicted class counts over class-agnostically matched detections."""
 
-    reads_stored_results = True
-
     def __init__(
         self,
         match_threshold: float = DEFAULT_TP_THRESHOLD,

@@ -11,8 +11,8 @@ model itself, not by metrics.
 The design separates two roles:
 
 - A **suite** (`MetricSuite`, a `torchmetrics.Metric`) is a task state engine. It owns the
-  accumulated state, its cross-GPU reduction, and the dispatch across the range and filter axes.
-  It does not decide which metrics run.
+  accumulated state of its own process and the dispatch across the range and filter axes. It does
+  not decide which metrics run.
 - A **metric** (`Metric`) is a small, self-contained, injectable object. It computes its own
   numbers from the state the suite builds, and declares which stages it runs in and which filter
   it reads.
@@ -49,20 +49,24 @@ frames carry `key_frame: false`, and `scored` combines both flags.
 
 ## Lifecycle
 
-A suite runs the standard `torchmetrics` contract across an epoch.
+A suite goes through these steps in an epoch. The GPUs exchange their results through the
+[result files](result_files.md) only, no state is synced.
 
 - `update(eval_output)` runs once per batch on each GPU. It folds the batch into the suite's state
   and never talks to other GPUs. Everything that needs per-frame context that is not a tensor,
   such as the ego pose or the scene's lanelet map, happens here.
-- sync runs once at epoch end, inside `compute`. torchmetrics combines every GPU's state using
-  the reduction declared for each state. This is the only cross-GPU step.
-- `compute()` runs after sync. Components are grouped by their filter, the suite builds one state
-  per filter and range window, and every stage-applicable metric evaluates the state its filter
-  selects.
+- `compute_local(writer, frames)` runs once at epoch end on each GPU. It matches the boxes or sums
+  up the points of the GPU's own frames and writes what the metrics read.
+- `finalize(reader)` runs on rank 0 when every GPU has written its files. Components are grouped by
+  their filter, the suite gives them the stored results of every filter and range window, and every
+  stage-applicable metric evaluates the ones its filter selects. Every GPU gets the report.
 
-`result(stage)` sets the reporting stage and calls `compute`. The mixin clones a suite per stage
-it reports at and resets it at epoch start, so each instance reports for exactly one stage. A
-suite declares what it needs from the eval output through `requirements()`, a `MetricRequirements`
+`result(stage)` computes the same metrics from the state in memory, without files. It serves tests
+and scripts in a single process, and raises an error on one of several ranks. The mixin clones a
+suite per stage it reports at and resets it at epoch start, so each instance reports for exactly one
+stage.
+
+A suite declares what it needs from the eval output through `requirements()`, a `MetricRequirements`
 model that folds in what its active components and their filters read, and the first batch fails
 loud when a part is missing.
 
@@ -71,6 +75,7 @@ sequenceDiagram
     participant L as Lightning
     participant M as Model
     participant S as Suite
+    participant F as Result files
     participant Me as Metric
     loop each val batch
         L->>M: on_validation_batch_end(outputs, batch)
@@ -79,43 +84,36 @@ sequenceDiagram
         M->>S: update(eval_output)
     end
     L->>M: on_validation_epoch_end()
-    M->>S: result(stage)
-    S->>S: compute() syncs state across GPUs
-    S->>S: state_for(range, filter) builds the state
-    S->>Me: evaluate(state, stage) for each metric in this stage
+    M->>S: compute_local(writer, frames) on every rank
+    S->>F: matches or counts of the rank's frames
+    M->>S: finalize(reader) on rank 0
+    F->>S: results of every rank
+    S->>Me: evaluate(results, stage) for each metric in this stage
     Me-->>S: MetricReport with bare names
     S-->>M: MetricReport placed in filter slices and range windows
+    M->>M: rank 0 hands the report to every rank
     M->>L: log under val/prefix/key
 ```
 
-The diagram shows a suite that gathers its state. A suite whose active metrics all read stored
-results goes through [result files](result_files.md) instead: every rank matches its own frames and
-writes the matches, the counts of its streams or the counts of its points, and rank 0 computes the
-metrics from the files. `stores_results` tells which way a suite goes. Nothing in the config selects
-it.
-
 ## Built-in suites
 
-Each piece of state is registered with `add_state(name, default, dist_reduce_fx)`, the reduce
-function torchmetrics uses to combine that state across GPUs.
+Every suite keeps the state of the frames its own GPU evaluated. An unscored frame leaves no state.
 
-| Suite                                      | `prefix`   | Reads                                   | State (`dist_reduce_fx`)                                  |
-| ------------------------------------------ | ---------- | --------------------------------------- | --------------------------------------------------------- |
-| `Detection3DMetricSuite`                   | `det3d`    | `EvalOutput.detection3d` frames         | per-frame box tensors as list states (`None`)             |
-| `Segmentation3DConfusionMatrixMetricSuite` | `seg3d`    | `EvalOutput.segmentation3d` frames      | one confusion tensor over (filter, range) buckets (`sum`) |
-| `Segmentation3DPointCloudMetricSuite`      | `seg3d_pt` | `EvalOutput.segmentation3d` with scores | none, the sums of its metrics go to the result files      |
-| `TrackingMetricSuite`                      | `track`    | `EvalOutput.detection3d` with track ids | per-frame box and track id tensors (`None`)               |
+| Suite                                      | `prefix`   | Reads                                   | State                                                            |
+| ------------------------------------------ | ---------- | --------------------------------------- | ---------------------------------------------------------------- |
+| `Detection3DMetricSuite`                   | `det3d`    | `EvalOutput.detection3d` frames         | box tensors of every frame, in host memory                       |
+| `Segmentation3DConfusionMatrixMetricSuite` | `seg3d`    | `EvalOutput.segmentation3d` frames      | confusion counts of every frame over its (filter, range) buckets |
+| `Segmentation3DPointCloudMetricSuite`      | `seg3d_pt` | `EvalOutput.segmentation3d` with scores | sums of its metrics over the frames                              |
+| `TrackingMetricSuite`                      | `track`    | `EvalOutput.detection3d` with track ids | box and track id tensors of every frame, in host memory          |
 
-- **Confusion counts `sum`.** A confusion matrix is a bounded sufficient statistic, so adding the
-  per-rank tensors is exact.
-- **Frames gather with no reduction.** Detection matching is score ordered inside each frame, so
-  those states stay per-frame list elements.
-- **Points are never gathered.** A point metric counts every frame at `update` and keeps sums. Only
-  the result files add the sums of several ranks up, so the point suite refuses `compute` on more
-  than one.
+- **Confusion counts add up.** A confusion matrix is a bounded sufficient statistic, so adding the
+  matrices of all frames is exact.
+- **Boxes stay per frame.** Detection matching is score ordered inside each frame, so the boxes of
+  different frames are never joined.
+- **Points are not kept.** A point metric counts every frame at `update` and keeps sums.
 - **Filter keep-masks are tensors.** Evaluation filters need the ego pose and the scene's lanelet
   map, which are not tensors, so their keep-masks are computed per frame at `update` and stored
-  as boolean states. DDP gathers only tensors.
+  as boolean states.
 
 The eval output is the typed `EvalOutput` of `autoware_ml/metrics/eval_output.py`. Its parts are
 optional, so a model fills the one(s) its task produces.
@@ -141,7 +139,7 @@ optional, so a model fills the one(s) its task produces.
 | `is_padding`      | the frame only pads a streaming lane                                                                                                                  | always (defaults to `False`)                                                                 |
 | `key_frame`       | the frame is a key frame of its scene, a frame between key frames carries no annotations                                                              | always                                                                                       |
 | `frame_meta`      | the frame's `FrameMetaSample`                                                                                                                         | a region filter, a collision provider, `min_observed_points` or the tracking suite           |
-| `frame_id`        | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`                                                                          | a suite that goes through [result files](result_files.md), or the box tables                 |
+| `frame_id`        | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`                                                                          | always at evaluation, the [result files](result_files.md) tell the frames apart by it        |
 
 `Segmentation3DEvalFrame`:
 
@@ -156,12 +154,12 @@ optional, so a model fills the one(s) its task produces.
 | `frame_meta`    | the frame's `FrameMetaSample`                                                            | a region filter                                       |
 | `gt_boxes`      | detection ground truth boxes                                                             | the partial-detection score                           |
 | `gt_box_labels` | class index of every detection ground truth box                                          | the partial-detection score                           |
-| `frame_id`      | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`             | the suites go through [result files](result_files.md) |
+| `frame_id`      | the frame's index in the evaluated split, from `ModelGTBatch.sample_indices`             | always at evaluation, as for the detection frames     |
 
 The "Required when" column is what `requirements()` encodes: each suite folds the flags of its
 active components and filters into one `MetricRequirements`, and the first batch fails loud on a
-missing part. A padding frame and a frame between key frames are kept so every rank holds as many
-frames as the others for the gather, and the metrics leave them out.
+missing part. A padding frame and a frame between key frames stay in the eval output, where the
+position of a frame is its streaming lane, and the metrics leave them out.
 
 A metric records its values under bare names such as `mAP_car` in a `MetricReport`. Every
 value travels with a typed `MetricKey` that names the suite `prefix`, the taxonomy `view`, the
@@ -180,7 +178,7 @@ distinct configured prefixes, and the mixin rejects duplicate prefixes.
 ```mermaid
 classDiagram
     class TorchMetric["torchmetrics.Metric"] {
-        +add_state(name, default, dist_reduce_fx)
+        +add_state(name, default)
         +update(eval_out)
         +compute()
         +reset()
@@ -194,6 +192,11 @@ classDiagram
         +compute()
         +result(stage)
     }
+    class StoredResultSuite {
+        +result_tables(writes_boxes)*
+        +compute_local(writer, frames)*
+        +finalize(reader)*
+    }
     class Metric {
         +stages : frozenset[EvalStage]
         +filter : MetricFilter
@@ -202,7 +205,8 @@ classDiagram
     class TaskSuite["Detection3DMetricSuite / Segmentation3D...Suite"]
     class TaskMetric["MeanAP / IoU / ..."]
     TorchMetric <|-- MetricSuite
-    MetricSuite <|-- TaskSuite
+    MetricSuite <|-- StoredResultSuite
+    StoredResultSuite <|-- TaskSuite
     Metric <|-- TaskMetric
     MetricSuite o-- "0..*" Metric : runs injected
 ```
@@ -214,7 +218,9 @@ Method marks:
 | `*`  | abstract, the subclass implements it |
 | none | concrete, provided by the base       |
 
-A suite implements `update`, `state_for` and `requirements` and declares its `prefix`. A metric
+A suite derives from `StoredResultSuite`, a model takes no other. It implements `update`,
+`state_for`, `requirements` and the three methods of the result files, and declares its `prefix`. A
+metric
 implements `evaluate` and declares `stages` and an optional `filter`. The suite holds a list of
 metrics it was given and runs each one against the state its filter selects. Adding a metric
 means adding a `Metric` subclass and listing it in config, never editing the suite.
@@ -458,8 +464,8 @@ class ModelA(ModuleBaseModel):
         )
 ```
 
-The mixin feeds this output into every attached suite. The model never calls `update`, `compute`,
-or `result`.
+The mixin feeds this output into every attached suite. The model never calls a method of a
+suite.
 
 ## Writing a custom metric
 
@@ -477,23 +483,24 @@ class PerClassAccuracy(Metric):
         return report
 ```
 
-A detection metric that calls only what `DetectionResults` declares on its state can read it from
-the result files. It sets `reads_stored_results = True` and names what it reads, because the ranks
-write nothing else: `match_thresholds` for the matches, `error_thresholds` for the matches with
-their errors, `class_agnostic_thresholds` for the matching that ignores the classes, and
-`needs_ttc` for the time-to-collision. One metric without the flag makes its whole suite gather at
-the stages that metric runs in.
+A metric reads its values from the result files, so it can read only what they hold. Reading
+anything else, such as the boxes of a frame, raises an error.
 
-A tracking metric that reads only the counts of `TrackingResults` derives from `TrackingMetric`. It
+A detection metric calls what `DetectionResults` declares on its state. It names what it reads,
+because the ranks write nothing else: `match_thresholds` for the matches, `error_thresholds` for the
+matches with their errors, `class_agnostic_thresholds` for the matching that ignores the classes,
+and `needs_ttc` for the time-to-collision.
+
+A tracking metric derives from `TrackingMetric` and reads the counts of `TrackingResults`. It
 names the counts it reads beside the CLEAR MOT counts at the score threshold: `needs_score_sweep`,
 `needs_identity_counts` and `needs_hota_curves`.
 
-A metric of the confusion matrix, like the example above, only needs `reads_stored_results = True`,
-the files hold the whole matrix.
+A metric of the confusion matrix, like the example above, names nothing, the files hold the whole
+matrix.
 
-A metric of the segmented points derives from `PointMetric`, the point suite takes no other that
-reads them. Its `count` reads the points of one frame and returns a `PointStats`, a dataclass of
-numbers and arrays that add up over frames. Its `report` turns the sums of all frames into values:
+A metric of the segmented points derives from `PointMetric`. Its `count` reads the points of one
+frame and returns a `PointStats`, a dataclass of numbers and arrays that add up over frames. Its
+`report` turns the sums of all frames into values:
 
 ```python
 @dataclass(frozen=True)
@@ -519,29 +526,23 @@ class FarErrorRate(PointMetric[FarErrorStats]):
 `count` also runs on a frame without a point, which gives the sums of an empty slice.
 
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
-new metric family that needs new state is a new suite, which implements `update` and `state_for`.
+new metric family that needs new state is a new suite, see [Class structure](#class-structure).
 
 ## Distributed runs
 
-| Quantity                            | How it combines across GPUs                                                       |
-| ----------------------------------- | --------------------------------------------------------------------------------- |
-| Loss                                | Lightning reduces the scalar with `sync_dist=True`                                |
-| Metric of a suite that stores files | rank 0 computes it from the [result files](result_files.md) and broadcasts it     |
-| Metric of any other suite           | torchmetrics reduces each state by its `dist_reduce_fx`, then `compute` runs once |
+| Quantity | How it combines across GPUs                                                   |
+| -------- | ----------------------------------------------------------------------------- |
+| Loss     | Lightning reduces the scalar with `sync_dist=True`                            |
+| Metric   | rank 0 computes it from the [result files](result_files.md) and broadcasts it |
 
 Losses are means, so a mean across GPUs is correct. Metrics are not always linear, so they are
 computed from the results of all ranks. Every rank ends up with the same value, so it is logged
 without `sync_dist`.
 
 !!! note "Distributed eval padding"
-    `autoware-ml test` runs on a single device by default, so there is no padding and the metrics
-    are exact. Pass `--use-config-devices` to evaluate on the config's devices. The caveat below
-    only applies when evaluation runs on more than one device, for example validation during
-    multi-GPU training or test with `--use-config-devices` on several GPUs.
+    `autoware-ml test` runs on a single device by default. Pass `--use-config-devices` to evaluate
+    on the config's devices.
 
-    Under DDP the validation sampler pads the last batch with repeated frames so the dataset
-    divides evenly across ranks. A suite that goes through [result files](result_files.md) drops
-    the repeated frames by their id. Any other suite double counts at most `world_size - 1` frames,
-    well under a tenth of a percent of a normal validation set.
-    Bit exact multi-device eval would instead use a non padding sampler at the datamodule level,
-    which is out of scope for the metrics.
+    On several devices the validation sampler repeats up to `world_size - 1` frames so the dataset
+    divides evenly across ranks. Rank 0 drops the repeated frames by their id, so every frame counts
+    once.

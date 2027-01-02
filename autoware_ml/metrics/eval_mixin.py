@@ -15,21 +15,20 @@
 """Metric lifecycle for models.
 
 ``MetricEvalMixin`` is mixed into ``BaseModel`` and drives the validation and
-test metric lifecycle for a list of :class:`~autoware_ml.metrics.base.MetricSuite`
-objects. The mixin decodes the raw outputs of a batch with the model's ``decode_outputs`` and
-pairs the predictions with the ground truth in ``build_eval_output``, which gives the typed
-:class:`~autoware_ml.metrics.eval_output.EvalOutput`. It checks every
-suite's requirements against the first batch, resets each suite at epoch start,
-calls ``update`` per batch, and ``result`` at epoch end, logging under
-``{split}/{prefix}/{key}``.
+test metric lifecycle for a list of
+:class:`~autoware_ml.metrics.results.suite.StoredResultSuite` objects. The mixin decodes the raw
+outputs of a batch with the model's ``decode_outputs`` and pairs the predictions with the ground
+truth in ``build_eval_output``, which gives the typed
+:class:`~autoware_ml.metrics.eval_output.EvalOutput`. It checks every suite's requirements
+against the first batch, resets each suite at epoch start, calls ``update`` per batch and logs the
+metrics at epoch end under ``{split}/{prefix}/{key}``.
 
 Each suite is cloned per stage and registered as a submodule, so Lightning moves
 its state to the right device.
 
-A suite whose metrics read only result files (``stores_results``) goes through a
-:class:`~autoware_ml.metrics.results.recorder.ResultRecorder`: every rank writes the results of
-its own frames, rank 0 computes the metrics from the files and hands them to every rank. For any
-other suite torchmetrics owns the cross-GPU sync, which runs inside ``result`` at epoch end.
+The metrics go through a :class:`~autoware_ml.metrics.results.recorder.ResultRecorder`: every rank
+writes the results of its own frames, rank 0 computes the metrics from the files and hands them to
+every rank.
 """
 
 from __future__ import annotations
@@ -63,6 +62,7 @@ from autoware_ml.metrics.results.config import EvaluationConfig, ValidationFileR
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.recorder import ResultRecorder
 from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
+from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
@@ -131,6 +131,10 @@ class MetricEvalMixin:
                 warning.
             *args: Positional arguments forwarded to the next base.
             **kwargs: Keyword arguments forwarded to the next base.
+
+        Raises:
+            TypeError: If a suite writes no result files.
+            ValueError: If a suite has no prefix, or two share one.
         """
         super().__init__(*args, **kwargs)
         self.evaluation_config = EvaluationConfig()
@@ -140,6 +144,11 @@ class MetricEvalMixin:
         metric_suites = resolve_metric_suites(metric_suites, metrics)
         prototypes = list(metric_suites) if metric_suites else []
         for suite in prototypes:
+            if not isinstance(suite, StoredResultSuite):
+                raise TypeError(
+                    f"{type(suite).__name__} writes no result files, which an evaluation computes "
+                    "its metrics from. Derive it from StoredResultSuite."
+                )
             if not suite.prefix:
                 raise ValueError(
                     f"{type(suite).__name__} has an empty prefix, every suite attached "
@@ -168,7 +177,7 @@ class MetricEvalMixin:
         )
 
     @staticmethod
-    def _stage_clone(suite: MetricSuite, stage: EvalStage) -> MetricSuite:
+    def _stage_clone(suite: StoredResultSuite, stage: EvalStage) -> StoredResultSuite:
         clone = suite.clone()
         clone.bind_stage(stage)
         return clone
@@ -291,15 +300,14 @@ class MetricEvalMixin:
             stage: Evaluation stage.
 
         Returns:
-            The tables, each once with the columns of every suite, none when no suite stores results
-            and no table of boxes or points is asked for.
+            The tables, each once with the columns of every suite, none when the stage has no suite.
         """
         suites = self._stage_suites(stage)
+        if not len(suites):
+            return []
         writes_boxes = stage in self.evaluation_config.box_table_stages
         tables: list[ResultTable] = [
-            table
-            for suite in ResultRecorder.stored_suites(suites)
-            for table in suite.result_tables(writes_boxes)
+            table for suite in suites for table in suite.result_tables(writes_boxes)
         ]
         if writes_boxes and any(isinstance(suite, Detection3DMetricSuite) for suite in suites):
             tables += [BoxPredictionsTable(), BoxGroundTruthTable()]
@@ -309,8 +317,6 @@ class MetricEvalMixin:
             and any(isinstance(suite, StoredSegmentationSuite) for suite in suites)
         ):
             tables.append(SegmentationPointsTable())
-        if not tables:
-            return []
         merged: dict[type[ResultTable], ResultTable] = {FramesTable: FramesTable()}
         for table in tables:
             known = merged.get(type(table))
@@ -381,11 +387,11 @@ class MetricEvalMixin:
         self._update_metrics(EvalStage.TEST, outputs, batch, batch_idx)
 
     def on_validation_epoch_end(self) -> None:
-        """Combine, compute, and log the validation metrics."""
+        """Compute and log the validation metrics."""
         self._log_metrics(EvalStage.VAL)
 
     def on_test_epoch_end(self) -> None:
-        """Combine, compute, and log the test metrics."""
+        """Compute and log the test metrics."""
         self._log_metrics(EvalStage.TEST)
 
     def _update_metrics(self, stage: EvalStage, outputs: Any, batch: Any, batch_idx: int) -> None:
@@ -415,19 +421,16 @@ class MetricEvalMixin:
                 )
 
     def _log_metrics(self, stage: EvalStage) -> None:
-        stored: Mapping[str, MetricReport] = {}
-        if self._recorder is not None:
-            stored = self._recorder.reports(
-                epoch=self.trainer.current_epoch,
-                global_step=self.trainer.global_step,
-                num_expected_frames=self._num_expected_frames(stage),
-            )
+        if self._recorder is None:
+            return
+        suite_reports = self._recorder.reports(
+            epoch=self.trainer.current_epoch,
+            global_step=self.trainer.global_step,
+            num_expected_frames=self._num_expected_frames(stage),
+        )
         report = MetricReport()
-        for suite in self._stage_suites(stage):
-            report.merge(
-                stored[suite.prefix] if suite.stores_results else suite.result(stage),
-                prefix=suite.prefix,
-            )
+        for prefix, suite_report in suite_reports.items():
+            report.merge(suite_report, prefix=prefix)
         if not len(report):
             return
         # Values are already global and identical on every rank, so no sync_dist.

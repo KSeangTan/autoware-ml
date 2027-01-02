@@ -193,7 +193,6 @@ class StoredResultsTestCase(unittest.TestCase):
         for rank, frames in enumerate(rank_frames):
             clone = suite.clone()
             clone.bind_stage(stage)
-            self.assertTrue(clone.stores_results)
             log = FrameLog(stream_continuity=None)
             writer = ResultWriter(
                 directory,
@@ -325,26 +324,14 @@ class TestSameMetricsAsInMemory(StoredResultsTestCase):
             self.in_memory(suite, empty, EvalStage.TEST),
         )
 
-    def test_suite_with_a_metric_that_needs_the_boxes_keeps_the_gather(self) -> None:
+    def test_metric_that_needs_the_boxes_is_refused(self) -> None:
         """
-        Input: a suite with MeanAP at every stage and a metric that reads the boxes at test.
-        Expected: it goes through the files at validation and gathers its state at test.
+        Input: a suite with a metric that reads the boxes in memory.
+        Expected: AttributeError naming what the files do not hold.
         """
-        suite = Detection3DMetricSuite(components=[MeanAP(), _SampleMetric(stages=["test"])])
-        suite.bind_stage(EvalStage.VAL)
-        self.assertTrue(suite.stores_results)
-        suite.bind_stage(EvalStage.TEST)
-        self.assertFalse(suite.stores_results)
-
-    def test_every_default_metric_reads_the_files(self) -> None:
-        """
-        Input: a suite of every metric of the default suites.
-        Expected: it goes through the files at validation and test.
-        """
-        suite = self.suite(class_names=_CLASS_NAMES)
-        for stage in EvalStage:
-            suite.bind_stage(stage)
-            self.assertTrue(suite.stores_results)
+        suite = Detection3DMetricSuite(components=[_SampleMetric()])
+        with self.assertRaisesRegex(AttributeError, "samples"):
+            self.evaluate(suite, [_random_frames(4)], EvalStage.TEST)
 
     def test_criticality_metric_needs_a_collision_provider(self) -> None:
         """

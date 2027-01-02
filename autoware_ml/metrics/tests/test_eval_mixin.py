@@ -18,10 +18,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from autoware_ml.metrics.base import EvalStage
+from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_mixin import MetricEvalMixin
+from autoware_ml.metrics.eval_output import MetricRequirements
 
 
 _LOGGER = "autoware_ml.metrics.eval_mixin"
@@ -29,6 +30,22 @@ _LOGGER = "autoware_ml.metrics.eval_mixin"
 
 class _Host(MetricEvalMixin):
     """The mixin on its own, without a Lightning module around it."""
+
+
+class _MemorySuite(MetricSuite[None]):
+    """A suite that writes no result files."""
+
+    prefix = "memory"
+
+    def update(self, eval_output) -> None:
+        """Keep nothing."""
+
+    def state_for(self, metric_range, metric_filter) -> None:
+        """Give no state."""
+
+    def requirements(self) -> MetricRequirements:
+        """Need nothing."""
+        return MetricRequirements()
 
 
 def _suites() -> list[Detection3DMetricSuite]:
@@ -90,6 +107,14 @@ class TestMetricSuitesArgument(unittest.TestCase):
 
         for stage in (EvalStage.VAL, EvalStage.TEST):
             self.assertEqual(len(host._stage_suites(stage)), 0)
+
+    def test_a_suite_without_result_files_is_refused(self) -> None:
+        """
+        Input: a suite that derives from MetricSuite alone.
+        Expected: TypeError naming the suite and the class to derive from.
+        """
+        with self.assertRaisesRegex(TypeError, "_MemorySuite .*StoredResultSuite"):
+            _Host(metric_suites=[_MemorySuite(components=[])])
 
 
 class TestValidationFolderRetention(unittest.TestCase):
