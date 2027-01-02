@@ -40,10 +40,11 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.recorder import ResultRecorder, result_tables
+from autoware_ml.metrics.results.recorder import ResultRecorder
 from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
+    evaluation_tables,
     evaluation_trainer,
     frame_meta,
 )
@@ -195,7 +196,7 @@ def _record(
         directory,
         stage,
         [suite],
-        result_tables([suite], stage, config.box_table_stages),
+        evaluation_tables(suite, stage, config),
         RankExchange(config.sync_timeout),
         stream_continuity=_CONTINUITY,
     )
@@ -387,9 +388,8 @@ class TestTrackingTables(StoredTrackingTestCase):
         """
         for stage, writes_matches in ((EvalStage.VAL, False), (EvalStage.TEST, True)):
             with self.subTest(stage=stage):
-                suite = _suite()
-                suite.bind_stage(stage)
-                tables = [type(t) for t in result_tables([suite], stage, (EvalStage.TEST,))]
+                config = EvaluationConfig(box_table_stages=(EvalStage.TEST,))
+                tables = [type(t) for t in evaluation_tables(_suite(), stage, config)]
                 self.assertIn(TrackingCountsTable, tables)
                 self.assertEqual(TrackingMatchesTable in tables, writes_matches)
 
@@ -433,7 +433,8 @@ class TestTrackingTables(StoredTrackingTestCase):
 
         suite = _suite(components=[Mota(), _Frames()])
         self.assertFalse(suite.stores_results)
-        self.assertEqual(result_tables([suite], EvalStage.TEST, ()), [])
+        config = EvaluationConfig(box_table_stages=())
+        self.assertEqual(evaluation_tables(suite, EvalStage.TEST, config), [])
         suite.update(detection_eval_output([_frame(0, [(0.0, 1)], [(0.5, 5, 0.9)])]))
         self.assertEqual(_values(suite.result(EvalStage.TEST))["num_frames"], 1.0)
 
@@ -444,9 +445,10 @@ class TestTrackingTables(StoredTrackingTestCase):
         """
         for rank in range(2):
             suite = _suite()
-            exchange = RankExchange(EvaluationConfig().sync_timeout)
+            config = EvaluationConfig(box_table_stages=())
+            exchange = RankExchange(config.sync_timeout)
             exchange.rank, exchange.world_size = rank, 2
-            tables = result_tables([suite], EvalStage.TEST, ())
+            tables = evaluation_tables(suite, EvalStage.TEST, config)
             recorder = ResultRecorder(
                 self.directory, EvalStage.TEST, [suite], tables, exchange, _CONTINUITY
             )

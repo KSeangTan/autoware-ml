@@ -18,58 +18,24 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from autoware_ml.metrics.base import EvalStage, MetricSuite
 from autoware_ml.metrics.detection3d.box_tables import BoxTableWriter
-from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable, BoxPredictionsTable
+from autoware_ml.metrics.detection3d.schemas import BoxPredictionsTable
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import FramesTable, ResultTable
+from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
-
-
-def _stored_suites(suites: Sequence[MetricSuite]) -> Sequence[StoredResultSuite]:
-    """The suites that go through the result files."""
-    return [s for s in suites if isinstance(s, StoredResultSuite) and s.stores_results]
-
-
-def result_tables(
-    suites: Sequence[MetricSuite], stage: EvalStage, box_table_stages: Sequence[EvalStage]
-) -> Sequence[ResultTable]:
-    """Tables an evaluation writes.
-
-    Args:
-        suites: Suites of the stage.
-        stage: Evaluation stage.
-        box_table_stages: Stages the boxes and the tracking matches are written at.
-
-    Returns:
-        The tables, each once with the columns of every suite, none when no suite stores results
-        and no box table is asked for.
-    """
-    writes_boxes = stage in box_table_stages
-    tables: list[ResultTable] = [
-        table for s in _stored_suites(suites) for table in s.result_tables(writes_boxes)
-    ]
-    if writes_boxes and any(isinstance(s, Detection3DMetricSuite) for s in suites):
-        tables += [BoxPredictionsTable(), BoxGroundTruthTable()]
-    if not tables:
-        return []
-    merged: dict[type[ResultTable], ResultTable] = {FramesTable: FramesTable()}
-    for table in tables:
-        known = merged.get(type(table))
-        merged[type(table)] = table if known is None else known.merge(table)
-    return list(merged.values())
 
 
 class ResultRecorder:
@@ -94,14 +60,14 @@ class ResultRecorder:
             directory: Folder of the evaluation, the same on every rank.
             stage: Evaluation stage.
             suites: Suites of the stage.
-            tables: Tables to write, see :func:`result_tables`.
+            tables: Tables to write, each once with the columns of every suite.
             exchange: Steps the ranks take together.
             stream_continuity: Rule by which the model keeps its memory from one frame to the
                 next, ``None`` unless every batch position streams scene after scene.
         """
         self.directory = directory
         self._stage = stage
-        self._suites = _stored_suites(suites)
+        self._suites = self.stored_suites(suites)
         self._exchange = exchange
         self._frames = FrameLog(stream_continuity)
         self._writer = ResultWriter(
@@ -116,6 +82,18 @@ class ResultRecorder:
             None,
         )
         self._box_writer = BoxTableWriter(self._writer, box_class_names)
+
+    @staticmethod
+    def stored_suites(suites: Iterable[MetricSuite]) -> Sequence[StoredResultSuite]:
+        """The suites that go through the result files.
+
+        Args:
+            suites: Suites of a stage.
+
+        Returns:
+            The suites whose metrics read only what the files hold.
+        """
+        return [s for s in suites if isinstance(s, StoredResultSuite) and s.stores_results]
 
     def update(self, eval_output: EvalOutput) -> None:
         """Note the frames of a batch and write their boxes when asked to.
