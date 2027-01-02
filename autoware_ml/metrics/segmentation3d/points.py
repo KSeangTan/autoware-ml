@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from typing import Self
 
 import numpy as np
-from jaxtyping import Bool, Float, Int
+from jaxtyping import Bool, Float, Int, Shaped
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from autoware_ml.metrics.eval_output import MIN_BOX_PARAMS
@@ -111,13 +111,24 @@ class FramePoints(BaseModel):
         Returns:
             The frame. It skips the validation, a mask keeps every dtype and rank.
         """
-        selected = {}
-        for name, array in dict(self).items():
-            mask = boxes if name in ("gt_boxes", "gt_box_labels") else points
-            kept = array.view() if mask.all() else array[mask]
-            kept.flags.writeable = False
-            selected[name] = kept
-        return type(self).model_construct(**selected)
+        return type(self).model_construct(
+            coord=self._keep(self.coord, points),
+            pred=self._keep(self.pred, points),
+            target=self._keep(self.target, points),
+            confidence=self._keep(self.confidence, points),
+            entropy=self._keep(self.entropy, points),
+            gt_boxes=self._keep(self.gt_boxes, boxes),
+            gt_box_labels=self._keep(self.gt_box_labels, boxes),
+        )
+
+    @staticmethod
+    def _keep(
+        array: Shaped[np.ndarray, "num_rows ..."], mask: Bool[np.ndarray, " num_rows"]
+    ) -> Shaped[np.ndarray, "num_kept ..."]:
+        """The read-only rows of a mask, not copied when it keeps all of them."""
+        kept = array.view() if mask.all() else array[mask]
+        kept.flags.writeable = False
+        return kept
 
 
 @dataclass(frozen=True)

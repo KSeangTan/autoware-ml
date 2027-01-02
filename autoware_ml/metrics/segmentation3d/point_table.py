@@ -66,13 +66,11 @@ class PointTableWriter:
     def _append_frame(self, record: FrameRecord, frame: Segmentation3DEvalFrame) -> None:
         num_points = len(frame.pred)
         coord = self._to_numpy(frame.coord[:, :3].to(torch.float32))
-        columns = {
-            **FrameColumns([record]).take(np.zeros(num_points, dtype=np.int64)),
-            "point_id": pa.array(np.arange(num_points, dtype=np.int32)),
-            **{name: pa.array(coord[:, index]) for index, name in enumerate("xyz")},
-            **self._label_columns("gt", self._to_numpy(frame.target)),
-            **self._label_columns("pred", self._to_numpy(frame.pred)),
-        }
+        columns = FrameColumns([record]).take(np.zeros(num_points, dtype=np.int64))
+        columns["point_id"] = pa.array(np.arange(num_points, dtype=np.int32))
+        columns |= {name: pa.array(coord[:, index]) for index, name in enumerate("xyz")}
+        columns |= self._label_columns("gt", self._to_numpy(frame.target))
+        columns |= self._label_columns("pred", self._to_numpy(frame.pred))
         if frame.scores is not None:
             pred = frame.pred.long()
             # A prediction outside the classes has no probability

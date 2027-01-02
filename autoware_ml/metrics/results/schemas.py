@@ -119,7 +119,7 @@ class FrameRowTable(ResultTable):
 
     def schema(self) -> pa.Schema:
         """Columns of the frame, then those of the table."""
-        return pa.schema((*self.FRAME_FIELDS, *self._fields()))
+        return pa.schema(list(self.FRAME_FIELDS) + list(self._fields()))
 
     @abstractmethod
     def _fields(self) -> Sequence[pa.Field]:

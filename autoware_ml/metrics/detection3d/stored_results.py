@@ -185,7 +185,7 @@ class StoredDetectionResults(DetectionResults):
                 predictions.num_gt,
                 predictions.scores[counted],
                 is_tp[counted],
-                MatchErrors(*(self._floats(rows[name])[order] for name in names)),
+                MatchErrors._make(self._floats(rows[name])[order] for name in names),
             )
         return self._curves[key]
 

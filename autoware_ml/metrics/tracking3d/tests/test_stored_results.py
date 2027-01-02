@@ -178,8 +178,9 @@ def _values(report: MetricReport) -> dict[str, float]:
 def _in_memory() -> dict[str, float]:
     """Metrics of the whole split without files, one lane per scene."""
     suite = _sweep_suite()
-    for frames in zip(*(_random_scene(scene) for scene in range(_NUM_SCENES))):
-        suite.update(detection_eval_output(frames))
+    scenes = [_random_scene(scene) for scene in range(_NUM_SCENES)]
+    for index in range(_FRAMES_PER_SCENE):
+        suite.update(detection_eval_output([scene[index] for scene in scenes]))
     return _values(suite.result(EvalStage.TEST))
 
 

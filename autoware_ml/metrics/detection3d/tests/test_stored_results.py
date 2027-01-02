@@ -203,7 +203,7 @@ class StoredResultsTestCase(unittest.TestCase):
                 stage,
                 rank,
                 world_size,
-                [FramesTable(), *clone.result_tables(writes_boxes=False)],
+                [FramesTable()] + list(clone.result_tables(writes_boxes=False)),
             )
             for lane, frame in enumerate(frames):
                 log.add(lane, frame)
@@ -273,7 +273,7 @@ class TestSameMetricsAsInMemory(StoredResultsTestCase):
         """
         frames = _random_frames(13)
         suite = self.suite(class_names=_CLASS_NAMES)
-        padded = [*frames, *frames[:3]]
+        padded = frames + frames[:3]
         self.assert_same(
             self.evaluate(suite, [padded[rank::4] for rank in range(4)], EvalStage.TEST, 13),
             self.in_memory(suite, frames, EvalStage.TEST),
@@ -466,7 +466,7 @@ class TestMatchRows(StoredResultsTestCase):
             self.assertAlmostEqual(row["ttc"], values[-1], places=6)
         self.assertAlmostEqual(rows[1]["translation_error_2m"], 1.0)
         self.assertAlmostEqual(rows[1]["orientation_error_2m"], math.pi, places=6)
-        self.assertEqual([row["translation_error_2m"] for row in (rows[0], *rows[2:])], [None] * 3)
+        self.assertEqual([row["translation_error_2m"] for row in rows[:1] + rows[2:]], [None] * 3)
         frames = pq.read_table(folder / "frames_test_rank_0.parquet").to_pylist()
         self.assertEqual(frames[0]["ttc_suites"], ["det3d"])
 

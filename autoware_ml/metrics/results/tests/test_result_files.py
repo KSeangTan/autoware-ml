@@ -40,7 +40,8 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     frame_meta,
 )
 
-_NO_BOXES = (torch.zeros((0, 7)), torch.zeros(0, dtype=torch.long))
+_NO_BOXES = torch.zeros((0, 7))
+_NO_LABELS = torch.zeros(0, dtype=torch.long)
 
 
 class ResultFilesTestCase(unittest.TestCase):
@@ -63,7 +64,8 @@ class ResultFilesTestCase(unittest.TestCase):
         )
         frames = FrameLog(stream_continuity=None)
         for frame_id in frame_ids:
-            frames.add(0, detection_frame(empty_prediction(), *_NO_BOXES, frame_id=frame_id))
+            frame = detection_frame(empty_prediction(), _NO_BOXES, _NO_LABELS, frame_id=frame_id)
+            frames.add(0, frame)
         frames.write(writer)
         writer.finish(epoch=1, global_step=10)
 
@@ -138,7 +140,8 @@ class TestFrameCheck(ResultFilesTestCase):
                 0,
                 detection_frame(
                     empty_prediction(),
-                    *_NO_BOXES,
+                    _NO_BOXES,
+                    _NO_LABELS,
                     meta=frame_meta("map.osm", scene_token="a", timestamp=float(frame_id)),
                     key_frame=key_frame,
                     is_padding=is_padding,
@@ -179,10 +182,11 @@ class TestUnfinishedFiles(ResultFilesTestCase):
         self.write_rank(0, 1, [0])
         path = self.directory / "rank_0.json"
         marker = json.loads(path.read_text())
-        path.write_text(json.dumps({**marker, "format_version": 0}))
+        path.write_text(json.dumps(marker | {"format_version": 0}))
         with self.assertRaisesRegex(ValueError, "expected"):
             self.read(1, 1)
-        path.write_text(json.dumps({**marker, "num_rows": {**marker["num_rows"], "frames": 9}}))
+        num_rows = marker["num_rows"] | {"frames": 9}
+        path.write_text(json.dumps(marker | {"num_rows": num_rows}))
         with self.assertRaisesRegex(ValueError, "holds 1 rows, rank wrote 9"):
             self.read(1, 1)
 
@@ -213,7 +217,7 @@ class TestEvaluationConfig(unittest.TestCase):
         self.assertEqual(EvaluationConfig(sync_timeout_minutes=90).sync_timeout.seconds, 5400)
         for arguments in ({"sync_timeout_minutes": 0}, {"timeout": 90}, {"num_eval_workers": -1}):
             with self.assertRaises(ValidationError):
-                EvaluationConfig(**arguments)
+                EvaluationConfig.model_validate(arguments)
 
 
 if __name__ == "__main__":

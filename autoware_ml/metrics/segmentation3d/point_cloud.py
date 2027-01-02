@@ -43,7 +43,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import pyarrow as pa
 import torch
-from jaxtyping import Bool, Float, Int
+from jaxtyping import Bool, Float, Float64, Int
 
 from autoware_ml.dataclasses.batch.frame_meta import FrameMetaSample
 from autoware_ml.metrics.base import (
@@ -119,6 +119,16 @@ class _Bucket(NamedTuple):
     view: str
     slice_name: str
     window: str
+
+
+class _StatRow(NamedTuple):
+    """One statistic of a metric in one frame, a row of ``segmentation_stats``."""
+
+    frame_id: int
+    bucket: _Bucket
+    metric: str
+    statistic: str
+    value: Float64[np.ndarray, "..."]
 
 
 class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults]):
@@ -488,27 +498,28 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
                 "without objects)."
             )
         confidence_values, entropy = _reduce_scores(scores, pred)
-        shared = {
-            "coord": coord.cpu().numpy(),
-            "gt_boxes": (
-                np.zeros((0, MIN_BOX_PARAMS), dtype=np.float32)
-                if boxes is None
-                else boxes.detach().to(dtype=torch.float32).cpu().numpy()
-            ),
-            "gt_box_labels": (
-                np.zeros(0, dtype=np.int64)
-                if labels is None
-                else labels.detach().to(dtype=torch.long).cpu().numpy()
-            ),
-        }
+        # Both views share the coordinates and the boxes
+        coordinates = coord.cpu().numpy()
+        gt_boxes = (
+            np.zeros((0, MIN_BOX_PARAMS), dtype=np.float32)
+            if boxes is None
+            else boxes.detach().to(dtype=torch.float32).cpu().numpy()
+        )
+        gt_box_labels = (
+            np.zeros(0, dtype=np.int64)
+            if labels is None
+            else labels.detach().to(dtype=torch.long).cpu().numpy()
+        )
         pred_labels, target_labels = pred.cpu().numpy(), target.cpu().numpy()
         points = {
             "": FramePoints(
+                coord=coordinates,
                 pred=pred_labels,
                 target=target_labels,
                 confidence=confidence_values.cpu().numpy(),
                 entropy=entropy.cpu().numpy(),
-                **shared,
+                gt_boxes=gt_boxes,
+                gt_box_labels=gt_box_labels,
             )
         }
         if self._group_lut is not None and self._active_grouped_components():
@@ -516,11 +527,13 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
             folded_pred = fold_labels_tensor(pred, self._group_lut)
             confidence_values, entropy = _reduce_scores(folded_scores, folded_pred)
             points[_GROUPED_VIEW] = FramePoints(
+                coord=coordinates,
                 pred=fold_labels(pred_labels, self._group_lut),
                 target=fold_labels(target_labels, self._group_lut),
                 confidence=confidence_values.cpu().numpy(),
                 entropy=entropy.cpu().numpy(),
-                **shared,
+                gt_boxes=gt_boxes,
+                gt_box_labels=gt_box_labels,
             )
         return points
 
@@ -621,7 +634,7 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
         """
         self._write_coverage(frames)
         rows = [
-            (frame_id, bucket, metric, statistic, value)
+            _StatRow(frame_id, bucket, metric, statistic, value)
             for bucket, totals in self._totals.items()
             for frame_id, stats_by_metric in totals.parts()
             for metric, stats in stats_by_metric.items()
@@ -629,20 +642,19 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
         ]
         if not rows:
             return
-        frame_ids, buckets, metrics, statistics, values = zip(*rows)
         name = pa.string()
         writer.write(
             SegmentationStatsTable,
             {
-                "frame_id": pa.array(frame_ids, pa.int64()),
+                "frame_id": pa.array([row.frame_id for row in rows], pa.int64()),
                 "suite": pa.repeat(pa.scalar(self.prefix, name), len(rows)),
-                "view": pa.array([bucket.view for bucket in buckets], name),
-                "slice": pa.array([bucket.slice_name for bucket in buckets], name),
-                "window": pa.array([bucket.window for bucket in buckets], name),
-                "metric": pa.array(metrics, name),
-                "statistic": pa.array(statistics, name),
-                "shape": pa.array([value.shape for value in values], pa.list_(pa.int32())),
-                "values": pa.array([value.ravel() for value in values], pa.list_(pa.float64())),
+                "view": pa.array([row.bucket.view for row in rows], name),
+                "slice": pa.array([row.bucket.slice_name for row in rows], name),
+                "window": pa.array([row.bucket.window for row in rows], name),
+                "metric": pa.array([row.metric for row in rows], name),
+                "statistic": pa.array([row.statistic for row in rows], name),
+                "shape": pa.array([row.value.shape for row in rows], pa.list_(pa.int32())),
+                "values": pa.array([row.value.ravel() for row in rows], pa.list_(pa.float64())),
             },
         )
 
@@ -668,8 +680,9 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
                 for known, group in self._filter_groups(components)
                 if known.cache_key == metric_filter.cache_key
             )
+            bucket = self._bucket(view, metric_range, metric_filter)
             return StoredPointResults(
-                stored.metrics_of(*self._bucket(view, metric_range, metric_filter)),
+                stored.metrics_of(bucket.view, bucket.slice_name, bucket.window),
                 taxonomy,
                 self._window_metrics(metrics, metric_range),
                 self._num_stored_frames(reader, metric_filter),

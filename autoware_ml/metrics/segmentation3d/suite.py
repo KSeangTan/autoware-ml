@@ -320,20 +320,15 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
                 bucket = self._bucket(metric_range, metric_filter)
                 rows = np.flatnonzero((filter_bucket == bucket[0]) & (range_bucket == bucket[1]))
                 name = pa.string()
-                writer.write(
-                    SegmentationCountsTable,
-                    {
-                        **frames.columns_of(frame_ids[rows].tolist()),
-                        "suite": pa.repeat(pa.scalar(self.prefix, name), len(rows)),
-                        "slice": pa.repeat(
-                            pa.scalar(self._slice_name(metric_filter), name), len(rows)
-                        ),
-                        "window": pa.repeat(pa.scalar(suffix, name), len(rows)),
-                        **self._label_columns("gt", gt_labels[rows]),
-                        **self._label_columns("pred", pred_labels[rows]),
-                        "num_points": pa.array(num_points[rows], pa.int64()),
-                    },
-                )
+                slice_name = self._slice_name(metric_filter)
+                columns = frames.columns_of(frame_ids[rows].tolist())
+                columns["suite"] = pa.repeat(pa.scalar(self.prefix, name), len(rows))
+                columns["slice"] = pa.repeat(pa.scalar(slice_name, name), len(rows))
+                columns["window"] = pa.repeat(pa.scalar(suffix, name), len(rows))
+                columns |= self._label_columns("gt", gt_labels[rows])
+                columns |= self._label_columns("pred", pred_labels[rows])
+                columns["num_points"] = pa.array(num_points[rows], pa.int64())
+                writer.write(SegmentationCountsTable, columns)
 
     def _label_columns(
         self, side: str, labels: Int64[np.ndarray, " num_rows"]

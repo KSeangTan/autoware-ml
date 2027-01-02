@@ -16,7 +16,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -238,25 +238,26 @@ class FrameLog:
         """
         if not self._records:
             return
-        columns: Mapping[str, Sequence[object]] = FrameRecord(*zip(*self._records))._asdict()
         name = pa.string()
-        writer.write(
-            FramesTable,
-            {
-                **FrameColumns(self._records).take(np.arange(len(self._records))),
-                "scored": pa.array(columns["scored"], pa.bool_()),
-                "num_predictions": pa.array(columns["num_predictions"], pa.int32()),
-                "num_gt": pa.array(columns["num_gt"], pa.int32()),
-                "num_points": pa.array(columns["num_points"], pa.int32()),
-                "covered_slices": pa.array(
-                    [self._covered_slices.get(record.frame_id, []) for record in self._records],
-                    pa.list_(name),
-                ),
-                "ttc_suites": pa.array(
-                    [self._ttc_suites.get(record.frame_id, []) for record in self._records],
-                    pa.list_(name),
-                ),
-                "ego_pose": pa.array(columns["ego_pose"], pa.list_(pa.float32())),
-                "map_path": pa.array(columns["map_path"], name),
-            },
-        )
+        columns = FrameColumns(self._records).take(np.arange(len(self._records)))
+        columns |= {
+            "scored": pa.array([record.scored for record in self._records], pa.bool_()),
+            "num_predictions": pa.array(
+                [record.num_predictions for record in self._records], pa.int32()
+            ),
+            "num_gt": pa.array([record.num_gt for record in self._records], pa.int32()),
+            "num_points": pa.array([record.num_points for record in self._records], pa.int32()),
+            "covered_slices": pa.array(
+                [self._covered_slices.get(record.frame_id, []) for record in self._records],
+                pa.list_(name),
+            ),
+            "ttc_suites": pa.array(
+                [self._ttc_suites.get(record.frame_id, []) for record in self._records],
+                pa.list_(name),
+            ),
+            "ego_pose": pa.array(
+                [record.ego_pose for record in self._records], pa.list_(pa.float32())
+            ),
+            "map_path": pa.array([record.map_path for record in self._records], name),
+        }
+        writer.write(FramesTable, columns)

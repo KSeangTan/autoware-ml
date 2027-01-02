@@ -136,9 +136,9 @@ class TrackingStreamRows(NamedTuple):
         if self.counts:
             writer.append(TrackingCountsTable, self.counts)
         if self.matches:
-            writer.append(
-                TrackingMatchesTable, {**frames.columns_of(self.match_frames), **self.matches}
-            )
+            columns = frames.columns_of(self.match_frames)
+            columns.update(self.matches)
+            writer.append(TrackingMatchesTable, columns)
 
 
 @dataclass(frozen=True)
@@ -214,25 +214,24 @@ class TrackingStreamTask(EvaluationTask[TrackingStreamRows]):
         for label in match.classes:
             identity = match.identity_counts(label).model_dump() if with_identity else {}
             curve = match.hota_curve(label).counts if with_hota else None
-            rows.append(
-                {
-                    "scene": self.scene,
-                    "stream_id": self.stream_id,
-                    "num_frames": len(self.stream),
-                    "suite": self.suite,
-                    "label": label,
-                    "class_name": self.class_names[label],
-                    "score_threshold": score_threshold,
-                    **match.clear_mot_counts(label).model_dump(),
-                    **{name: identity.get(name) for name in IdentityCounts.model_fields},
-                    **{
-                        TrackingCountsTable.hota_column(name): None
-                        if curve is None
-                        else [getattr(counts, name) for counts in curve]
-                        for name in HotaCounts.model_fields
-                    },
-                }
-            )
+            row = {
+                "scene": self.scene,
+                "stream_id": self.stream_id,
+                "num_frames": len(self.stream),
+                "suite": self.suite,
+                "label": label,
+                "class_name": self.class_names[label],
+                "score_threshold": score_threshold,
+            }
+            row |= match.clear_mot_counts(label).model_dump()
+            row |= {name: identity.get(name) for name in IdentityCounts.model_fields}
+            row |= {
+                TrackingCountsTable.hota_column(name): None
+                if curve is None
+                else [getattr(counts, name) for counts in curve]
+                for name in HotaCounts.model_fields
+            }
+            rows.append(row)
         return rows
 
     def _match_rows(
@@ -253,7 +252,10 @@ class TrackingStreamTask(EvaluationTask[TrackingStreamRows]):
         ]
         if not frame_rows:
             return [], {}
-        rows = _MatchRows(*(np.concatenate(column) for column in zip(*frame_rows, strict=True)))
+        rows = _MatchRows._make(
+            np.concatenate([getattr(part, name) for part in frame_rows])
+            for name in _MatchRows._fields
+        )
         no_gt, no_pred = ~rows.has_gt, ~rows.has_pred
         return (
             rows.frame_id.tolist(),

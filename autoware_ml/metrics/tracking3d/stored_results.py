@@ -23,6 +23,7 @@ from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.tracking3d.results import CountsT, TrackingResults
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable
 from autoware_ml.metrics.tracking3d.structures import (
+    HOTA_LOCALIZATION_THRESHOLDS,
     ClearMotCounts,
     HotaCounts,
     HotaCurve,
@@ -84,18 +85,24 @@ class StoredTrackingResults(TrackingResults):
 
     @staticmethod
     def _clear_mot_row(row: Mapping[str, object]) -> ClearMotCounts:
-        return ClearMotCounts(**{name: row[name] for name in ClearMotCounts.model_fields})
+        return ClearMotCounts.model_validate(
+            {name: row[name] for name in ClearMotCounts.model_fields}
+        )
 
     @staticmethod
     def _identity_row(row: Mapping[str, object]) -> IdentityCounts:
-        return IdentityCounts(**{name: row[name] for name in IdentityCounts.model_fields})
+        return IdentityCounts.model_validate(
+            {name: row[name] for name in IdentityCounts.model_fields}
+        )
 
     @staticmethod
     def _hota_row(row: Mapping[str, object]) -> HotaCurve:
-        columns = [row[TrackingCountsTable.hota_column(name)] for name in HotaCounts.model_fields]
+        columns = {
+            name: row[TrackingCountsTable.hota_column(name)] for name in HotaCounts.model_fields
+        }
         return HotaCurve(
             counts=tuple(
-                HotaCounts(**dict(zip(HotaCounts.model_fields, values, strict=True)))
-                for values in zip(*columns, strict=True)
+                HotaCounts.model_validate({name: values[index] for name, values in columns.items()})
+                for index in range(len(HOTA_LOCALIZATION_THRESHOLDS))
             )
         )

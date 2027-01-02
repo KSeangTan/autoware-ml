@@ -48,27 +48,26 @@ class TrackingCountsTable(ResultTable):
 
     def schema(self) -> pa.Schema:
         """Columns of the stream, then those of the counts."""
-        return pa.schema(
-            (
-                pa.field("scene", NAME_TYPE, nullable=False),
-                pa.field("stream_id", pa.int64(), nullable=False),
-                # Scored frames of the stream
-                pa.field("num_frames", pa.int32(), nullable=False),
-                pa.field("suite", NAME_TYPE, nullable=False),
-                pa.field("label", pa.int32(), nullable=False),
-                pa.field("class_name", NAME_TYPE, nullable=False),
-                # Score from which a tracked box counts
-                pa.field("score_threshold", pa.float64(), nullable=False),
-                *self._count_fields(ClearMotCounts, nullable=False),
-                # Null when no metric of the suite reads them, and at the thresholds of the sweep
-                *self._count_fields(IdentityCounts, nullable=True),
-                # Not fixed-size lists, Parquet cannot read one back that holds nulls
-                *(
-                    pa.field(self.hota_column(field.name), pa.list_(field.type))
-                    for field in self._count_fields(HotaCounts, nullable=True)
-                ),
-            )
-        )
+        fields = [
+            pa.field("scene", NAME_TYPE, nullable=False),
+            pa.field("stream_id", pa.int64(), nullable=False),
+            # Scored frames of the stream
+            pa.field("num_frames", pa.int32(), nullable=False),
+            pa.field("suite", NAME_TYPE, nullable=False),
+            pa.field("label", pa.int32(), nullable=False),
+            pa.field("class_name", NAME_TYPE, nullable=False),
+            # Score from which a tracked box counts
+            pa.field("score_threshold", pa.float64(), nullable=False),
+        ]
+        fields += self._count_fields(ClearMotCounts, nullable=False)
+        # Null when no metric of the suite reads them, and at the thresholds of the sweep
+        fields += self._count_fields(IdentityCounts, nullable=True)
+        # Not fixed-size lists, Parquet cannot read one back that holds nulls
+        fields += [
+            pa.field(self.hota_column(field.name), pa.list_(field.type))
+            for field in self._count_fields(HotaCounts, nullable=True)
+        ]
+        return pa.schema(fields)
 
     @staticmethod
     def _count_fields(counts_type: type[BaseModel], nullable: bool) -> Sequence[pa.Field]:

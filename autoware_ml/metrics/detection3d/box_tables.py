@@ -55,22 +55,15 @@ class BoxTableWriter:
             return
         info = FrameColumns([record for record, _ in frames])
         evaluated = [frame for _, frame in frames]
-        self._writer.append(
-            BoxPredictionsTable,
-            {
-                **self._box_columns(
-                    info,
-                    "pred_id",
-                    [frame.predictions.bboxes_3d for frame in evaluated],
-                    [frame.predictions.labels_3d for frame in evaluated],
-                ),
-                "score": pa.array(
-                    self._join([frame.predictions.scores_3d for frame in evaluated]).astype(
-                        np.float32
-                    )
-                ),
-            },
+        columns = self._box_columns(
+            info,
+            "pred_id",
+            [frame.predictions.bboxes_3d for frame in evaluated],
+            [frame.predictions.labels_3d for frame in evaluated],
         )
+        scores = self._join([frame.predictions.scores_3d for frame in evaluated])
+        columns["score"] = pa.array(scores.astype(np.float32))
+        self._writer.append(BoxPredictionsTable, columns)
         columns = self._box_columns(
             info,
             "gt_id",
@@ -103,14 +96,12 @@ class BoxTableWriter:
         names = _BOX_COLUMNS
         if rows.shape[1] >= len(_BOX_COLUMNS) + len(_VELOCITY_COLUMNS):
             names += _VELOCITY_COLUMNS
-        columns = {
-            **info.take(np.repeat(np.arange(len(boxes)), counts)),
-            id_column: pa.array(
-                np.concatenate([np.arange(count, dtype=np.int32) for count in counts]), pa.int32()
-            ),
-            "label": pa.array(label_ids, pa.int32()),
-            **{name: pa.array(rows[:, index]) for index, name in enumerate(names)},
-        }
+        columns = info.take(np.repeat(np.arange(len(boxes)), counts))
+        columns[id_column] = pa.array(
+            np.concatenate([np.arange(count, dtype=np.int32) for count in counts]), pa.int32()
+        )
+        columns["label"] = pa.array(label_ids, pa.int32())
+        columns |= {name: pa.array(rows[:, index]) for index, name in enumerate(names)}
         if self._class_names is not None:
             # A predicted label outside the classes has no name
             outside = (label_ids < 0) | (label_ids >= len(self._class_names))
