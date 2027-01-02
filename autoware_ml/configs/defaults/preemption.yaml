@@ -33,9 +33,10 @@ callbacks:
     _target_: autoware_ml.resume.learning_rate_scaling.BatchSizeLearningRateScaling
     rule: sqrt
     allow_layout_change: ${datamodule.allow_resume_layout_change}
-  # The periodic callback owns `last.ckpt`; the epoch-end copy of the default
-  # runtime would race it for the same file.
+  # The periodic callback owns `last.ckpt`; the copies of the default runtime, before
+  # and after validation, would race it for the same file.
   model_checkpoint_last: null
+  pre_validation_checkpoint: null
 
 trainer:
   plugins:

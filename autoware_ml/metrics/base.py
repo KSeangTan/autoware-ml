@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, ClassVar, Generic, TypeVar
@@ -78,11 +78,21 @@ class MetricRange:
         name: Human-readable label, kept for config clarity (not used in keys).
         min_distance: Inclusive lower bound in meters.
         max_distance: Exclusive upper bound in meters, or ``None`` for unbounded.
+        stages: Stages the window is reported at. A window that repeats most of another one
+            costs as much as the whole scene, so it can be kept out of validation.
     """
 
     name: str
     min_distance: float
     max_distance: float | None
+    stages: Sequence[EvalStage | str] = (EvalStage.VAL, EvalStage.TEST)
+
+    def __post_init__(self) -> None:
+        """Turn the stage names of a config into stages, an unknown name raises."""
+        stages = tuple(EvalStage(stage) for stage in self.stages)
+        if not stages:
+            raise ValueError(f"Range {self.name!r} is reported at no stage.")
+        object.__setattr__(self, "stages", stages)
 
 
 def number_token(value: float) -> str:
@@ -360,7 +370,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
             components: Metrics that compose this suite, run against its state.
                 Empty logs nothing, which is almost always a misconfiguration.
             ranges: Radial windows. Every metric key is also emitted per range
-                with a distance suffix.
+                with a distance suffix, at the stages of the range.
             prefix: Overrides the class-level log prefix. Needed when two suites
                 of the same class run side by side (e.g. an occlusion-split
                 detection suite) so their keys land in distinct namespaces.
@@ -697,13 +707,25 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
                     n_seen,
                 )
 
+    def _stage_windows(self) -> Sequence[tuple[MetricRange | None, str]]:
+        """Radial windows reported at the bound stage, with their key suffix.
+
+        Returns:
+            The unclipped window first, then every range of the stage.
+        """
+        windows: list[tuple[MetricRange | None, str]] = [(None, "")]
+        windows += [
+            (metric_range, range_suffix(metric_range))
+            for metric_range in self.ranges
+            if self._stage in metric_range.stages
+        ]
+        return windows
+
     def _run_group(
         self, metric_filter: MetricFilter, components: list[Metric[StateT]], state_builder
     ) -> MetricReport:
-        windows: list[tuple[MetricRange | None, str]] = [(None, "")]
-        windows += [(metric_range, range_suffix(metric_range)) for metric_range in self.ranges]
         report = MetricReport()
-        for metric_range, suffix in windows:
+        for metric_range, suffix in self._stage_windows():
             state = state_builder(metric_range, metric_filter)
             for component in components:
                 if self._stage not in component.stages:

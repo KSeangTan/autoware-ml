@@ -55,8 +55,8 @@ temporal_metric_suites:
     sweep_score_thresholds: [0.3, 0.4, 0.5, 0.6]
     class_table: ${metric_params.detection3d.class_table}
 
-# The det3d suite also reports the slice of the boxes a camera of the frame can see, under
-# det3d/camera_visible.
+# At test the det3d suite also reports the slice of the boxes a camera of the frame can see,
+# under det3d/camera_visible.
 metric_params:
   detection3d:
     extra_components: ${metric_params.detection3d.components.camera_visible_components}
