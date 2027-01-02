@@ -53,6 +53,7 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.segmentation3d.confusion import ConfusionState
 from autoware_ml.metrics.segmentation3d.schemas import SegmentationCountsTable
@@ -293,12 +294,15 @@ class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[Confusion
         """
         return [SegmentationCountsTable()]
 
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+    def compute_local(
+        self, writer: ResultWriter, frames: FrameLog, workers: EvaluationWorkers
+    ) -> None:
         """Write the matrices of every frame of this rank.
 
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
+            workers: Unused, the points were counted during the epoch.
         """
         self._write_coverage(frames)
         if not self._frame_cells:

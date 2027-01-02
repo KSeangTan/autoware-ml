@@ -45,6 +45,7 @@ from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tests.eval_output_fixtures import evaluation_trainer
 from autoware_ml.models.common.necks.lss_fpn import GeneralizedLSSFPN
@@ -146,8 +147,10 @@ class _ResetCountingSuite(StoredResultSuite[None]):
         del writes_boxes
         return []
 
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
-        del writer, frames
+    def compute_local(
+        self, writer: ResultWriter, frames: FrameLog, workers: EvaluationWorkers
+    ) -> None:
+        del writer, frames, workers
 
     def finalize(self, reader: ResultReader) -> MetricReport:
         del reader

@@ -55,8 +55,10 @@ A suite goes through these steps in an epoch. The GPUs exchange their results th
 - `update(eval_output)` runs once per batch on each GPU. It folds the batch into the suite's state
   and never talks to other GPUs. Everything that needs per-frame context that is not a tensor,
   such as the ego pose or the scene's lanelet map, happens here.
-- `compute_local(writer, frames)` runs once at epoch end on each GPU. It matches the boxes or sums
-  up the points of the GPU's own frames and writes what the metrics read.
+- `compute_local(writer, frames, workers)` runs once at epoch end on each GPU. It matches the boxes
+  or sums up the points of the GPU's own frames and writes what the metrics read. Long work goes to
+  `workers.run(tasks)` as `EvaluationTask` objects, which run in worker processes when
+  `evaluation.num_eval_workers` is above 0.
 - `finalize(reader)` runs on rank 0 when every GPU has written its files. Components are grouped by
   their filter, the suite gives them the stored results of every filter and range window, and every
   stage-applicable metric evaluates the ones its filter selects. Every GPU gets the report.
@@ -84,7 +86,7 @@ sequenceDiagram
         M->>S: update(eval_output)
     end
     L->>M: on_validation_epoch_end()
-    M->>S: compute_local(writer, frames) on every rank
+    M->>S: compute_local(writer, frames, workers) on every rank
     S->>F: matches or counts of the rank's frames
     M->>S: finalize(reader) on rank 0
     F->>S: results of every rank
@@ -194,7 +196,7 @@ classDiagram
     }
     class StoredResultSuite {
         +result_tables(writes_boxes)*
-        +compute_local(writer, frames)*
+        +compute_local(writer, frames, workers)*
         +finalize(reader)*
     }
     class Metric {

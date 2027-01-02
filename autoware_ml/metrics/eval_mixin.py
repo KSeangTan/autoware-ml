@@ -350,6 +350,7 @@ class MetricEvalMixin:
                 else None
             ),
             point_table_scenes=self.evaluation_config.point_table_scenes,
+            num_eval_workers=self.evaluation_config.num_eval_workers,
         )
 
     def on_validation_epoch_start(self) -> None:

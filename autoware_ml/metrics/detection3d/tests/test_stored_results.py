@@ -21,6 +21,7 @@ import tempfile
 import unittest
 from collections.abc import Sequence
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -29,6 +30,7 @@ import torch
 from autoware_ml.metrics.base import EvalStage, Metric, MetricFilter, MetricRange
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.detection3d.box_counts import BoxCounts
+from autoware_ml.metrics.detection3d.box_matches import BoxMatchTask
 from autoware_ml.metrics.detection3d.calibration import CalibrationError
 from autoware_ml.metrics.detection3d.collision_weighted_map import CollisionWeightedMeanAP
 from autoware_ml.metrics.detection3d.confident_error import ConfidentErrorRate
@@ -49,6 +51,7 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import FramesTable
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
@@ -186,10 +189,11 @@ class StoredResultsTestCase(unittest.TestCase):
         rank_frames: Sequence[Sequence[Detection3DEvalFrame]],
         stage: EvalStage,
         num_expected_frames: int | None = None,
+        num_workers: int = 0,
     ) -> MetricReport:
         """Report of a suite through the files of the ranks."""
         world_size = len(rank_frames)
-        directory = self.directory / f"{stage.value}_{world_size}"
+        directory = self.directory / f"{stage.value}_{world_size}_{num_workers}"
         for rank, frames in enumerate(rank_frames):
             clone = suite.clone()
             clone.bind_stage(stage)
@@ -204,7 +208,8 @@ class StoredResultsTestCase(unittest.TestCase):
             for lane, frame in enumerate(frames):
                 log.add(lane, frame)
                 clone.update(detection_eval_output([frame]))
-            clone.compute_local(writer, log)
+            with EvaluationWorkers(num_workers) as workers:
+                clone.compute_local(writer, log, workers)
             log.write(writer)
             writer.finish(epoch=0, global_step=0)
         return clone.finalize(ResultReader(directory, stage, world_size, num_expected_frames))
@@ -273,6 +278,23 @@ class TestSameMetricsAsInMemory(StoredResultsTestCase):
             self.evaluate(suite, [padded[rank::4] for rank in range(4)], EvalStage.TEST, 13),
             self.in_memory(suite, frames, EvalStage.TEST),
         )
+
+    def test_workers_change_no_file(self) -> None:
+        """
+        Input: 60 random frames matched 7 at a time, without workers and with two.
+        Expected: the in-memory metrics, and the same bytes in every table.
+        """
+        frames = _random_frames(60)
+        suite = self.suite(class_names=_CLASS_NAMES)
+        expected = self.in_memory(suite, frames, EvalStage.TEST)
+        with patch.object(BoxMatchTask, "FRAMES_PER_TASK", 7):
+            for num_workers in (0, 2):
+                with self.subTest(num_workers=num_workers):
+                    report = self.evaluate(suite, [frames], EvalStage.TEST, num_workers=num_workers)
+                    self.assert_same(report, expected)
+        for path in (self.directory / "test_1_0").glob("*.parquet"):
+            other = self.directory / "test_1_2" / path.name
+            self.assertEqual(path.read_bytes(), other.read_bytes(), path.name)
 
     def test_suite_without_class_names(self) -> None:
         """
@@ -381,7 +403,7 @@ class TestMatchRows(StoredResultsTestCase):
         )
         self.evaluate(suite, [[frame]], EvalStage.VAL)
         rows = pq.read_table(
-            self.directory / "val_1" / "detection_matches_val_rank_0.parquet"
+            self.directory / "val_1_0" / "detection_matches_val_rank_0.parquet"
         ).to_pylist()
 
         columns = ("kind", "pred_id", "gt_id", "status_1m", "matched_id_1m", "status_0p5m")
@@ -428,7 +450,7 @@ class TestMatchRows(StoredResultsTestCase):
             collision=_MapCollision(),
         )
         self.evaluate(suite, [[frame]], EvalStage.TEST)
-        folder = self.directory / "test_1"
+        folder = self.directory / "test_1_0"
         rows = pq.read_table(folder / "detection_matches_test_rank_0.parquet").to_pylist()
 
         columns = ("class_name", "kind", "status_2m", "class_agnostic_status_2m")

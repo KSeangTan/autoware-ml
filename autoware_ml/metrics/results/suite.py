@@ -26,6 +26,7 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 
 
@@ -159,12 +160,15 @@ class StoredResultSuite(MetricSuite[StateT]):
         """
 
     @abstractmethod
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+    def compute_local(
+        self, writer: ResultWriter, frames: FrameLog, workers: EvaluationWorkers
+    ) -> None:
         """Write what the metrics read of the frames of this rank.
 
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
+            workers: Processes that take a part of the work.
         """
 
     @abstractmethod

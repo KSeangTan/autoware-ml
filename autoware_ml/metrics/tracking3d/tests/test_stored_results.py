@@ -189,6 +189,7 @@ def _record(
     directory: Path,
     num_expected_frames: int | None,
     stage: EvalStage = EvalStage.TEST,
+    num_eval_workers: int = 0,
 ) -> dict[str, float]:
     """Metrics through the files of every rank, the scenes of this rank one after the other."""
     suite.bind_stage(stage)
@@ -200,6 +201,7 @@ def _record(
         evaluation_tables(suite, stage, config),
         RankExchange(config.sync_timeout),
         stream_continuity=_CONTINUITY,
+        num_eval_workers=num_eval_workers,
     )
     for frames in scenes:
         for frame in frames:
@@ -253,6 +255,33 @@ class TestSameMetricsAsInMemory(StoredTrackingTestCase):
         self.assertEqual({row["score_threshold"] for row in counts}, {0.1, 0.3, 0.6})
         frames = {(row["stream_id"], row["scene"]) for row in self.rows(FramesTable)}
         self.assertEqual({(row["stream_id"], row["scene"]) for row in counts}, frames)
+
+    def test_workers_change_no_file(self) -> None:
+        """
+        Input: the same scenes, one of them cut short, without workers and with two.
+        Expected: the same metrics, and the same bytes in every table.
+        """
+        scenes = [_random_scene(scene) for scene in range(_NUM_SCENES)]
+        scenes[0] = scenes[0][:3]
+        reports = [
+            _record(
+                _sweep_suite(),
+                scenes,
+                self.directory / str(num_workers),
+                None,
+                num_eval_workers=num_workers,
+            )
+            for num_workers in (0, 2)
+        ]
+
+        self.assertEqual(reports[0], reports[1])
+        paths = list((self.directory / "0").glob("*.parquet"))
+        self.assertIn(
+            TrackingMatchesTable.file_name(EvalStage.TEST, 0), [path.name for path in paths]
+        )
+        for path in paths:
+            other = self.directory / "2" / path.name
+            self.assertEqual(path.read_bytes(), other.read_bytes(), path.name)
 
     @unittest.skipUnless(GLOO_AVAILABLE, "gloo backend unavailable")
     def test_several_ranks_give_the_in_memory_metrics(self) -> None:

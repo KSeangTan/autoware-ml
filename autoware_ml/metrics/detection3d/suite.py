@@ -26,7 +26,7 @@ the map at compute time.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 import numpy as np
@@ -44,7 +44,7 @@ from autoware_ml.metrics.base import (
 )
 from autoware_ml.metrics.class_catalog import Detection3DClassTable
 from autoware_ml.metrics.class_groups import fold_labels_tensor
-from autoware_ml.metrics.detection3d.box_matches import BoxMatchWriter
+from autoware_ml.metrics.detection3d.box_matches import BoxMatchRows, BoxMatchTask
 from autoware_ml.metrics.detection3d.matching import (
     Detection3DState,
     clip_to_range,
@@ -62,6 +62,7 @@ from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket, ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.types.metrics import MatchCost
 
@@ -208,12 +209,15 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
         """
         return [DetectionMatchesTable.of_metrics(self.active_components())]
 
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+    def compute_local(
+        self, writer: ResultWriter, frames: FrameLog, workers: EvaluationWorkers
+    ) -> None:
         """Match the frames of this rank and write a row for every box.
 
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
+            workers: Processes that match the boxes.
         """
         if self.collision is not None:
             frames.cover_ttc(
@@ -224,7 +228,17 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
                     if bool(covered)
                 ],
             )
-        match_writer = BoxMatchWriter(writer, frames, self._report_names, self.match_cost)
+        BoxMatchRows.write(workers.run(self._match_tasks(frames)), writer)
+
+    def _match_tasks(self, frames: FrameLog) -> Iterator[BoxMatchTask]:
+        """Split the matching of every bucket into tasks.
+
+        Args:
+            frames: Frames this rank evaluated. The frames every filter covers are noted in it.
+
+        Yields:
+            The tasks, those of a bucket one after the other.
+        """
         for metric_filter, components in self._filter_groups(self.active_components()):
             samples = self._collect_samples(metric_filter, with_ids=True)
             slice_name = self._slice_name(metric_filter)
@@ -237,10 +251,13 @@ class Detection3DMetricSuite(StoredResultSuite[Detection3DState]):
                 continue
             table = DetectionMatchesTable.of_metrics(components)
             for metric_range, suffix in self._stage_windows():
-                match_writer.write(
+                yield from BoxMatchTask.split(
                     MatchBucket(self.prefix, slice_name, suffix),
                     samples if metric_range is None else clip_to_range(samples, metric_range),
                     table,
+                    frames,
+                    self._report_names,
+                    self.match_cost,
                 )
 
     def finalize(self, reader: ResultReader) -> MetricReport:

@@ -203,6 +203,17 @@ class FrameLog:
         for frame_id in frame_ids:
             self._ttc_suites.setdefault(frame_id, []).append(suite)
 
+    def select(self, frame_ids: Sequence[int]) -> FrameColumns:
+        """The frame columns of some frames, for rows that name their frame by its position here.
+
+        Args:
+            frame_ids: The frames.
+
+        Returns:
+            The columns.
+        """
+        return FrameColumns([self._records[self._positions[frame_id]] for frame_id in frame_ids])
+
     def columns_of(self, frame_ids: Sequence[int]) -> dict[str, pa.Array]:
         """The frame columns of rows that name their frame by its id.
 

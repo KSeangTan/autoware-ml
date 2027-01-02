@@ -13,11 +13,12 @@
 # limitations under the License.
 
 
-"""Rows of ``tracking_counts`` and ``tracking_matches``."""
+"""Match of a stream, as the rows of ``tracking_counts`` and ``tracking_matches``."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import NamedTuple
 
 import numpy as np
@@ -26,6 +27,7 @@ from jaxtyping import Bool, Float, Int64, Shaped
 
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.schemas import MatchStatus
+from autoware_ml.metrics.results.workers import EvaluationTask
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.stream_counts import ClassFrameMatch, TrackingStreamMatch
@@ -111,59 +113,115 @@ class _MatchRows(NamedTuple):
         return taken
 
 
-class TrackingTableWriter:
-    """Writes what one tracking suite found in the streams of this rank."""
+class TrackingStreamRows(NamedTuple):
+    """Rows of one stream.
 
-    def __init__(
-        self, writer: ResultWriter, frames: FrameLog, suite: str, class_names: tuple[str, ...]
-    ) -> None:
-        """Keep what the streams of the suite share.
+    Attributes:
+        counts: Columns of ``tracking_counts``, none for a stream without a box.
+        match_frames: Frame of every row of ``tracking_matches``.
+        matches: The other columns of ``tracking_matches``, none unless they were asked for.
+    """
+
+    counts: Mapping[str, pa.Array]
+    match_frames: Sequence[int]
+    matches: Mapping[str, pa.Array]
+
+    def write(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Write the rows.
 
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
-            suite: Log prefix of the suite.
-            class_names: Class names in label order.
         """
-        self._writer = writer
-        self._frames = frames
-        self._suite = suite
-        self._class_names = class_names
+        if self.counts:
+            writer.append(TrackingCountsTable, self.counts)
+        if self.matches:
+            writer.append(
+                TrackingMatchesTable, {**frames.columns_of(self.match_frames), **self.matches}
+            )
 
-    def append_counts(
+
+@dataclass(frozen=True)
+class TrackingStreamTask(EvaluationTask[TrackingStreamRows]):
+    """Matches one stream at every score threshold.
+
+    Attributes:
+        suite: Log prefix of the suite.
+        class_names: Class names in label order.
+        scene: Scene of the stream.
+        stream_id: Identity of the stream.
+        stream: Scored frames of the stream.
+        match_distance: Largest BEV center distance of a match in meters.
+        score_threshold: Score from which a tracked box counts.
+        sweep_score_thresholds: Further score thresholds to match the stream at.
+        with_identity: Whether to count the identity matches at ``score_threshold``.
+        with_hota: Whether to count the HOTA matches at ``score_threshold``.
+        with_matches: Whether to describe every box matched at ``score_threshold``.
+    """
+
+    suite: str
+    class_names: tuple[str, ...]
+    scene: str | None
+    stream_id: int
+    stream: Sequence[TrackingFrame]
+    match_distance: float
+    score_threshold: float
+    sweep_score_thresholds: Sequence[float]
+    with_identity: bool
+    with_hota: bool
+    with_matches: bool
+
+    def run(self) -> TrackingStreamRows:
+        """Match the stream and count what the metrics read.
+
+        Returns:
+            The rows of the stream.
+        """
+        match = TrackingStreamMatch(self.stream, self.match_distance, self.score_threshold)
+        counts = self._count_rows(match, self.score_threshold, self.with_identity, self.with_hota)
+        for score_threshold in self.sweep_score_thresholds:
+            sweep_match = TrackingStreamMatch(self.stream, self.match_distance, score_threshold)
+            counts += self._count_rows(sweep_match, score_threshold)
+        match_frames, matches = self._match_rows(match) if self.with_matches else ([], {})
+        return TrackingStreamRows(
+            {
+                name: pa.array([row[name] for row in counts])
+                for name in (counts[0] if counts else ())
+            },
+            match_frames,
+            matches,
+        )
+
+    def _count_rows(
         self,
-        stream_id: int,
-        stream: Sequence[TrackingFrame],
         match: TrackingStreamMatch,
         score_threshold: float,
         with_identity: bool = False,
         with_hota: bool = False,
-    ) -> None:
-        """Write one row of ``tracking_counts`` for every class of a stream.
+    ) -> list[dict[str, object]]:
+        """One row of ``tracking_counts`` for every class of the stream.
 
         Args:
-            stream_id: Identity of the stream.
-            stream: Scored frames of the stream.
             match: Match of the stream.
             score_threshold: Score from which a tracked box counts in ``match``.
             with_identity: Whether to count the identity matches.
             with_hota: Whether to count the HOTA matches.
+
+        Returns:
+            The rows.
         """
-        if not match.classes:
-            return
-        scene = self._frames.columns_of([stream[0].frame_id])["scene"][0].as_py()
         rows = []
         for label in match.classes:
             identity = match.identity_counts(label).model_dump() if with_identity else {}
             curve = match.hota_curve(label).counts if with_hota else None
             rows.append(
                 {
-                    "scene": scene,
-                    "stream_id": stream_id,
-                    "num_frames": len(stream),
-                    "suite": self._suite,
+                    "scene": self.scene,
+                    "stream_id": self.stream_id,
+                    "num_frames": len(self.stream),
+                    "suite": self.suite,
                     "label": label,
-                    "class_name": self._class_names[label],
+                    "class_name": self.class_names[label],
                     "score_threshold": score_threshold,
                     **match.clear_mot_counts(label).model_dump(),
                     **{name: identity.get(name) for name in IdentityCounts.model_fields},
@@ -175,16 +233,18 @@ class TrackingTableWriter:
                     },
                 }
             )
-        self._writer.append(
-            TrackingCountsTable,
-            {name: pa.array([row[name] for row in rows]) for name in rows[0]},
-        )
+        return rows
 
-    def append_matches(self, match: TrackingStreamMatch) -> None:
-        """Write one row of ``tracking_matches`` for every box of a stream, a matched pair in one.
+    def _match_rows(
+        self, match: TrackingStreamMatch
+    ) -> tuple[Sequence[int], Mapping[str, pa.Array]]:
+        """One row of ``tracking_matches`` for every box of the stream, a matched pair in one.
 
         Args:
             match: Match of the stream.
+
+        Returns:
+            The frame of every row, and the other columns.
         """
         frame_rows = [
             _MatchRows.from_match(label, frame)
@@ -192,16 +252,15 @@ class TrackingTableWriter:
             for frame in frames
         ]
         if not frame_rows:
-            return
+            return [], {}
         rows = _MatchRows(*(np.concatenate(column) for column in zip(*frame_rows, strict=True)))
         no_gt, no_pred = ~rows.has_gt, ~rows.has_pred
-        self._writer.append(
-            TrackingMatchesTable,
+        return (
+            rows.frame_id.tolist(),
             {
-                **self._frames.columns_of(rows.frame_id.tolist()),
-                "suite": pa.array([self._suite] * len(no_gt)),
+                "suite": pa.array([self.suite] * len(no_gt)),
                 "label": pa.array(rows.label),
-                "class_name": pa.array([self._class_names[label] for label in rows.label]),
+                "class_name": pa.array([self.class_names[label] for label in rows.label]),
                 "status": pa.array(rows.status),
                 "gt_id": pa.array(rows.gt_id, mask=no_gt),
                 "pred_id": pa.array(rows.pred_id, mask=no_pred),

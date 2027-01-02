@@ -81,6 +81,15 @@ autoware-ml train --config-name <task>/<model>/<config> \
     evaluation.sync_timeout_minutes=120
 ```
 
+When the matching at the end of a detection or tracking evaluation takes long, spread it over worker
+processes. The log tells how long it took on every rank:
+
+```bash
+autoware-ml test --config-name <task>/<model>/<config> \
+    --weights <checkpoint> \
+    evaluation.num_eval_workers=8
+```
+
 ## Common Overrides
 
 Override any config value via command line:

@@ -43,13 +43,13 @@ from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
+from autoware_ml.metrics.results.workers import EvaluationWorkers
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tracking3d.results import TrackingState
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable, TrackingMatchesTable
 from autoware_ml.metrics.tracking3d.stored_results import StoredTrackingResults
-from autoware_ml.metrics.tracking3d.stream_counts import TrackingStreamMatch
 from autoware_ml.metrics.tracking3d.structures import TrackingFrame
-from autoware_ml.metrics.tracking3d.tracking_tables import TrackingTableWriter
+from autoware_ml.metrics.tracking3d.tracking_tables import TrackingStreamTask
 
 
 class TrackingMetricSuite(StoredResultSuite[TrackingState]):
@@ -254,12 +254,15 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             return [TrackingCountsTable(), TrackingMatchesTable()]
         return [TrackingCountsTable()]
 
-    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+    def compute_local(
+        self, writer: ResultWriter, frames: FrameLog, workers: EvaluationWorkers
+    ) -> None:
         """Match every stream of this rank and write what the metrics count.
 
         Args:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
+            workers: Processes that match the streams.
         """
         metrics = self.active_components()
         with_identity = any(metric.needs_identity_counts for metric in metrics)
@@ -269,17 +272,28 @@ class TrackingMetricSuite(StoredResultSuite[TrackingState]):
             if any(metric.needs_score_sweep for metric in metrics)
             else []
         )
-        tables = TrackingTableWriter(writer, frames, self.prefix, self.class_names)
-        for stream_id, stream in self._collect_streams(with_rows=True).items():
-            match = TrackingStreamMatch(stream, self.match_distance, self.score_threshold)
-            tables.append_counts(
-                stream_id, stream, match, self.score_threshold, with_identity, with_hota
+        tasks = {
+            stream_id: TrackingStreamTask(
+                suite=self.prefix,
+                class_names=self.class_names,
+                scene=frames.columns_of([stream[0].frame_id])["scene"][0].as_py(),
+                stream_id=stream_id,
+                stream=stream,
+                match_distance=self.match_distance,
+                score_threshold=self.score_threshold,
+                sweep_score_thresholds=sweep,
+                with_identity=with_identity,
+                with_hota=with_hota,
+                with_matches=TrackingMatchesTable in writer.tables,
             )
-            if TrackingMatchesTable in writer.tables:
-                tables.append_matches(match)
-            for score_threshold in sweep:
-                match = TrackingStreamMatch(stream, self.match_distance, score_threshold)
-                tables.append_counts(stream_id, stream, match, score_threshold)
+            for stream_id, stream in self._collect_streams(with_rows=True).items()
+        }
+        # The longest stream first, so no worker starts it when the others are done
+        longest_first = sorted(tasks, key=lambda stream_id: -len(tasks[stream_id].stream))
+        results = workers.run(tasks[stream_id] for stream_id in longest_first)
+        rows = dict(zip(longest_first, results, strict=True))
+        for stream_id in tasks:
+            rows[stream_id].write(writer, frames)
 
     def finalize(self, reader: ResultReader) -> MetricReport:
         """Compute the metrics from the counts of every rank.
