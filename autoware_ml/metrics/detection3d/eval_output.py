@@ -84,8 +84,8 @@ def detection3d_eval_output(
             lidar2images=image_batch.lidar2images[index], image_size=(int(height), int(width))
         )
 
-    # A sample padding a streaming lane or lying between key frames keeps its frame, since the
-    # metrics gather the frames across the GPUs entry by entry; the suite leaves it out.
+    # A sample padding a streaming lane or lying between key frames keeps its frame, flagged, so a
+    # frame's position is its lane. The suite leaves it out.
     padding = gt_batch.padding_mask.tolist()
     gt_instance_ids = gt_detections.valid_bboxes_instance_ids()
     key_frames = gt_batch.key_frame_mask().tolist()

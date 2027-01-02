@@ -18,11 +18,11 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from itertools import zip_longest
 from pathlib import Path
 
-from autoware_ml.metrics.base import EvalStage, MetricSuite
+from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.box_tables import BoxTableWriter
 from autoware_ml.metrics.detection3d.schemas import BoxPredictionsTable
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
@@ -53,7 +53,7 @@ class ResultRecorder:
         self,
         directory: Path,
         stage: EvalStage,
-        suites: Sequence[MetricSuite],
+        suites: Sequence[StoredResultSuite],
         tables: Sequence[ResultTable],
         exchange: RankExchange,
         stream_continuity: StreamContinuity | None,
@@ -73,7 +73,7 @@ class ResultRecorder:
         """
         self.directory = directory
         self._stage = stage
-        self._suites = self.stored_suites(suites)
+        self._suites = suites
         self._exchange = exchange
         self._frames = FrameLog(stream_continuity)
         self._writer = ResultWriter(
@@ -93,18 +93,6 @@ class ResultRecorder:
             None,
         )
         self._point_writer = PointTableWriter(self._writer, point_class_names, point_table_scenes)
-
-    @staticmethod
-    def stored_suites(suites: Iterable[MetricSuite]) -> Sequence[StoredResultSuite]:
-        """The suites that go through the result files.
-
-        Args:
-            suites: Suites of a stage.
-
-        Returns:
-            The suites whose metrics read only what the files hold.
-        """
-        return [s for s in suites if isinstance(s, StoredResultSuite) and s.stores_results]
 
     def update(self, eval_output: EvalOutput) -> None:
         """Note the frames of a batch and write their boxes and points when asked to.
@@ -160,7 +148,7 @@ class ResultRecorder:
                 limited to some of its batches.
 
         Returns:
-            The report of every suite that stores results by its prefix, the same on every rank.
+            The report of every suite by its prefix, the same on every rank.
         """
         start = time.monotonic()
         self._exchange.on_every_rank(lambda: self._write_files(epoch, global_step))

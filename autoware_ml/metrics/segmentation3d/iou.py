@@ -32,8 +32,6 @@ class IoU(Metric[ConfusionState]):
     per-class IoU for each class with ground-truth support.
     """
 
-    reads_stored_results = True
-
     def evaluate(self, state: ConfusionState, stage: EvalStage) -> MetricReport:
         """Compute IoU metrics from a confusion state.
 

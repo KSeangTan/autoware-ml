@@ -30,8 +30,6 @@ class MeanAP(Metric[DetectionResults]):
     averaged over ``thresholds`` (the nuScenes center-distance set by default).
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         thresholds: tuple[float, ...] = DEFAULT_MATCH_THRESHOLDS,

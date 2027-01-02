@@ -49,8 +49,6 @@ class TpErrors(Metric[DetectionResults]):
     recall targets plus the optimal-F1 operating point.
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         recall_targets: Sequence[RecallTarget] | None = None,

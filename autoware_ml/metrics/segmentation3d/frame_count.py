@@ -41,7 +41,6 @@ class FrameCount(Metric[_CountsFrames]):
     """
 
     range_invariant = True
-    reads_stored_results = True
 
     def evaluate(self, state: _CountsFrames, stage: EvalStage) -> MetricReport:
         """Count the accumulated frames.

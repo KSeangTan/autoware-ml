@@ -66,9 +66,8 @@ def empty_unsupervised_predictions(
 ) -> list[Detection3DSamplePredictions]:
     """Empty the predictions of the frames without detection supervision.
 
-    Such frames still contribute one (empty) entry: the detection metric state must grow by
-    exactly one entry per frame on every rank, or torchmetrics' per-element list-state
-    ``all_gather`` deadlocks under DDP when ranks see different seg/det frame mixes. Empty
+    Such frames still contribute one (empty) entry: the detection and the segmentation metrics have
+    to evaluate the same frames, which share one row in the result files. Empty
     prediction + empty ground truth is metric-neutral.
 
     Args:

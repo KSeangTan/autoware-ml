@@ -33,8 +33,6 @@ class BoxCounts(Metric[DetectionResults]):
     reports its own counts.
     """
 
-    reads_stored_results = True
-
     def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Count the accumulated ground-truth and predicted boxes.
 

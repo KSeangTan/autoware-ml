@@ -16,10 +16,10 @@
 
 Metrics are built on ``torchmetrics``. The design separates two concerns:
 
-* A **suite** (:class:`MetricSuite`, a ``torchmetrics.Metric``) owns the
-  accumulated state and its cross-GPU reduction via ``add_state``. It knows
-  nothing about which metrics run. It only builds a task ``state`` object and
-  hands it to whatever metrics were injected, once overall and once per range.
+* A **suite** (:class:`MetricSuite`, a ``torchmetrics.Metric``) owns the state
+  accumulated over the frames of its own process. It knows nothing about which
+  metrics run. It only builds a task ``state`` object and hands it to whatever
+  metrics were injected, once overall and once per range.
 * A **metric** (:class:`Metric`) is a small, self-contained, injectable object
   that computes its own numbers from that state in ``evaluate`` and declares the
   stages it runs in.
@@ -282,7 +282,7 @@ StateT = TypeVar("StateT")
 class Metric(ABC, Generic[StateT]):
     """One injectable metric. Owns its computation and holds no accumulated state.
 
-    A metric is a stateless strategy: it reads the synced ``state`` the suite
+    A metric is a stateless strategy: it reads the ``state`` the suite
     builds and returns its slice of the report. ``stages`` declares when it runs
     and is configurable, so the same metric can be light at validation and full
     at test purely from config.
@@ -300,18 +300,17 @@ class Metric(ABC, Generic[StateT]):
     instead of caching empty placeholders. ``range_invariant`` declares that the
     metric's values do not depend on the radial window (a frame count, say), so
     the suite reports it once per filter slice instead of once per range.
-    ``reads_stored_results`` declares that the metric reads only what the result
-    files of the ranks hold, so its suite needs no gather. Such a metric names
-    what it reads: ``match_thresholds`` the thresholds it reads the matches at,
-    ``error_thresholds`` the ones it also reads the errors of the matches at, and
-    ``class_agnostic_thresholds`` the ones of the matching that ignores classes.
+    An evaluation computes the metrics from the result files of the ranks, which
+    hold no more than the metrics name: ``match_thresholds`` the thresholds a
+    detection metric reads the matches at, ``error_thresholds`` the ones it also
+    reads the errors of the matches at, and ``class_agnostic_thresholds`` the ones
+    of the matching that ignores classes.
     """
 
     needs_ttc: bool = False
     ttc_score_floor: float = 0.0
     needs_boxes: bool = False
     range_invariant: bool = False
-    reads_stored_results: bool = False
     match_thresholds: Sequence[float] = ()
     error_thresholds: Sequence[float] = ()
     class_agnostic_thresholds: Sequence[float] = ()
@@ -335,7 +334,7 @@ class Metric(ABC, Generic[StateT]):
 
     @abstractmethod
     def evaluate(self, state: StateT, stage: EvalStage) -> MetricReport:
-        """Compute this metric's values from the suite's synced ``state``.
+        """Compute this metric's values from the suite's ``state``.
 
         The metric records its values under bare names. The suite places them in
         the filter slice and range window it evaluated the state for.
@@ -352,10 +351,14 @@ class Metric(ABC, Generic[StateT]):
 class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
     """Task state-engine that composes injected metrics.
 
-    The suite owns the accumulated state and its cross-GPU sync (via
-    ``add_state``), and the per-range dispatch. It does not decide which metrics
-    run: that list is injected. At ``compute`` it builds the state once overall
-    and once per range, then asks each stage-applicable metric to ``evaluate``.
+    The suite owns the accumulated state (via ``add_state``) and the per-range
+    dispatch. It does not decide which metrics run: that list is injected. At
+    ``compute`` it builds the state once overall and once per range, then asks each
+    stage-applicable metric to ``evaluate``.
+
+    The state holds the frames of one process and is never synced. An evaluation goes through
+    the result files of a :class:`~autoware_ml.metrics.results.suite.StoredResultSuite`,
+    :meth:`result` computes the metrics of a single process without files.
 
     Subclasses implement the task-specific parts only: ``add_state`` (in their
     ``__init__``), ``update``, ``state_for`` and ``requirements``. A suite that reports no
@@ -388,13 +391,12 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
                 of the same class run side by side (e.g. an occlusion-split
                 detection suite) so their keys land in distinct namespaces.
                 The eval mixin fails loud on a prefix collision.
-            **kwargs: Forwarded to ``torchmetrics.Metric`` (for example
-                ``sync_on_compute``).
+            **kwargs: Forwarded to ``torchmetrics.Metric``.
 
         Raises:
             ValueError: If a component sets a filter and the suite reports no filtered slices.
         """
-        super().__init__(**kwargs)
+        super().__init__(sync_on_compute=False, **kwargs)
         if prefix is not None:
             self.prefix = str(prefix)
         self.components = list(components)
@@ -412,11 +414,9 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         # Availability-gated filters (lanelet region / collision area) register here so
         # the base can log per-filter frame coverage, empty means nothing to gate.
         self._coverage_filters: list[MetricFilter] = []
-        # Frames accumulated by this suite, DDP-summed. The whole-scene source of
-        # ``frame_count``: filter slices read ``region_frames_covered`` instead.
-        self.add_state(
-            "frames_seen", default=torch.zeros((), dtype=torch.long), dist_reduce_fx="sum"
-        )
+        # Frames accumulated by this suite. The whole-scene source of ``frame_count``:
+        # filter slices read ``region_frames_covered`` instead.
+        self.add_state("frames_seen", default=torch.zeros((), dtype=torch.long))
         if not self.components:
             logger.warning(
                 "%s was constructed with no components, so it will log nothing.",
@@ -487,16 +487,10 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
                 self._component_filters.append(metric_filter)
         if self._component_filters:
             self._coverage_filters = self._component_filters
-            self.add_state(
-                "region_frames_seen",
-                default=torch.zeros(len(self._component_filters), dtype=torch.long),
-                dist_reduce_fx="sum",
-            )
-            self.add_state(
-                "region_frames_covered",
-                default=torch.zeros(len(self._component_filters), dtype=torch.long),
-                dist_reduce_fx="sum",
-            )
+            for name in ("region_frames_seen", "region_frames_covered"):
+                self.add_state(
+                    name, default=torch.zeros(len(self._component_filters), dtype=torch.long)
+                )
 
     def _filter_index(self, metric_filter: MetricFilter) -> int | None:
         """Registered position of a filter, ``None`` for the identity.
@@ -556,15 +550,6 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         Returns:
             State restricted to the requested (filter, range) bucket.
         """
-
-    @property
-    def stores_results(self) -> bool:
-        """Whether the suite goes through the result files at its stage.
-
-        Only a :class:`~autoware_ml.metrics.results.suite.StoredResultSuite` can. Any other suite
-        gathers its state in :meth:`result`.
-        """
-        return False
 
     def covered_slice_key(self, slice_name: str) -> str:
         """Name of a filtered slice in the ``covered_slices`` column of the ``frames`` table.
@@ -627,7 +612,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         self.frames_seen += 1
 
     def frame_count(self, metric_filter: MetricFilter) -> int:
-        """Frames the given filter's slice holds, after the DDP sync.
+        """Accumulated frames the given filter's slice holds.
 
         The identity filter sees every accumulated frame. A registered filter sees
         the frames it covered, read from the coverage counter the suite already
@@ -647,8 +632,8 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
     def _note_frame_coverage(self, index: int, available: bool) -> None:
         """Tally one frame for an availability-gated filter.
 
-        ``region_frames_seen`` / ``region_frames_covered`` are DDP-summed counters
-        the suite registers alongside its filters. The caller invokes this only for
+        ``region_frames_seen`` / ``region_frames_covered`` are counters the suite
+        registers alongside its filters. The caller invokes this only for
         filters active at this stage, so ``seen`` counts the frames the slice could
         have used and ``covered`` the frames it did.
         """
@@ -725,7 +710,7 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         )
 
     def _log_coverage(self) -> None:
-        """Log the frame coverage of every filter once per epoch, from the synced counters."""
+        """Log the frame coverage of every filter once per epoch, from the counters."""
         if not self._coverage_filters or not rank_zero():
             return
         seen = self.region_frames_seen.tolist()
@@ -819,16 +804,29 @@ class MetricSuite(torchmetrics.Metric, ABC, Generic[StateT]):
         return any(stage in component.stages for component in self.components)
 
     def result(self, stage: EvalStage) -> MetricReport:
-        """Set the reporting stage and compute. torchmetrics syncs inside compute.
+        """Compute the metrics of the accumulated frames in memory, in a single process.
 
-        Call once per epoch on a freshly ``reset`` suite. The mixin clones a suite
-        per stage, so a single instance only ever reports for one stage.
+        An evaluation of a model computes them from the result files instead. Call once per
+        epoch on a freshly ``reset`` suite.
 
         Args:
             stage: Evaluation stage to report for.
 
         Returns:
             The suite's report, keys placed in their filter slice and range window.
+
+        Raises:
+            RuntimeError: If the process is one of several ranks, each of which holds the frames
+                it evaluated only.
         """
+        if (
+            torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1
+        ):
+            raise RuntimeError(
+                f"{type(self).__name__} holds the frames of one rank. An evaluation on several "
+                "devices computes its metrics from the result files."
+            )
         self._stage = stage
         return self.compute()

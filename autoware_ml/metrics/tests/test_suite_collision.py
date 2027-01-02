@@ -123,8 +123,8 @@ def test_suite_computes_ttc_and_criticality_metrics() -> None:
 def test_a_padding_frame_takes_no_part_in_the_metrics() -> None:
     """
     Input: two identical frames, the second flagged in padding_mask as a streaming padding slot.
-    Expected: the padding frame is gathered like the other (the ranks must hold as many entries)
-    but counts nowhere: not in the frames the metrics see, not in the TTC coverage.
+    Expected: the padding frame counts nowhere: not in the accumulated frames, not in the frames
+    the metrics see, not in the TTC coverage.
     Check: the per-frame state length, the samples of the state and the TTC frame counters.
     """
     suite = Detection3DMetricSuite(
@@ -157,7 +157,7 @@ def test_a_padding_frame_takes_no_part_in_the_metrics() -> None:
         )
     )
 
-    assert len(suite.gt_boxes) == 2
+    assert len(suite.gt_boxes) == 1
     assert len(suite.state_for(None).samples) == 1
     assert int(suite.ttc_frames_seen) == 1
     assert int(suite.ttc_frames_covered) == 1
@@ -336,7 +336,7 @@ class TestTimeToCollisionOfAStream(unittest.TestCase):
         """
         Input: a frame between key frames without boxes, then a key frame with one car 25 m
           ahead on the road, in a suite with a collision provider.
-        Expected: the unscored frame takes its own empty TTC entries, so the key frame reads
+        Expected: the unscored frame leaves no TTC entries, so the key frame reads
           the TTC of its own car and only it counts in the coverage.
         Check: the TTC entries of the scored sample and the TTC frame counters.
         """

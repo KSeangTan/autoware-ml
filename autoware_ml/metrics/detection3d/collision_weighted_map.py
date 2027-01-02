@@ -45,7 +45,6 @@ from autoware_ml.metrics.report import MetricReport
 class CollisionWeightedMeanAP(Metric[DetectionResults]):
     """Class-mean AP with each object weighted by its reachability collision risk."""
 
-    reads_stored_results = True
     needs_ttc = True
 
     def __init__(

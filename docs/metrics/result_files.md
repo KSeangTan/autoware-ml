@@ -25,11 +25,10 @@ answer within `evaluation.sync_timeout_minutes` is named in the error, see
 
 The files go through the run folder, so the nodes of a multi-node run need a shared file system.
 
-A suite takes this path at a stage when all metrics it runs there read stored results, which every
-[detection](detection_3d.md), [tracking](tracking_3d.md) and
-[segmentation metric](segmentation_3d.md) does. With a custom metric that reads the boxes or the confusion matrix
-in memory the suite gathers its state over the ranks. The point cloud suite keeps no points, so it
-refuses a metric that would read them from memory.
+Every suite takes this path, for the [detection](detection_3d.md), the [tracking](tracking_3d.md)
+and the [segmentation metrics](segmentation_3d.md). A custom metric that reads something the files
+do not hold, such as the boxes of a frame, raises an error, see
+[Writing a custom metric](design.md#writing-a-custom-metric).
 
 The files tell the slices of a suite apart by the name of their filter, so a suite refuses two
 different filters of the same name.

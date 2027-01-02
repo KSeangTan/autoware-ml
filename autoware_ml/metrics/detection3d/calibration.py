@@ -60,8 +60,6 @@ class CalibrationError(Metric[DetectionResults]):
     its precision.
     """
 
-    reads_stored_results = True
-
     def __init__(
         self,
         tp_threshold: float = DEFAULT_TP_THRESHOLD,

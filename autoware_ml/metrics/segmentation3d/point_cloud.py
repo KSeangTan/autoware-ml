@@ -172,16 +172,6 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
                 "class_table and grouped_components come together: the groups define "
                 "the folded view, the components read it."
             )
-        unsupported = sorted(
-            type(component).__name__
-            for component in self._filterable_components()
-            if not component.reads_stored_results
-        )
-        if unsupported:
-            raise ValueError(
-                f"{unsupported} read no stored results, the suite keeps no points for them. "
-                "Derive a metric of the points from PointMetric."
-            )
         self._group_lut = None if class_table is None else class_table.group_index
         self._grouped_taxonomy: PointTaxonomy | None = None
         if class_table is not None:
@@ -196,8 +186,7 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
             fold[np.arange(self.num_classes), self._group_lut] = 1.0
             self._score_fold = fold
         self._register_component_filters()
-        # Sums over the frames of this rank. No synced state, the ranks exchange them through the
-        # result files.
+        # Sums over the frames of this rank. The ranks exchange them through the result files.
         self._totals: dict[_Bucket, PointTotals] = {}
 
     def reset(self) -> None:
@@ -247,19 +236,7 @@ class Segmentation3DPointCloudMetricSuite(StoredSegmentationSuite[PointResults])
 
         Returns:
             The suite's report, the grouped view's keys under the ``grouped`` view.
-
-        Raises:
-            RuntimeError: If several ranks hold sums, which only the result files add up.
         """
-        if (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and torch.distributed.get_world_size() > 1
-        ):
-            raise RuntimeError(
-                "Segmentation3DPointCloudMetricSuite holds the sums of one rank. An evaluation on "
-                "several devices computes it from the result files."
-            )
         self._log_coverage()
 
         def totals(

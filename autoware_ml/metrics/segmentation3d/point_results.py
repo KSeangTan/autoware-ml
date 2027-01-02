@@ -129,8 +129,6 @@ class PointMetric(Metric[PointResults], Generic[StatsT]):
     into values.
     """
 
-    reads_stored_results = True
-
     # Class of what the metric counts
     stats_type: type[StatsT]
 

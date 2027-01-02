@@ -918,7 +918,7 @@ class TestRegionSliceOfAStream(unittest.TestCase):
         """
         Input: a frame between key frames with a car off the road, then a key frame with a car
           on the road, both mapped.
-        Expected: the unscored frame takes its own empty region entries, so the key frame reads
+        Expected: the unscored frame leaves no region entries, so the key frame reads
           its own region masks and its car counts in the road slice.
         Check: the whole-scene and the road slice GT counts, the slice frames.
         """
