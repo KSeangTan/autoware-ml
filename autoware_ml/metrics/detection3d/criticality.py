@@ -16,9 +16,7 @@
 
 The reachability time-to-collision and its risk weight live in
 :mod:`autoware_ml.metrics.geometry.reachability`, and the criticality metrics read a per-box
-TTC the suite has already computed. The frame matching they share is
-:class:`autoware_ml.metrics.detection3d.matching.GreedyMatcher`. This module holds only the
-stateless weighted average precision, so it is tested without the suite.
+TTC the suite has already computed. This module holds only the stateless weighted average precision, so it is tested without the suite.
 """
 
 from __future__ import annotations
@@ -54,7 +52,7 @@ def weighted_average_precision(
         return float("nan")
     if scores.shape[0] == 0:
         return 0.0
-    order = np.argsort(-scores)
+    order = np.argsort(-scores, kind="stable")
     tp_weight = np.where(is_tp[order], weights[order], 0.0)
     fp_weight = np.where(is_tp[order], 0.0, weights[order])
     cum_tp = np.cumsum(tp_weight)

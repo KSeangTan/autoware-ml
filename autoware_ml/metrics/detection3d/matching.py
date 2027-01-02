@@ -28,7 +28,7 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from math import pi
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
 import numpy as np
 import torch
@@ -42,9 +42,12 @@ from autoware_ml.metrics.detection3d.geometry import (
 )
 from autoware_ml.metrics.detection3d.structures import (
     ApMetrics,
+    BoxTtc,
+    ClassAgnosticMatches,
     CurveMetrics,
     Detection3DSample,
     MatchCurve,
+    MatchErrors,
     ScoredMatches,
     SelectedTpErrors,
     TpErrorSet,
@@ -59,6 +62,11 @@ CostFunction = Callable[
     ],
     Float64[np.ndarray, "num_predictions num_gt_boxes"],
 ]
+
+
+MISSING_TTC = (
+    "A metric needs per-box TTC (time-to-collision), build the suite with a collision provider."
+)
 
 
 def cost_center(
@@ -436,7 +444,7 @@ class PreparedLabel:
     boxes of every frame are costed alongside, see :class:`GreedyMatcher`.
     """
 
-    __slots__ = ("total_gt", "pred_boxes", "scores", "gt_flat", "_matcher")
+    __slots__ = ("total_gt", "pred_boxes", "scores", "gt_flat", "pred_ttc", "gt_ttc", "_matcher")
 
     def __init__(self, samples: list[Detection3DSample], label: int, cost_fn: CostFunction) -> None:
         """Mask, convert and cost the label's boxes across all frames, in score order.
@@ -451,6 +459,8 @@ class PreparedLabel:
         cost_frames: list[Float64[np.ndarray, "frame_predictions frame_gt_boxes"]] = []
         ignored_cost_frames: list[Float64[np.ndarray, "frame_predictions frame_ignored_boxes"]] = []
         gt_frames: list[np.ndarray] = []
+        pred_ttc_frames = [np.zeros(0)]
+        gt_ttc_frames = [np.zeros(0)]
         self.total_gt = 0
         for sample in samples:
             gt_boxes = sample.gt_boxes[sample.gt_labels == label].numpy().astype(np.float64)
@@ -469,7 +479,14 @@ class PreparedLabel:
             cost_frames.append(cost_fn(pred_boxes, gt_boxes))  # (P, G)
             ignored_cost_frames.append(cost_fn(pred_boxes, ignored_boxes))  # (P, I)
             gt_frames.append(gt_boxes)
+            if sample.pred_ttc is not None:
+                ttc = sample_ttc(sample)
+                pred_ttc_frames.append(ttc.pred[pred_mask.numpy()])
+                gt_ttc_frames.append(ttc.gt[(sample.gt_labels == label).numpy()])
 
+        # In the order the matcher got the boxes, empty without a collision provider
+        self.pred_ttc = np.concatenate(pred_ttc_frames)
+        self.gt_ttc = np.concatenate(gt_ttc_frames)
         if not pred_chunks:
             self.pred_boxes = np.zeros((0, 7), dtype=np.float64)
             self.scores = np.zeros(0, dtype=np.float64)
@@ -506,45 +523,107 @@ class PreparedLabel:
         ignored = match.ignored[order]
         matched_flat_gt = match.matched_gt_index[order]
 
-        heading_score = np.zeros(num_pred, dtype=np.float64)
-        translation_error = np.full(num_pred, np.nan, dtype=np.float64)
-        orientation_error = np.full(num_pred, np.nan, dtype=np.float64)
-        scale_error = np.full(num_pred, np.nan, dtype=np.float64)
-        velocity_error = np.full(num_pred, np.nan, dtype=np.float64)
-        attribute_error = np.full(num_pred, np.nan, dtype=np.float64)
-        corner_error = np.full(num_pred, np.nan, dtype=np.float64)
-        nearest_surface = np.full(num_pred, np.nan, dtype=np.float64)
         matched = matched_flat_gt >= 0
-        if matched.any():
-            pred_boxes = self.pred_boxes[matched]
-            gt_boxes = self.gt_flat[matched_flat_gt[matched]]
-            translation_error[matched] = np.linalg.norm(pred_boxes[:, :2] - gt_boxes[:, :2], axis=1)
-            orientation_error[matched] = _orientation_errors(pred_boxes, gt_boxes)
-            scale_error[matched] = _scale_errors(pred_boxes, gt_boxes)
-            velocity_error[matched] = _velocity_errors(pred_boxes, gt_boxes)
-            # TODO: attribute errors are not evaluated, every match carries the neutral 1.0.
-            attribute_error[matched] = 1.0
-            heading_score[matched] = _heading_scores(orientation_error[matched])
-            corner_error[matched] = corner_displacements(pred_boxes, gt_boxes)
-            nearest_surface[matched] = nearest_surface_distances(
-                pred_boxes
-            ) - nearest_surface_distances(gt_boxes)
-
+        pair_errors = match_errors(self.pred_boxes[matched], self.gt_flat[matched_flat_gt[matched]])
+        errors = np.full((len(pair_errors), num_pred), np.nan, dtype=np.float64)
+        errors[:, matched] = pair_errors
         counted = ~ignored
-        return MatchCurve(
-            total_gt=self.total_gt,
-            scores=self.scores[counted],
-            true_positive=true_positive[counted],
-            false_positive=~true_positive[counted],
-            heading_score=heading_score[counted],
-            translation_error=translation_error[counted],
-            orientation_error=orientation_error[counted],
-            scale_error=scale_error[counted],
-            velocity_error=velocity_error[counted],
-            attribute_error=attribute_error[counted],
-            corner_error=corner_error[counted],
-            nearest_surface_error=nearest_surface[counted],
+        return match_curve(
+            self.total_gt,
+            self.scores[counted],
+            true_positive[counted],
+            MatchErrors(*errors[:, counted]),
         )
+
+    def match_ttc(self, threshold: float) -> Float64[np.ndarray, " num_predictions"]:
+        """Time-to-collision of every prediction of :meth:`match`, see
+        :meth:`DetectionResults.match_ttc`.
+
+        Args:
+            threshold: Maximum match cost in meters.
+
+        Returns:
+            The time-to-collision in seconds.
+        """
+        match = self._matcher.match(threshold)
+        ttc = self.pred_ttc.copy()
+        ttc[match.is_tp] = self.gt_ttc[match.matched_gt_index[match.is_tp]]
+        order = self._matcher.score_order
+        return ttc[order][~match.ignored[order]]
+
+
+def match_errors(
+    pred_boxes: Float64[np.ndarray, "num_pairs num_pred_box_params"],
+    gt_boxes: Float64[np.ndarray, "num_pairs num_gt_box_params"],
+) -> MatchErrors:
+    """Errors of matched pairs of boxes.
+
+    Args:
+        pred_boxes: The prediction of every pair.
+        gt_boxes: The ground truth box of every pair.
+
+    Returns:
+        The errors.
+    """
+    return MatchErrors(
+        translation_error=np.linalg.norm(pred_boxes[:, :2] - gt_boxes[:, :2], axis=1),
+        orientation_error=_orientation_errors(pred_boxes, gt_boxes),
+        scale_error=_scale_errors(pred_boxes, gt_boxes),
+        velocity_error=_velocity_errors(pred_boxes, gt_boxes),
+        corner_error=corner_displacements(pred_boxes, gt_boxes),
+        nearest_surface_error=(
+            nearest_surface_distances(pred_boxes) - nearest_surface_distances(gt_boxes)
+        ),
+    )
+
+
+def match_curve(
+    total_gt: int,
+    scores: Float64[np.ndarray, " num_predictions"],
+    true_positive: Bool[np.ndarray, " num_predictions"],
+    errors: MatchErrors,
+) -> MatchCurve:
+    """Build the curve of one class at one threshold.
+
+    Args:
+        total_gt: Number of ground truth boxes of the class.
+        scores: Confidence of every prediction, descending.
+        true_positive: Whether the prediction matched a ground truth box.
+        errors: Errors of every prediction, NaN without a match.
+
+    Returns:
+        The curve.
+    """
+    return MatchCurve(
+        total_gt=total_gt,
+        scores=scores,
+        true_positive=true_positive,
+        false_positive=~true_positive,
+        heading_score=np.where(true_positive, _heading_scores(errors.orientation_error), 0.0),
+        # TODO: attribute errors are not evaluated, every match carries the neutral 1.0.
+        attribute_error=np.where(true_positive, 1.0, np.nan),
+        **errors._asdict(),
+    )
+
+
+def sample_ttc(sample: Detection3DSample) -> BoxTtc:
+    """Time-to-collision of the boxes of a frame, infinite in a frame without a map.
+
+    Args:
+        sample: The frame.
+
+    Returns:
+        The time-to-collision of its boxes.
+
+    Raises:
+        ValueError: If the suite has no collision provider.
+    """
+    if sample.pred_ttc is None or sample.gt_ttc is None:
+        raise ValueError(MISSING_TTC)
+    pred, gt = (ttc.numpy().astype(np.float64) for ttc in (sample.pred_ttc, sample.gt_ttc))
+    if not sample.ttc_covered:
+        pred, gt = np.full_like(pred, np.inf), np.full_like(gt, np.inf)
+    return BoxTtc(pred, gt)
 
 
 def match_by_cost(
@@ -853,14 +932,21 @@ class DetectionResults(ABC):
     Attributes:
         class_names: Ordered class names for metric keys, or ``None`` to fall back to
             ``class_{label}`` tokens.
+        match_cost: Cost the matching within the classes pairs boxes by.
     """
 
     class_names: tuple[str, ...] | None
+    match_cost: MatchCost
 
     @property
     @abstractmethod
     def num_frames(self) -> int:
         """Frames of the slice, the ones without a box included."""
+
+    @property
+    @abstractmethod
+    def num_ttc_frames(self) -> int:
+        """Frames of the slice whose scene has the map the time-to-collision needs."""
 
     @abstractmethod
     def box_counts(self) -> BoxCountsByLabel:
@@ -906,6 +992,113 @@ class DetectionResults(ABC):
             The summary.
         """
 
+    @abstractmethod
+    def match_curve(self, label: int, threshold: float) -> MatchCurve:
+        """The matches of :meth:`scored_matches` with their errors.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The match curve.
+        """
+
+    @abstractmethod
+    def curve_metrics(self, label: int, threshold: float) -> CurveMetrics:
+        """The summary of :meth:`ap_metrics` with the heading-aware AP.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The summary.
+        """
+
+    @abstractmethod
+    def match_ttc(self, label: int, threshold: float) -> Float64[np.ndarray, " num_predictions"]:
+        """Time-to-collision behind every prediction of :meth:`scored_matches`.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            Seconds to the collision of the matched ground truth box of a true positive, and of
+            the prediction itself for a false positive.
+
+        Raises:
+            ValueError: If the suite has no collision provider.
+        """
+
+    @abstractmethod
+    def box_ttc(self, label: int) -> BoxTtc:
+        """Time-to-collision of every box of a class.
+
+        Args:
+            label: Class label.
+
+        Returns:
+            The time-to-collision, in the order of :meth:`class_agnostic_matches`.
+
+        Raises:
+            ValueError: If the suite has no collision provider.
+        """
+
+    @abstractmethod
+    def class_agnostic_matches(self, label: int, threshold: float) -> ClassAgnosticMatches:
+        """Outcome of the boxes of a class when the matching ignores the classes.
+
+        The matching pairs boxes by center distance, whatever the cost of the suite.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The outcome of every prediction and ground truth box of the class.
+        """
+
+
+class _ClassAgnosticBoxes(NamedTuple):
+    """The class-agnostic matches of every class, with the class of every box."""
+
+    pred_labels: Int64[np.ndarray, " num_predictions"]
+    gt_labels: Int64[np.ndarray, " num_gt_boxes"]
+    matches: ClassAgnosticMatches
+
+    @classmethod
+    def from_samples(cls, samples: Sequence[Detection3DSample], threshold: float) -> Self:
+        """Match the boxes of every frame regardless of their class."""
+        centers = [
+            tuple(
+                boxes[:, :2].numpy().astype(np.float64)
+                for boxes in (sample.pred_boxes, sample.gt_boxes, sample.ignored_gt_boxes)
+            )
+            for sample in samples
+        ]
+        pred_labels = torch.cat([sample.pred_labels for sample in samples]).numpy()
+        gt_labels = torch.cat([sample.gt_labels for sample in samples]).numpy()
+        scores = torch.cat([sample.pred_scores for sample in samples]).numpy().astype(np.float64)
+        match = GreedyMatcher(
+            [cost_center(pred, gt) for pred, gt, _ in centers],
+            [cost_center(pred, ignored) for pred, _, ignored in centers],
+            scores,
+        ).match(threshold)
+        claimed = match.matched_gt_index[match.is_tp]
+        gt_matched_scores = np.full(len(gt_labels), np.nan)
+        gt_matched_scores[claimed] = scores[match.is_tp]
+        gt_matched_labels = np.full(len(gt_labels), -1, dtype=np.int64)
+        gt_matched_labels[claimed] = pred_labels[match.is_tp]
+        return cls(
+            pred_labels,
+            gt_labels,
+            ClassAgnosticMatches(
+                scores, ~match.is_tp & ~match.ignored, gt_matched_scores, gt_matched_labels
+            ),
+        )
+
 
 @dataclass
 class Detection3DState(DetectionResults):
@@ -937,11 +1130,19 @@ class Detection3DState(DetectionResults):
     _metrics_cache: dict[tuple[int, float], CurveMetrics] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _class_agnostic_cache: dict[float, _ClassAgnosticBoxes] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @property
     def num_frames(self) -> int:
         """Frames of the slice, the ones without a box included."""
         return len(self.samples)
+
+    @property
+    def num_ttc_frames(self) -> int:
+        """Frames of the slice whose scene has the map the time-to-collision needs."""
+        return sum(sample.ttc_covered for sample in self.samples)
 
     def box_counts(self) -> BoxCountsByLabel:
         """Count the boxes of every label.
@@ -1031,10 +1232,74 @@ class Detection3DState(DetectionResults):
         key = (label, float(threshold))
         curve = self._curve_cache.get(key)
         if curve is None:
-            prepared = self._label_cache.get(label)
-            if prepared is None:
-                prepared = PreparedLabel(self.samples, label, cost_function(self.match_cost))
-                self._label_cache[label] = prepared
-            curve = prepared.match(threshold)
+            curve = self._prepared(label).match(threshold)
             self._curve_cache[key] = curve
         return curve
+
+    def match_ttc(self, label: int, threshold: float) -> Float64[np.ndarray, " num_predictions"]:
+        """Time-to-collision behind every prediction of a match curve.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            Seconds to the collision of the matched ground truth box of a true positive, and of
+            the prediction itself for a false positive.
+
+        Raises:
+            ValueError: If the suite has no collision provider.
+        """
+        if any(sample.pred_ttc is None for sample in self.samples):
+            raise ValueError(MISSING_TTC)
+        return self._prepared(label).match_ttc(threshold)
+
+    def box_ttc(self, label: int) -> BoxTtc:
+        """Time-to-collision of every box of a class.
+
+        Args:
+            label: Class label.
+
+        Returns:
+            The time-to-collision, frame after frame.
+
+        Raises:
+            ValueError: If the suite has no collision provider.
+        """
+        pred, gt = [np.zeros(0)], [np.zeros(0)]
+        for sample in self.samples:
+            ttc = sample_ttc(sample)
+            pred.append(ttc.pred[(sample.pred_labels == label).numpy()])
+            gt.append(ttc.gt[(sample.gt_labels == label).numpy()])
+        return BoxTtc(np.concatenate(pred), np.concatenate(gt))
+
+    def class_agnostic_matches(self, label: int, threshold: float) -> ClassAgnosticMatches:
+        """Outcome of the boxes of a class when the matching ignores the classes.
+
+        Args:
+            label: Class label.
+            threshold: Match threshold in meters.
+
+        Returns:
+            The outcome of every prediction and ground truth box of the class, frame after frame.
+        """
+        boxes = self._class_agnostic_cache.get(float(threshold))
+        if boxes is None:
+            boxes = _ClassAgnosticBoxes.from_samples(self.samples, threshold)
+            self._class_agnostic_cache[float(threshold)] = boxes
+        pred, gt = boxes.pred_labels == label, boxes.gt_labels == label
+        matches = boxes.matches
+        return ClassAgnosticMatches(
+            matches.pred_scores[pred],
+            matches.pred_false_positive[pred],
+            matches.gt_matched_scores[gt],
+            matches.gt_matched_labels[gt],
+        )
+
+    def _prepared(self, label: int) -> PreparedLabel:
+        """The boxes of a class, prepared once for every threshold."""
+        prepared = self._label_cache.get(label)
+        if prepared is None:
+            prepared = PreparedLabel(self.samples, label, cost_function(self.match_cost))
+            self._label_cache[label] = prepared
+        return prepared

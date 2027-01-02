@@ -472,10 +472,12 @@ class PerClassAccuracy(Metric):
         return report
 ```
 
-A detection metric that needs only the match curves and the box and frame counts can read them from
-the result files. It sets `reads_stored_results = True`, names the thresholds it reads in
-`match_thresholds`, and calls only what `DetectionResults` declares on its state. One metric
-without the flag makes its whole suite gather at the stages that metric runs in.
+A detection metric that calls only what `DetectionResults` declares on its state can read it from
+the result files. It sets `reads_stored_results = True` and names what it reads, because the ranks
+write nothing else: `match_thresholds` for the matches, `error_thresholds` for the matches with
+their errors, `class_agnostic_thresholds` for the matching that ignores the classes, and
+`needs_ttc` for the time-to-collision. One metric without the flag makes its whole suite gather at
+the stages that metric runs in.
 
 Add it to the suite's `components` list in config and its keys appear under the suite prefix. A
 new metric family that needs new state is a new suite, which implements `update` and `state_for`.

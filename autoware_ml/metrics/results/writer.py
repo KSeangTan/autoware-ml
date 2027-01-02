@@ -24,6 +24,7 @@ import pyarrow.parquet as pq
 
 from autoware_ml.metrics.results.schemas import (
     FORMAT_VERSION,
+    MatchLayout,
     RankMarker,
     ResultTable,
     table_schema,
@@ -49,7 +50,7 @@ class ResultWriter:
         rank: int,
         world_size: int,
         tables: Sequence[ResultTable],
-        match_thresholds: Sequence[float],
+        match_layout: MatchLayout,
     ) -> None:
         """Delete what an earlier attempt of this rank left behind and open the files.
 
@@ -59,16 +60,15 @@ class ResultWriter:
             rank: This rank.
             world_size: Number of ranks.
             tables: Tables this evaluation writes, the same on every rank.
-            match_thresholds: Thresholds ``detection_matches`` holds the match columns of.
+            match_layout: Match columns of ``detection_matches``, the same on every rank.
         """
         self.directory = directory
         self.stage = stage
         self.rank = rank
         self.world_size = world_size
-        self._match_thresholds = tuple(match_thresholds)
         directory.mkdir(parents=True, exist_ok=True)
         self._delete_stale_files()
-        self._schemas = {table: table_schema(table, match_thresholds) for table in tables}
+        self._schemas = {table: table_schema(table, match_layout) for table in tables}
         self._files = {
             table: pq.ParquetWriter(self._temporary_path(table), schema, compression="zstd")
             for table, schema in self._schemas.items()
@@ -102,11 +102,6 @@ class ResultWriter:
     def tables(self) -> tuple[ResultTable, ...]:
         """Tables this evaluation writes."""
         return tuple(self._schemas)
-
-    @property
-    def match_thresholds(self) -> tuple[float, ...]:
-        """Thresholds ``detection_matches`` holds the match columns of."""
-        return self._match_thresholds
 
     def write(self, table: ResultTable, columns: Mapping[str, pa.Array]) -> None:
         """Write rows as row groups of their own.

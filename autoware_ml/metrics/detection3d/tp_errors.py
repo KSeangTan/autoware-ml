@@ -20,7 +20,7 @@ from collections.abc import Sequence
 
 from autoware_ml.metrics.base import EvalStage, Metric
 from autoware_ml.metrics.detection3d.matching import (
-    Detection3DState,
+    DetectionResults,
     mean_tp_errors,
     select_optimal_tp_errors,
     select_recall_tp_errors,
@@ -43,11 +43,13 @@ DEFAULT_RECALL_TARGETS = (
 OPTIMAL_VARIANT = "optimal"
 
 
-class TpErrors(Metric[Detection3DState]):
+class TpErrors(Metric[DetectionResults]):
     """Mean ATE/AOE/ASE/AVE/AAE per recall variant, plus the per-class
     per-threshold errors and their match counts. Variants are the configured
     recall targets plus the optimal-F1 operating point.
     """
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -73,6 +75,7 @@ class TpErrors(Metric[Detection3DState]):
         self.thresholds = tuple(float(threshold) for threshold in thresholds)
         if not self.thresholds:
             raise ValueError("thresholds must not be empty.")
+        self.error_thresholds = self.thresholds
         # Aggregate means use the single nuScenes operating point. The per-class
         # per-threshold detail keys still cover the full threshold set.
         self.tp_threshold = float(tp_threshold)
@@ -99,7 +102,7 @@ class TpErrors(Metric[Detection3DState]):
 
     @staticmethod
     def _selected(
-        state: Detection3DState, label: int, threshold: float, target: RecallTarget | None
+        state: DetectionResults, label: int, threshold: float, target: RecallTarget | None
     ) -> SelectedTpErrors:
         """The errors of one class at one threshold, selected up to a target or max F1."""
         curve = state.match_curve(label, threshold)
@@ -109,7 +112,7 @@ class TpErrors(Metric[Detection3DState]):
             )
         return select_recall_tp_errors(curve, target.recall)
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Compute true-positive error summaries for detection predictions.
 
         Args:

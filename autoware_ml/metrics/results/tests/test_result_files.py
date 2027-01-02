@@ -31,7 +31,7 @@ from autoware_ml.metrics.results.config import EvaluationConfig
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.retention import prune_validation_folders
-from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_frame,
@@ -59,7 +59,7 @@ class ResultFilesTestCase(unittest.TestCase):
             rank,
             world_size,
             [ResultTable.FRAMES, ResultTable.DETECTION_MATCHES],
-            [0.5],
+            MatchLayout(thresholds=(0.5,)),
         )
         frames = FrameLog(is_streaming=False)
         for frame_id in frame_ids:
@@ -146,7 +146,9 @@ class TestFrameCheck(ResultFilesTestCase):
                     frame_id=frame_id,
                 ),
             )
-        writer = ResultWriter(self.directory, EvalStage.VAL, 0, 1, [ResultTable.FRAMES], [])
+        writer = ResultWriter(
+            self.directory, EvalStage.VAL, 0, 1, [ResultTable.FRAMES], MatchLayout()
+        )
         frames.write(writer)
         writer.finish(epoch=0, global_step=0)
 

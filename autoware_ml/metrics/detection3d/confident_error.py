@@ -27,14 +27,16 @@ from __future__ import annotations
 import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric
-from autoware_ml.metrics.detection3d.matching import Detection3DState
+from autoware_ml.metrics.detection3d.matching import DetectionResults
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
 from autoware_ml.metrics.report import MetricReport
 
 
-class ConfidentErrorRate(Metric[Detection3DState]):
+class ConfidentErrorRate(Metric[DetectionResults]):
     """Confident-FP rate: of the false positives above ``min_score`` (the
     reporting floor), the fraction scored at or above ``score_threshold``."""
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -55,6 +57,7 @@ class ConfidentErrorRate(Metric[Detection3DState]):
         """
         super().__init__(stages, filter=filter)
         self.tp_threshold = float(tp_threshold)
+        self.match_thresholds = (self.tp_threshold,)
         self.score_threshold = float(score_threshold)
         # Denominator floor: detection heads emit a long near-zero-score FP tail
         # no consumer ever sees. Without a floor the rate tracks the head's score
@@ -63,7 +66,7 @@ class ConfidentErrorRate(Metric[Detection3DState]):
         if not 0.0 <= self.min_score <= self.score_threshold <= 1.0:
             raise ValueError("expected 0 <= min_score <= score_threshold <= 1.")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Report the confident false-positive rate over all classes.
 
         Args:
@@ -76,7 +79,7 @@ class ConfidentErrorRate(Metric[Detection3DState]):
         false_positive_total = 0
         confident_false_positive_total = 0
         for label in state.labels(full=True):
-            curve = state.match_curve(label, self.tp_threshold)
+            curve = state.scored_matches(label, self.tp_threshold)
             false_positive_scores = curve.scores[curve.false_positive]
             false_positive_total += int(np.sum(false_positive_scores >= self.min_score))
             confident_false_positive_total += int(
@@ -87,7 +90,7 @@ class ConfidentErrorRate(Metric[Detection3DState]):
             if false_positive_total
             else float("nan")
         )
-        num_frames = len(state.samples) if state.samples else float("nan")
+        num_frames = state.num_frames or float("nan")
         report = MetricReport()
         report.record("confident_error_rate", rate)
         report.record("confident_error_count", float(confident_false_positive_total))

@@ -26,18 +26,20 @@ from __future__ import annotations
 import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric
-from autoware_ml.metrics.detection3d.matching import Detection3DState, mean_valid
+from autoware_ml.metrics.detection3d.matching import DetectionResults, mean_valid
 from autoware_ml.metrics.detection3d.naming import label_metric_name
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
 from autoware_ml.metrics.report import MetricReport
 
 
-class NearestSurfaceError(Metric[Detection3DState]):
+class NearestSurfaceError(Metric[DetectionResults]):
     """Signed near-face error tails per class (meters).
 
     Reports the low/high signed percentiles (the over-caution and late-braking
     tails), the worst absolute error, and the signed mean bias.
     """
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -58,12 +60,13 @@ class NearestSurfaceError(Metric[Detection3DState]):
         """
         super().__init__(stages, filter=filter)
         self.tp_threshold = float(tp_threshold)
+        self.error_thresholds = (self.tp_threshold,)
         self.low_percentile = float(low_percentile)
         self.high_percentile = float(high_percentile)
         if not 0.0 <= self.low_percentile < self.high_percentile <= 100.0:
             raise ValueError("expected 0 <= low_percentile < high_percentile <= 100.")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Report per-class signed nearest-surface error tails at the TP threshold.
 
         Args:

@@ -29,14 +29,16 @@ import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric, MetricFilter
 from autoware_ml.metrics.confusion_report import confusion_cells
-from autoware_ml.metrics.detection3d.matching import Detection3DState, GreedyMatcher
+from autoware_ml.metrics.detection3d.matching import DetectionResults
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.types.metrics import MatchCost
 
 
-class ConfusionMatrix(Metric[Detection3DState]):
+class ConfusionMatrix(Metric[DetectionResults]):
     """True vs. predicted class counts over class-agnostically matched detections."""
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -55,11 +57,12 @@ class ConfusionMatrix(Metric[Detection3DState]):
         """
         super().__init__(stages, filter=filter)
         self.match_threshold = float(match_threshold)
+        self.class_agnostic_thresholds = (self.match_threshold,)
         self.min_score = float(min_score)
         if not 0.0 <= self.min_score <= 1.0:
             raise ValueError("min_score must be in [0, 1].")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Accumulate matched (true, predicted) label pairs into a confusion matrix.
 
         Args:
@@ -79,30 +82,19 @@ class ConfusionMatrix(Metric[Detection3DState]):
             )
         num_classes = len(state.class_names)
         matrix = np.zeros((num_classes, num_classes), dtype=np.int64)
-        for sample in state.samples:
-            if sample.gt_boxes.shape[0] == 0 or sample.pred_boxes.shape[0] == 0:
+        for true_label in sorted(state.box_counts().gt):
+            matches = state.class_agnostic_matches(true_label, self.match_threshold)
+            # The near-zero-score FP tail no consumer ever sees must not fill the off-diagonal
+            # cells, so only the matches above the reporting floor count.
+            pred_labels = matches.gt_matched_labels[matches.gt_matched_scores >= self.min_score]
+            if not pred_labels.shape[0]:
                 continue
-            gt_centers = sample.gt_boxes[:, :2].cpu().numpy()
-            pred_scores = sample.pred_scores.cpu().numpy()
-            # The near-zero-score FP tail no consumer ever sees must not fill the
-            # off-diagonal cells, only predictions above the reporting floor match.
-            keep = pred_scores >= self.min_score
-            pred_centers = sample.pred_boxes[:, :2].cpu().numpy()[keep]
-            if pred_centers.shape[0] == 0:
-                continue
-            is_tp, matched_gt_index, _ = GreedyMatcher.from_centers(
-                gt_centers,
-                sample.ignored_gt_boxes[:, :2].cpu().numpy(),
-                pred_centers,
-                pred_scores[keep],
-            ).match(self.match_threshold)
-            true_labels = sample.gt_labels.cpu().numpy()[matched_gt_index[is_tp]]
-            pred_labels = sample.pred_labels.cpu().numpy()[keep][is_tp]
-            pairs = np.concatenate([true_labels, pred_labels])
-            if pairs.shape[0] and (pairs.min() < 0 or pairs.max() >= num_classes):
+            if min(true_label, pred_labels.min()) < 0 or (
+                max(true_label, pred_labels.max()) >= num_classes
+            ):
                 raise ValueError(
                     "matched labels outside the configured class range, a folding or "
                     "configuration bug upstream."
                 )
-            np.add.at(matrix, (true_labels, pred_labels), 1)
+            matrix[true_label] += np.bincount(pred_labels, minlength=num_classes)
         return confusion_cells(matrix, state.class_names)

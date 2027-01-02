@@ -29,7 +29,7 @@ from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.rank_exchange import RankExchange
 from autoware_ml.metrics.results.reader import ResultReader
-from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.schemas import MatchLayout, ResultTable
 from autoware_ml.metrics.results.writer import ResultWriter
 
 logger = logging.getLogger(__name__)
@@ -91,19 +91,15 @@ class ResultRecorder:
         ]
         self._exchange = exchange
         self._frames = FrameLog(is_streaming)
-        thresholds = {
-            threshold
-            for suite in self._suites
-            for component in suite.active_components()
-            for threshold in component.match_thresholds
-        }
         self._writer = ResultWriter(
             directory,
             stage,
             exchange.rank,
             exchange.world_size,
             tables,
-            sorted(thresholds),
+            MatchLayout.of_metrics(
+                component for suite in self._suites for component in suite.active_components()
+            ),
         )
         box_class_names = next(
             (suite.class_names for suite in suites if isinstance(suite, Detection3DMetricSuite)),

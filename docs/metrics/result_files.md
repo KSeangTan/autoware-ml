@@ -22,10 +22,9 @@ answer within `evaluation.sync_timeout_minutes` is named in the error, see
 
 The files go through the run folder, so the nodes of a multi-node run need a shared file system.
 
-A suite takes this path at a stage when all metrics it runs there read stored results: `MeanAP`,
-`BoxCounts` and `FrameCount`. With any other metric the suite gathers its state over the ranks, as
-the segmentation and tracking suites do. The default detection suites use the files at validation
-and gather at test, where they also report NDS and the TP errors.
+A suite takes this path at a stage when all metrics it runs there read stored results, which every
+[detection metric](detection_3d.md) does. With a custom metric that reads the boxes themselves the
+suite gathers its state over the ranks, as the segmentation and tracking suites do.
 
 ## Folders
 
@@ -76,27 +75,41 @@ ranks. Rank 0 counts the copy of the lowest rank.
 | `scored`                    | false for a frame between key frames, which no metric counts |
 | `num_predictions`, `num_gt` | boxes of the frame, before any filter of a suite             |
 | `covered_slices`            | filtered slices that cover the frame, as `<suite>/<slice>`   |
+| `ttc_suites`                | suites whose collision provider has a map of the scene       |
 | `ego_pose`                  | row-major 4x4 pose of the frame in the map                   |
 | `map_path`                  | lanelet map of the scene, null for a scene without one       |
 
 ### `detection_matches`
 
-| Column                | Meaning                                                                   |
-| --------------------- | ------------------------------------------------------------------------- |
-| `suite`               | prefix of the suite                                                       |
-| `slice`, `window`     | filter and range window, empty for the whole scene and for every distance |
-| `label`, `class_name` | class of the box                                                          |
-| `kind`                | `pred` or `gt`                                                            |
-| `pred_id`, `gt_id`    | row of the box among the predictions or the ground truth of its frame     |
-| `score`               | score of a prediction                                                     |
-| `status_<t>`          | outcome at threshold `<t>`, e.g. `status_0p5m`                            |
-| `matched_id_<t>`      | id of the box on the other side of the match, null without one            |
-| `matched_score_<t>`   | on a ground truth box, score of the prediction matched with it            |
+| Column                             | Meaning                                                                   |
+| ---------------------------------- | ------------------------------------------------------------------------- |
+| `suite`                            | prefix of the suite                                                       |
+| `slice`, `window`                  | filter and range window, empty for the whole scene and for every distance |
+| `label`, `class_name`              | class of the box                                                          |
+| `kind`                             | `pred` or `gt`                                                            |
+| `pred_id`, `gt_id`                 | row of the box among the predictions or the ground truth of its frame     |
+| `score`                            | score of a prediction                                                     |
+| `ttc`                              | time-to-collision to ego in seconds, infinite when unreachable            |
+| `status_<t>`                       | outcome at threshold `<t>`, e.g. `status_0p5m`                            |
+| `matched_id_<t>`                   | id of the box on the other side of the match, null without one            |
+| `matched_score_<t>`                | on a ground truth box, score of the prediction matched with it            |
+| `<error>_<t>`                      | error of a true positive, see below                                       |
+| `class_agnostic_<column>`          | status, id and score of the matching that ignores the classes             |
+| `class_agnostic_matched_label_<t>` | class of the box on the other side of a class-agnostic match              |
 
 `status_<t>` is `TP`, `FP` or `ignored` for a prediction, and `matched` or `FN` for a ground truth
 box. An ignored prediction lies on a ground truth box the suite leaves out, for example one with too
 few lidar points, and counts neither way. The same box has one row in every suite, slice and window
-it falls into, so select one of each before counting:
+it falls into, so select one of each before counting.
+
+The errors are `translation_error`, `orientation_error`, `scale_error`, `velocity_error`,
+`corner_error` and `nearest_surface_error`, in meters, radians and meters per second. The
+class-agnostic matching has no score floor. A prediction below a floor claims after the ones above
+it, so a metric with a floor drops the predictions below it and takes a box matched with one of
+them as missed.
+
+A column exists only when a metric of the evaluation reads it. Validation holds the status, id and
+score of the matches, and test the rest as well. To list the misses of a class:
 
 ```python
 from pathlib import Path

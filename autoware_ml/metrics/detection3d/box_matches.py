@@ -24,16 +24,25 @@ import pyarrow as pa
 import torch
 from jaxtyping import Bool, Float32, Float64, Int64
 
-from autoware_ml.metrics.detection3d.matching import GreedyMatcher, cost_function
+from autoware_ml.metrics.detection3d.matching import (
+    GreedyMatcher,
+    cost_function,
+    match_errors,
+    sample_ttc,
+)
 from autoware_ml.metrics.detection3d.naming import label_metric_name
-from autoware_ml.metrics.detection3d.structures import Detection3DSample
+from autoware_ml.metrics.detection3d.structures import Detection3DSample, MatchErrors
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import MatchBucket
 from autoware_ml.metrics.results.schemas import (
     BoxKind,
+    MatchLayout,
     MatchStatus,
     ResultTable,
+    class_agnostic_column,
+    error_column,
     matched_id_column,
+    matched_label_column,
     matched_score_column,
     status_column,
 )
@@ -112,6 +121,16 @@ class BoxMatches(NamedTuple):
     gt_status: Int64[np.ndarray, " num_gt_boxes"]
     gt_match: Int64[np.ndarray, " num_gt_boxes"]
 
+    def select(
+        self,
+        pred: Bool[np.ndarray, " num_predictions"],
+        gt: Bool[np.ndarray, " num_gt_boxes"],
+    ) -> BoxMatches:
+        """The outcome of some boxes. The boxes they match keep their position."""
+        return BoxMatches(
+            self.pred_status[pred], self.pred_match[pred], self.gt_status[gt], self.gt_match[gt]
+        )
+
 
 class BoxMatchWriter:
     """Matches the boxes of this rank and writes them to ``detection_matches``."""
@@ -129,7 +148,7 @@ class BoxMatchWriter:
             writer: Writer of the result files of this rank.
             frames: Frames this rank evaluated.
             class_names: Class names in label order, ``None`` for a suite without names.
-            match_cost: Cost the matching pairs boxes by.
+            match_cost: Cost the matching within the classes pairs boxes by.
         """
         self._writer = writer
         self._frames = frames
@@ -140,14 +159,17 @@ class BoxMatchWriter:
         self,
         bucket: MatchBucket,
         samples: Sequence[Detection3DSample],
-        thresholds: Sequence[float],
+        layout: MatchLayout,
     ) -> None:
         """Match the samples of one bucket and write a row for every box.
 
         Args:
             bucket: Suite, slice and range window of the samples.
             samples: The boxes of the bucket, with their ids.
-            thresholds: Match thresholds the metrics of the bucket read.
+            layout: Match columns the metrics of the bucket read.
+
+        Raises:
+            ValueError: If a metric reads the time-to-collision and the samples carry none.
         """
         if not samples:
             return
@@ -166,13 +188,23 @@ class BoxMatchWriter:
             [sample.ignored_gt_boxes for sample in samples],
             [sample.ignored_gt_labels for sample in samples],
         )
+        ttc = [sample_ttc(sample) for sample in samples] if layout.ttc else []
+        pred_ttc = np.concatenate([np.zeros(0), *(frame.pred for frame in ttc)])
+        gt_ttc = np.concatenate([np.zeros(0), *(frame.gt for frame in ttc)])
+        class_agnostic = self._match(
+            pred, gt, ignored, layout.class_agnostic_thresholds, MatchCost.CENTER
+        )
         frame_ids = np.array([sample.frame_id for sample in samples], dtype=np.int64)
         # A label outside the class names gets rows too, the box totals count it
         for label in np.union1d(pred.labels, gt.labels).tolist():
-            label_pred = pred.select(pred.labels == label)
-            label_gt = gt.select(gt.labels == label)
+            pred_mask, gt_mask = pred.labels == label, gt.labels == label
+            label_pred, label_gt = pred.select(pred_mask), gt.select(gt_mask)
             outcomes = self._match(
-                label_pred, label_gt, ignored.select(ignored.labels == label), thresholds
+                label_pred,
+                label_gt,
+                ignored.select(ignored.labels == label),
+                layout.thresholds,
+                self._match_cost,
             )
             is_named = self._class_names is not None and 0 <= label < len(self._class_names)
             num_pred, num_gt = len(label_pred.frames), len(label_gt.frames)
@@ -198,32 +230,49 @@ class BoxMatchWriter:
                     mask=~is_pred,
                 ),
             }
-            for threshold, outcome in zip(thresholds, outcomes, strict=True):
+            if layout.ttc:
+                row_ttc = np.concatenate([pred_ttc[pred_mask], gt_ttc[gt_mask]])
+                columns["ttc"] = pa.array(row_ttc.astype(np.float32))
+            for threshold, outcome in zip(layout.thresholds, outcomes, strict=True):
                 columns |= self._match_columns(threshold, outcome, label_pred, label_gt)
+                if threshold in layout.error_thresholds:
+                    columns |= self._error_columns(threshold, outcome, label_pred, label_gt)
+            for threshold, every_class in zip(
+                layout.class_agnostic_thresholds, class_agnostic, strict=True
+            ):
+                outcome = every_class.select(pred_mask, gt_mask)
+                columns |= {
+                    class_agnostic_column(name): column
+                    for name, column in self._match_columns(threshold, outcome, pred, gt).items()
+                }
+                columns[matched_label_column(threshold)] = self._matched_labels(outcome, pred, gt)
             self._writer.write(ResultTable.DETECTION_MATCHES, columns)
 
+    @staticmethod
     def _match(
-        self,
         pred: _FlatBoxes,
         gt: _FlatBoxes,
         ignored: _FlatBoxes,
         thresholds: Sequence[float],
+        match_cost: MatchCost,
     ) -> Sequence[BoxMatches]:
-        """Match the predictions of one class with its ground truth, every frame on its own.
+        """Match predictions with ground truth, every frame on its own.
 
-        The matching is the one of :class:`~autoware_ml.metrics.detection3d.matching.PreparedLabel`.
-        No pair crosses a frame, so the frames of a rank match alike whatever the other ranks hold.
+        The matching is the one of :class:`~autoware_ml.metrics.detection3d.matching.PreparedLabel`
+        for the boxes of one class, and the class-agnostic one for the boxes of all classes. No pair
+        crosses a frame, so the frames of a rank match alike whatever the other ranks hold.
 
         Args:
-            pred: Predictions of the class.
-            gt: Counted ground truth boxes of the class.
-            ignored: Ground truth boxes of the class the suite ignores.
+            pred: The predictions.
+            gt: The counted ground truth boxes.
+            ignored: The ground truth boxes the suite ignores.
             thresholds: Match thresholds in meters.
+            match_cost: Cost the matching pairs boxes by.
 
         Returns:
             The outcome per threshold, boxes referred to by their position in ``pred`` and ``gt``.
         """
-        cost = cost_function(self._match_cost)
+        cost = cost_function(match_cost)
         frames = np.unique(pred.frames)
         pred_frames = pred.split(frames)
         matcher = GreedyMatcher(
@@ -258,9 +307,9 @@ class BoxMatchWriter:
 
         Args:
             threshold: Match threshold in meters.
-            outcome: Outcome of the matching at the threshold.
-            pred: The predictions that were matched.
-            gt: The ground truth boxes that were matched.
+            outcome: Outcome of the boxes of the rows.
+            pred: The predictions ``outcome.gt_match`` refers to.
+            gt: The ground truth boxes ``outcome.pred_match`` refers to.
 
         Returns:
             The columns by name.
@@ -284,6 +333,32 @@ class BoxMatchWriter:
                 mask=~np.concatenate([np.zeros(len(pred_hit), dtype=bool), gt_hit]),
             ),
         }
+
+    @staticmethod
+    def _error_columns(
+        threshold: float, outcome: BoxMatches, pred: _FlatBoxes, gt: _FlatBoxes
+    ) -> dict[str, pa.Array]:
+        """The errors of the true positives of one class at one threshold, null on any other row."""
+        hit = np.concatenate([outcome.pred_match >= 0, np.zeros(len(outcome.gt_match), dtype=bool)])
+        pairs = np.flatnonzero(outcome.pred_match >= 0)
+        errors = match_errors(pred.boxes[pairs], gt.boxes[outcome.pred_match[pairs]])
+        columns = {}
+        for name, values in zip(MatchErrors._fields, errors, strict=True):
+            column = np.zeros(len(hit))
+            column[hit] = values
+            columns[error_column(name, threshold)] = pa.array(column, mask=~hit)
+        return columns
+
+    @staticmethod
+    def _matched_labels(outcome: BoxMatches, pred: _FlatBoxes, gt: _FlatBoxes) -> pa.Array:
+        """Class of the box on the other side of every match, null without one."""
+        labels = np.zeros(len(outcome.pred_match) + len(outcome.gt_match), dtype=np.int64)
+        matches = np.concatenate([outcome.pred_match, outcome.gt_match])
+        is_pred = np.arange(len(matches)) < len(outcome.pred_match)
+        for rows, other in ((is_pred, gt), (~is_pred, pred)):
+            hit = rows & (matches >= 0)
+            labels[hit] = other.labels[matches[hit]]
+        return pa.array(labels, pa.int32(), mask=matches < 0)
 
     @staticmethod
     def _coded(codes: np.ndarray, values: Sequence[BoxKind | MatchStatus]) -> pa.Array:

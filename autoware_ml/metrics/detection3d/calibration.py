@@ -27,7 +27,7 @@ from __future__ import annotations
 import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric
-from autoware_ml.metrics.detection3d.matching import Detection3DState, mean_valid
+from autoware_ml.metrics.detection3d.matching import DetectionResults, mean_valid
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
 from autoware_ml.metrics.report import MetricReport
 
@@ -51,7 +51,7 @@ def _expected_calibration_error(scores: np.ndarray, correct: np.ndarray, num_bin
     return float(np.sum(count[nonempty] / total * gaps))
 
 
-class CalibrationError(Metric[Detection3DState]):
+class CalibrationError(Metric[DetectionResults]):
     """Expected calibration error of the detection score against precision.
 
     ``ece`` pools every prediction and ``ece_macro`` averages the per-class ECE so a
@@ -59,6 +59,8 @@ class CalibrationError(Metric[Detection3DState]):
     "correct" when it is a true positive at ``tp_threshold``, so a bin's accuracy is
     its precision.
     """
+
+    reads_stored_results = True
 
     def __init__(
         self,
@@ -77,11 +79,12 @@ class CalibrationError(Metric[Detection3DState]):
         """
         super().__init__(stages, filter=filter)
         self.tp_threshold = float(tp_threshold)
+        self.match_thresholds = (self.tp_threshold,)
         self.num_bins = int(num_bins)
         if self.num_bins < 1:
             raise ValueError("num_bins must be >= 1.")
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Report overall and macro calibration error at the TP threshold.
 
         Args:
@@ -95,7 +98,7 @@ class CalibrationError(Metric[Detection3DState]):
         all_correct: list[np.ndarray] = []
         per_class: list[float] = []
         for label in state.labels(full=True):
-            curve = state.match_curve(label, self.tp_threshold)
+            curve = state.scored_matches(label, self.tp_threshold)
             if curve.scores.shape[0] == 0:
                 continue
             all_scores.append(curve.scores)

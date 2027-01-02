@@ -37,15 +37,16 @@ from collections import Counter
 import numpy as np
 
 from autoware_ml.metrics.base import EvalStage, Metric, number_token
-from autoware_ml.metrics.detection3d.matching import Detection3DState, GreedyMatcher
+from autoware_ml.metrics.detection3d.matching import DetectionResults
 from autoware_ml.metrics.detection3d.naming import label_metric_name
 from autoware_ml.metrics.detection3d.structures import DEFAULT_TP_THRESHOLD
 from autoware_ml.metrics.report import MetricReport
 
 
-class CriticalFPFN(Metric[Detection3DState]):
+class CriticalFPFN(Metric[DetectionResults]):
     """Per-frame false positives / negatives in the ego reachable set, per confidence."""
 
+    reads_stored_results = True
     needs_ttc = True
 
     def __init__(
@@ -66,6 +67,7 @@ class CriticalFPFN(Metric[Detection3DState]):
         super().__init__(stages, filter=filter)
         self.confidences = tuple(float(c) for c in confidences)
         self.match_threshold = float(match_threshold)
+        self.class_agnostic_thresholds = (self.match_threshold,)
         if not self.confidences or any(not 0.0 <= c <= 1.0 for c in self.confidences):
             raise ValueError("confidences must name at least one score floor in [0, 1].")
         if self.match_threshold <= 0.0:
@@ -74,7 +76,7 @@ class CriticalFPFN(Metric[Detection3DState]):
         # the suite does not have to propagate them.
         self.ttc_score_floor = min(self.confidences)
 
-    def evaluate(self, state: Detection3DState, stage: EvalStage) -> MetricReport:
+    def evaluate(self, state: DetectionResults, stage: EvalStage) -> MetricReport:
         """Count critical FP / FN (finite TTC) at each confidence threshold.
 
         Args:
@@ -84,59 +86,37 @@ class CriticalFPFN(Metric[Detection3DState]):
         Returns:
             This metric's report.
         """
-        covered_frames = 0
-        fp_total = {conf: 0 for conf in self.confidences}
-        fn_total = {conf: 0 for conf in self.confidences}
         fp_class: Counter[tuple[float, int]] = Counter()
         fn_class: Counter[tuple[float, int]] = Counter()
-        for sample in state.samples:
-            if sample.gt_ttc is None or sample.pred_ttc is None:
-                raise ValueError(
-                    "CriticalFPFN needs per-box TTC, build the suite with a collision provider."
-                )
-            if not sample.ttc_covered:
-                continue
-            covered_frames += 1
-            gt_boxes = sample.gt_boxes.numpy().astype(np.float64)
-            gt_labels = sample.gt_labels.numpy().astype(np.int64)
-            gt_critical = np.isfinite(sample.gt_ttc.numpy())
-            ignored_centers = sample.ignored_gt_boxes.numpy().astype(np.float64)[:, :2]
-            pred_boxes = sample.pred_boxes.numpy().astype(np.float64)
-            pred_scores = sample.pred_scores.numpy().astype(np.float64)
-            pred_labels = sample.pred_labels.numpy().astype(np.int64)
-            pred_ttc = sample.pred_ttc.numpy()
+        box_counts = state.box_counts()
+        # A label outside the class names is part of the totals
+        for label in sorted(box_counts.gt.keys() | box_counts.pred.keys()):
+            matches = state.class_agnostic_matches(label, self.match_threshold)
+            ttc = state.box_ttc(label)
             for conf in self.confidences:
-                keep = pred_scores >= conf
-                kept_boxes = pred_boxes[keep]
-                kept_scores = pred_scores[keep]
-                kept_labels = pred_labels[keep]
-                kept_ttc = pred_ttc[keep]
-                if np.isnan(kept_ttc).any():
+                kept = matches.pred_scores >= conf
+                if np.isnan(ttc.pred[kept]).any():
                     raise ValueError(
                         "prediction TTC is missing at this confidence: the suite skipped it "
                         "below its score floor, which must be the lowest confidence read here."
                     )
-                kept_critical = np.isfinite(kept_ttc)
-                is_tp, matched_gt_index, ignored = GreedyMatcher.from_centers(
-                    gt_boxes[:, :2],
-                    ignored_centers,
-                    kept_boxes[:, :2],
-                    kept_scores,
-                ).match(self.match_threshold)
                 # Critical false positives: unmatched in-path predictions on no ignored box.
-                false_positive = (~is_tp) & (~ignored) & kept_critical
-                matched = np.zeros(gt_boxes.shape[0], dtype=bool)
-                matched[matched_gt_index[is_tp]] = True
-                # Critical false negatives: unmatched ground truth that is in-path.
-                false_negative = (~matched) & gt_critical
-                fp_total[conf] += int(false_positive.sum())
-                fn_total[conf] += int(false_negative.sum())
-                fp_class.update((conf, int(label)) for label in kept_labels[false_positive])
-                fn_class.update((conf, int(label)) for label in gt_labels[false_negative])
+                false_positive = kept & matches.pred_false_positive & np.isfinite(ttc.pred)
+                # Critical false negatives: in-path ground truth no kept prediction matches.
+                false_negative = ~(matches.gt_matched_scores >= conf) & np.isfinite(ttc.gt)
+                fp_class[(conf, label)] = int(false_positive.sum())
+                fn_class[(conf, label)] = int(false_negative.sum())
+        fp_total, fn_total = (
+            {
+                conf: sum(count for (at, _), count in counts.items() if at == conf)
+                for conf in self.confidences
+            }
+            for counts in (fp_class, fn_class)
+        )
 
         # No covered frame means the slice has no basis: report NaN, never a
         # fake zero (a dataset without maps would otherwise look perfectly safe).
-        denominator = covered_frames if covered_frames else float("nan")
+        denominator = state.num_ttc_frames or float("nan")
         report = MetricReport()
         # A confidence is not a distance, so it gets its own token, never the metre suffix.
         for conf in self.confidences:

@@ -25,7 +25,7 @@ The memoizing ``Detection3DState`` that orchestrates the matching lives in
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Self
+from typing import NamedTuple, Self
 
 import numpy as np
 import torch
@@ -132,6 +132,63 @@ class Detection3DSample(BaseModel):
                 "sides of a frame or for neither."
             )
         return self
+
+
+class MatchErrors(NamedTuple):
+    """
+    Errors of matched pairs of boxes, one entry per pair.
+
+    Attributes:
+      translation_error: BEV center distance in meters.
+      orientation_error: Absolute yaw gap in radians.
+      scale_error: One minus the aligned 3D IoU.
+      velocity_error: Velocity gap in meters per second.
+      corner_error: Mean BEV corner distance in meters.
+      nearest_surface_error: Signed near-face error in meters.
+    """
+
+    translation_error: Float64[np.ndarray, " num_pairs"]
+    orientation_error: Float64[np.ndarray, " num_pairs"]
+    scale_error: Float64[np.ndarray, " num_pairs"]
+    velocity_error: Float64[np.ndarray, " num_pairs"]
+    corner_error: Float64[np.ndarray, " num_pairs"]
+    nearest_surface_error: Float64[np.ndarray, " num_pairs"]
+
+
+class BoxTtc(NamedTuple):
+    """
+    Time-to-collision of the boxes of one class, in the order of :class:`ClassAgnosticMatches`.
+
+    Attributes:
+      pred: Seconds to the collision of every prediction, infinite for one that cannot be reached
+        or lies in a frame without a map, NaN for one below the score floor of the metrics.
+      gt: The same of every ground truth box.
+    """
+
+    pred: Float64[np.ndarray, " num_predictions"]
+    gt: Float64[np.ndarray, " num_gt_boxes"]
+
+
+class ClassAgnosticMatches(NamedTuple):
+    """
+    Outcome of the boxes of one class when a prediction may claim a box of any class.
+
+    The predictions claim in score order, so the predictions above a score floor match alike
+    whether or not the ones below it take part. A metric with a floor drops the predictions below
+    it, and treats a ground truth box whose prediction is below it as unmatched.
+
+    Attributes:
+      pred_scores: Confidence of every prediction of the class.
+      pred_false_positive: Whether the prediction claims neither a counted nor an ignored box.
+      gt_matched_scores: Confidence of the prediction that claims the ground truth box, NaN
+        without one.
+      gt_matched_labels: Class of that prediction, -1 without one.
+    """
+
+    pred_scores: Float64[np.ndarray, " num_predictions"]
+    pred_false_positive: Bool[np.ndarray, " num_predictions"]
+    gt_matched_scores: Float64[np.ndarray, " num_gt_boxes"]
+    gt_matched_labels: Int64[np.ndarray, " num_gt_boxes"]
 
 
 class ScoredMatches(BaseModel):
