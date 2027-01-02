@@ -23,23 +23,59 @@ matrices across ranks exactly. The frame count comes from the base suite's count
 Per-point filter membership is resolved at ``update`` from each segmentation frame's
 metadata (where the ego pose lives), which is what lets a bounded matrix support the
 filter axis at all. It knows nothing about which metrics run: it hands each a ``ConfusionState``.
+
+When every metric of the stage reads the result files, each rank writes the matrix of every frame
+it evaluated, and rank 0 adds them up. The rows name their frame, so a frame the sampler gave to two
+ranks counts once and the files hold the scores of every scene.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import cache
-from typing import Any
+from typing import Any, NamedTuple
 
+import numpy as np
+import pyarrow as pa
 import torch
+from jaxtyping import Int64
 
-from autoware_ml.metrics.base import IDENTITY, Metric, MetricFilter, MetricRange, MetricSuite
+from autoware_ml.metrics.base import (
+    IDENTITY,
+    Metric,
+    MetricFilter,
+    MetricRange,
+    range_suffix,
+)
 from autoware_ml.metrics.class_catalog import Segmentation3DClassTable
 from autoware_ml.metrics.class_groups import fold_confusion
 from autoware_ml.metrics.eval_output import EvalOutput, MetricRequirements
+from autoware_ml.metrics.report import MetricReport
+from autoware_ml.metrics.results.frame_log import FrameLog
+from autoware_ml.metrics.results.reader import ResultReader
+from autoware_ml.metrics.results.schemas import ResultTable
+from autoware_ml.metrics.results.writer import ResultWriter
 from autoware_ml.metrics.segmentation3d.confusion import ConfusionState
+from autoware_ml.metrics.segmentation3d.schemas import SegmentationCountsTable
+from autoware_ml.metrics.segmentation3d.stored_results import StoredConfusions
+from autoware_ml.metrics.segmentation3d.stored_suite import StoredSegmentationSuite
 
 
-class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
+class _FrameCells(NamedTuple):
+    """Cells of the stacked matrices that hold a point of one frame.
+
+    Attributes:
+        frame_id: Index of the frame in its split.
+        cells: Flat index of every cell in the stacked matrices.
+        num_points: Points in every cell.
+    """
+
+    frame_id: int
+    cells: Int64[np.ndarray, " num_cells"]
+    num_points: Int64[np.ndarray, " num_cells"]
+
+
+class Segmentation3DConfusionMatrixMetricSuite(StoredSegmentationSuite[ConfusionState]):
     """Confusion-matrix segmentation suite over (filter, range) buckets."""
 
     prefix = "seg3d"
@@ -68,18 +104,15 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
                 ``class_table`` at compute.
             **kwargs: Forwarded to :class:`MetricSuite`.
         """
-        super().__init__(components=components, ranges=ranges, **kwargs)
-        self.num_classes = int(num_classes)
-        self.ignore_index = int(ignore_index)
-        self.class_names = tuple(class_names) if class_names is not None else None
-        if self.class_names is not None and len(self.class_names) != self.num_classes:
-            # The state rejects this at compute, fail before the epoch runs instead.
-            raise ValueError(
-                f"class_names names {len(self.class_names)} classes, num_classes is "
-                f"{self.num_classes}."
-            )
-        if class_table is not None:
-            class_table.check_class_names(self.class_names)
+        super().__init__(
+            components=components,
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            class_names=class_names,
+            class_table=class_table,
+            ranges=ranges,
+            **kwargs,
+        )
         if grouped and class_table is None:
             raise ValueError("grouped needs a class_table, it carries the behaviour groups.")
         self._group_lut, self._grouped_names = (
@@ -105,6 +138,14 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
             ),
             dist_reduce_fx="sum",
         )
+        # Matrices of the frames of this rank. They only go to the result files, so they are no
+        # synced state.
+        self._frame_cells: list[_FrameCells] = []
+
+    def reset(self) -> None:
+        """Clear the accumulated matrices."""
+        super().reset()
+        self._frame_cells = []
 
     def requirements(self) -> MetricRequirements:
         """The segmentation frames, plus the frame metadata when a filter reads it.
@@ -125,16 +166,9 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
         Args:
             eval_output: The typed eval output the model built for one batch.
         """
-        output = eval_output.segmentation3d
-        if output is None:
-            raise ValueError(
-                "The segmentation suite needs the segmentation3d frames, the eval output "
-                "carries none."
-            )
         active_filter_keys = self._stage_filter_keys()
-        for frame in output.frames:
-            if not frame.scored:
-                continue
+        stores_results = self.stores_results
+        for frame in self._scored_frames(eval_output):
             predictions = frame.pred.detach().reshape(-1)
             targets = frame.target.detach().reshape(-1)
             coord = frame.coord.detach().to(dtype=torch.float32)
@@ -150,36 +184,43 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
             coord = coord[valid]
 
             self._note_frame()
-            self._accumulate(0, predictions, targets, coord)
-            if not active_filter_keys:
-                # No region filter is active at this stage (they are test-only).
-                continue
+            counts = torch.zeros_like(self.confusion)
+            self._accumulate(counts, 0, predictions, targets, coord)
             xyz = coord[:, :3]  # filters convert the dtype themselves
             # Copied to the host only for a filter that does not accept tensors, once.
             host_xyz = cache(lambda: xyz.cpu().numpy())
             for index, metric_filter in enumerate(self._component_filters):
                 if metric_filter.cache_key not in active_filter_keys:
-                    continue
+                    continue  # most region filters are test-only
                 if not self._frame_available(index, metric_filter, frame.frame_meta):
                     continue  # scene without a lanelet map, excluded from this slice
+                self._cover_frame(metric_filter, frame.frame_id)
                 keep = self._keep_points(metric_filter, xyz, frame.frame_meta, host_xyz)
-                self._accumulate(index + 1, predictions[keep], targets[keep], coord[keep])
+                self._accumulate(counts, index + 1, predictions[keep], targets[keep], coord[keep])
+            self.confusion += counts
+            if stores_results and frame.frame_id is not None:
+                flat = counts.flatten()
+                cells = torch.nonzero(flat).flatten()
+                self._frame_cells.append(
+                    _FrameCells(frame.frame_id, cells.cpu().numpy(), flat[cells].cpu().numpy())
+                )
 
     def _accumulate(
         self,
+        counts: torch.Tensor,
         filter_bucket: int,
         predictions: torch.Tensor,
         targets: torch.Tensor,
         coord: torch.Tensor,
     ) -> None:
-        """Add one frame's points to ``filter_bucket``.
+        """Add one frame's points to ``filter_bucket`` of ``counts``.
 
         Bucket 0 is the whole scene, bucket ``i + 1`` the i-th registered filter.
         The points go into the bucket's unranged matrix and into every range
         window they fall in.
         """
-        device = self.confusion.device
-        self.confusion[filter_bucket, 0] += self._counts(predictions, targets).to(device)
+        device = counts.device
+        counts[filter_bucket, 0] += self._counts(predictions, targets).to(device)
         if not self.ranges:
             return
         distance = torch.linalg.vector_norm(coord[:, :2], dim=1)
@@ -187,7 +228,7 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
             in_range = distance >= metric_range.min_distance
             if metric_range.max_distance is not None:
                 in_range &= distance < metric_range.max_distance
-            self.confusion[filter_bucket, index + 1] += self._counts(
+            counts[filter_bucket, index + 1] += self._counts(
                 predictions[in_range], targets[in_range]
             ).to(device)
 
@@ -203,11 +244,33 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
         Returns:
             The confusion state for the bucket.
         """
+        # Indexing the stacked state gives a view of it, so copy: an in-place edit of one
+        # bucket's matrix must not reach the synced state.
+        confusion = self.confusion[self._bucket(metric_range, metric_filter)].clone()
+        return self._confusion_state(confusion, self.frame_count(metric_filter))
+
+    def _bucket(
+        self, metric_range: MetricRange | None, metric_filter: MetricFilter
+    ) -> tuple[int, int]:
+        """Position of a slice and range window in the stacked matrices."""
         index = self._filter_index(metric_filter)
-        filter_bucket = 0 if index is None else index + 1
-        range_bucket = 0 if metric_range is None else self.ranges.index(metric_range) + 1
-        confusion = self.confusion[filter_bucket, range_bucket]
-        num_frames = self.frame_count(metric_filter)
+        return (
+            0 if index is None else index + 1,
+            0 if metric_range is None else self.ranges.index(metric_range) + 1,
+        )
+
+    def _confusion_state(
+        self, confusion: Int64[torch.Tensor, "num_classes num_classes"], num_frames: int
+    ) -> ConfusionState:
+        """The state of one matrix, on the behaviour groups in a grouped suite.
+
+        Args:
+            confusion: Points per trained class, true and predicted.
+            num_frames: Frames of the slice.
+
+        Returns:
+            The state.
+        """
         if self._group_lut is not None:
             num_grouped = len(self._grouped_names)
             return ConfusionState(
@@ -216,11 +279,91 @@ class Segmentation3DConfusionMatrixMetricSuite(MetricSuite[ConfusionState]):
                 num_classes=num_grouped,
                 num_frames=num_frames,
             )
-        # Indexing the stacked state gives a view of it, so copy: an in-place edit of one
-        # bucket's matrix must not reach the synced state. The fold above allocates already.
         return ConfusionState(
-            confusion=confusion.clone(),
+            confusion=confusion,
             class_names=self.class_names,
             num_classes=self.num_classes,
             num_frames=num_frames,
+        )
+
+    def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:
+        """Tables the suite writes, the recorder adds the points themselves.
+
+        Args:
+            writes_boxes: Unused, the counts are the only table of the suite.
+
+        Returns:
+            The table of the counts.
+        """
+        return [SegmentationCountsTable()]
+
+    def compute_local(self, writer: ResultWriter, frames: FrameLog) -> None:
+        """Write the matrices of every frame of this rank.
+
+        Args:
+            writer: Writer of the result files of this rank.
+            frames: Frames this rank evaluated.
+        """
+        self._write_coverage(frames)
+        if not self._frame_cells:
+            return
+        frame_ids = np.repeat(
+            [frame.frame_id for frame in self._frame_cells],
+            [len(frame.cells) for frame in self._frame_cells],
+        )
+        num_points = np.concatenate([frame.num_points for frame in self._frame_cells])
+        filter_bucket, range_bucket, gt_labels, pred_labels = np.unravel_index(
+            np.concatenate([frame.cells for frame in self._frame_cells]), self.confusion.shape
+        )
+        for metric_filter, _ in self._filter_groups(self.active_components()):
+            for metric_range, suffix in self._stage_windows():
+                bucket = self._bucket(metric_range, metric_filter)
+                rows = np.flatnonzero((filter_bucket == bucket[0]) & (range_bucket == bucket[1]))
+                name = pa.string()
+                writer.write(
+                    SegmentationCountsTable,
+                    {
+                        **frames.columns_of(frame_ids[rows].tolist()),
+                        "suite": pa.repeat(pa.scalar(self.prefix, name), len(rows)),
+                        "slice": pa.repeat(
+                            pa.scalar(self._slice_name(metric_filter), name), len(rows)
+                        ),
+                        "window": pa.repeat(pa.scalar(suffix, name), len(rows)),
+                        **self._label_columns("gt", gt_labels[rows]),
+                        **self._label_columns("pred", pred_labels[rows]),
+                        "num_points": pa.array(num_points[rows], pa.int64()),
+                    },
+                )
+
+    def _label_columns(
+        self, side: str, labels: Int64[np.ndarray, " num_rows"]
+    ) -> dict[str, pa.Array]:
+        """The trained classes of one side of the matrix, as their index and name."""
+        indices = pa.array(labels, pa.int32())
+        names = [self.taxonomy.class_token(index) for index in range(self.num_classes)]
+        return {
+            f"{side}_label": indices,
+            f"{side}_class": pa.DictionaryArray.from_arrays(indices, pa.array(names, pa.string())),
+        }
+
+    def finalize(self, reader: ResultReader) -> MetricReport:
+        """Compute the metrics from the counts of every rank.
+
+        Args:
+            reader: Reader of the result files.
+
+        Returns:
+            The suite's report.
+        """
+        self._log_stored_coverage(reader)
+        stored = StoredConfusions(reader, self.prefix, self.num_classes)
+        return self._compute_report(
+            self.active_components(),
+            lambda metric_range, metric_filter: self._confusion_state(
+                stored.confusion(
+                    self._slice_name(metric_filter),
+                    "" if metric_range is None else range_suffix(metric_range),
+                ),
+                self._num_stored_frames(reader, metric_filter),
+            ),
         )

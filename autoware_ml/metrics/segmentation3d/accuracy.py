@@ -26,6 +26,8 @@ class Accuracy(Metric[ConfusionState]):
     ratio, so there is no per-class breakdown.
     """
 
+    reads_stored_results = True
+
     def evaluate(self, state: ConfusionState, stage: EvalStage) -> MetricReport:
         """Compute global point accuracy from a confusion state.
 

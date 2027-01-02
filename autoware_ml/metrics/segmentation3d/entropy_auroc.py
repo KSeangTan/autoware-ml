@@ -30,14 +30,14 @@ most one bin width in the separation, negligible at the default resolution).
 
 from __future__ import annotations
 
-import numpy as np
+from dataclasses import dataclass
 
-from autoware_ml.metrics.base import EvalStage, Metric
+import numpy as np
+from jaxtyping import Float64
+
 from autoware_ml.metrics.report import MetricReport
-from autoware_ml.metrics.segmentation3d.point_cloud import (
-    PointCloudSeg3DState,
-    valid_point_mask,
-)
+from autoware_ml.metrics.segmentation3d.point_results import PointMetric, PointStats
+from autoware_ml.metrics.segmentation3d.points import FramePoints, PointTaxonomy
 
 
 def binned_auroc(positive_hist: np.ndarray, negative_hist: np.ndarray) -> float:
@@ -63,8 +63,27 @@ def binned_auroc(positive_hist: np.ndarray, negative_hist: np.ndarray) -> float:
     return (wins + 0.5 * ties) / (num_positive * num_negative)
 
 
-class UncertaintyUsefulness(Metric[PointCloudSeg3DState]):
+@dataclass(frozen=True)
+class EntropyStats(PointStats):
+    """Entropy of the misclassified and of the correct points.
+
+    Attributes:
+        wrong_histogram: Misclassified points per entropy bin.
+        correct_histogram: Correct points per entropy bin.
+        wrong_entropy: Entropy summed over the misclassified points.
+        correct_entropy: Entropy summed over the correct points.
+    """
+
+    wrong_histogram: Float64[np.ndarray, " num_bins"]
+    correct_histogram: Float64[np.ndarray, " num_bins"]
+    wrong_entropy: float
+    correct_entropy: float
+
+
+class UncertaintyUsefulness(PointMetric[EntropyStats]):
     """AUROC of entropy as a misclassification detector, plus mean entropy split."""
+
+    stats_type = EntropyStats
 
     def __init__(
         self,
@@ -84,43 +103,31 @@ class UncertaintyUsefulness(Metric[PointCloudSeg3DState]):
         if self.num_bins < 2:
             raise ValueError("num_bins must be >= 2.")
 
-    def evaluate(self, state: PointCloudSeg3DState, stage: EvalStage) -> MetricReport:
-        """Accumulate per-frame entropy histograms and score the AUROC.
+    def count(self, frame: FramePoints, taxonomy: PointTaxonomy) -> EntropyStats:
+        """Count one frame, see :meth:`PointMetric.count`."""
+        valid = taxonomy.valid_points(frame)
+        entropy = frame.entropy[valid]
+        wrong = frame.pred[valid] != frame.target[valid]
+        bins = np.minimum((entropy * self.num_bins).astype(np.int64), self.num_bins - 1)
+        return EntropyStats(
+            wrong_histogram=np.bincount(bins[wrong], minlength=self.num_bins).astype(np.float64),
+            correct_histogram=np.bincount(bins[~wrong], minlength=self.num_bins).astype(np.float64),
+            wrong_entropy=float(entropy[wrong].sum(dtype=np.float64)),
+            correct_entropy=float(entropy[~wrong].sum(dtype=np.float64)),
+        )
 
-        Args:
-            state: Point-cache state for one (filter, range) bucket.
-            stage: Evaluation stage being reported.
-
-        Returns:
-            This metric's report.
-        """
-        wrong_hist = np.zeros(self.num_bins, dtype=np.float64)
-        correct_hist = np.zeros(self.num_bins, dtype=np.float64)
-        wrong_entropy = correct_entropy = 0.0
-        wrong_count = correct_count = 0
-        for frame in state.frames:
-            valid = valid_point_mask(frame, state.num_classes, state.ignore_index)
-            if not valid.any():
-                continue
-            entropy = frame.entropy[valid]
-            wrong = frame.pred[valid] != frame.target[valid]
-            bins = np.minimum((entropy * self.num_bins).astype(np.int64), self.num_bins - 1)
-            wrong_hist += np.bincount(bins[wrong], minlength=self.num_bins)
-            correct_hist += np.bincount(bins[~wrong], minlength=self.num_bins)
-            wrong_entropy += float(entropy[wrong].sum(dtype=np.float64))
-            correct_entropy += float(entropy[~wrong].sum(dtype=np.float64))
-            wrong_count += int(wrong.sum())
-            correct_count += int((~wrong).sum())
-
+    def report(self, stats: EntropyStats, taxonomy: PointTaxonomy) -> MetricReport:
+        """Report the sums, see :meth:`PointMetric.report`."""
+        wrong, correct = stats.wrong_histogram.sum(), stats.correct_histogram.sum()
         # Every key is always present, a bucket without errors reports NaN rather
         # than a key that comes and goes between epochs.
         report = MetricReport()
-        report.record("entropy_auroc", binned_auroc(wrong_hist, correct_hist))
+        report.record("entropy_auroc", binned_auroc(stats.wrong_histogram, stats.correct_histogram))
         report.record(
-            "mean_entropy_wrong", wrong_entropy / wrong_count if wrong_count else float("nan")
+            "mean_entropy_wrong", float(stats.wrong_entropy / wrong) if wrong else float("nan")
         )
         report.record(
             "mean_entropy_correct",
-            correct_entropy / correct_count if correct_count else float("nan"),
+            float(stats.correct_entropy / correct) if correct else float("nan"),
         )
         return report

@@ -34,7 +34,7 @@ from autoware_ml.metrics.base import EvalStage
 
 # Raised whenever a column is added, removed or changes its meaning. The reader refuses files of
 # another version.
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 # Type of a text column whose values repeat
 NAME_TYPE = pa.dictionary(pa.int32(), pa.string())
@@ -127,7 +127,7 @@ class FrameRowTable(ResultTable):
 
 
 class FramesTable(FrameRowTable):
-    """Every evaluated frame, with or without boxes."""
+    """Every evaluated frame, with or without boxes or points."""
 
     name = "frames"
 
@@ -135,8 +135,11 @@ class FramesTable(FrameRowTable):
         return (
             # False for a frame between key frames, which no metric counts
             pa.field("scored", pa.bool_(), nullable=False),
-            pa.field("num_predictions", pa.int32(), nullable=False),
-            pa.field("num_gt", pa.int32(), nullable=False),
+            # Null for a model that predicts no boxes
+            pa.field("num_predictions", pa.int32()),
+            pa.field("num_gt", pa.int32()),
+            # Null for a model that segments no points
+            pa.field("num_points", pa.int32()),
             # Filtered slices that cover the frame, as "<suite>/<slice>"
             pa.field("covered_slices", pa.list_(pa.string()), nullable=False),
             # Suites whose collision provider has a map of the scene

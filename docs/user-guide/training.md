@@ -72,7 +72,7 @@ autoware-ml test --config-name <task>/<model>/<config> \
 
 The test command creates a dedicated MLflow run linked to the source training run.
 
-Detection and tracking results are written to the `eval/` folder of the run, see
+The results of every metric suite are written to the `eval/` folder of the run, see
 [Result files](../metrics/result_files.md). On several GPUs every rank waits up to
 `evaluation.sync_timeout_minutes` for the others, raise it for a split that needs longer:
 

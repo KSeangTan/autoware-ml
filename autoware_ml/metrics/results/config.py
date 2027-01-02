@@ -45,6 +45,10 @@ class EvaluationConfig(BaseModel):
       box_table_stages: Stages at which every predicted and every ground truth box is written as
         well, and every match of a tracking suite. No metric reads these tables, they are for
         analysis.
+      point_table_scenes: Scenes of which every evaluated point is written as well, at the
+        ``box_table_stages``, named by the scene identifier the dataset gives. The points of a
+        whole split would take far more space than every other table, so none are written by
+        default. No metric reads the table.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -52,6 +56,7 @@ class EvaluationConfig(BaseModel):
     sync_timeout_minutes: float = Field(default=60.0, gt=0.0, allow_inf_nan=False)
     keep_validation_files: ValidationFileRetention = ValidationFileRetention.BEST_AND_LATEST
     box_table_stages: tuple[EvalStage, ...] = (EvalStage.TEST,)
+    point_table_scenes: tuple[str, ...] = ()
 
     @property
     def sync_timeout(self) -> timedelta:

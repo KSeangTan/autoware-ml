@@ -27,7 +27,7 @@ Each suite is cloned per stage and registered as a submodule, so Lightning moves
 its state to the right device.
 
 A suite whose metrics read only result files (``stores_results``) goes through a
-:class:`~autoware_ml.metrics.results.recorder.ResultRecorder`: every rank writes the matches of
+:class:`~autoware_ml.metrics.results.recorder.ResultRecorder`: every rank writes the results of
 its own frames, rank 0 computes the metrics from the files and hands them to every rank. For any
 other suite torchmetrics owns the cross-GPU sync, which runs inside ``result`` at epoch end.
 """
@@ -56,6 +56,8 @@ from autoware_ml.metrics.detection3d.schemas import BoxGroundTruthTable, BoxPred
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.eval_output import EvalOutput
 from autoware_ml.metrics.segmentation3d.eval_output import segmentation3d_eval_output
+from autoware_ml.metrics.segmentation3d.schemas import SegmentationPointsTable
+from autoware_ml.metrics.segmentation3d.stored_suite import StoredSegmentationSuite
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.config import EvaluationConfig, ValidationFileRetention
 from autoware_ml.metrics.results.rank_exchange import RankExchange
@@ -290,7 +292,7 @@ class MetricEvalMixin:
 
         Returns:
             The tables, each once with the columns of every suite, none when no suite stores results
-            and no box table is asked for.
+            and no table of boxes or points is asked for.
         """
         suites = self._stage_suites(stage)
         writes_boxes = stage in self.evaluation_config.box_table_stages
@@ -301,6 +303,12 @@ class MetricEvalMixin:
         ]
         if writes_boxes and any(isinstance(suite, Detection3DMetricSuite) for suite in suites):
             tables += [BoxPredictionsTable(), BoxGroundTruthTable()]
+        if (
+            writes_boxes
+            and self.evaluation_config.point_table_scenes
+            and any(isinstance(suite, StoredSegmentationSuite) for suite in suites)
+        ):
+            tables.append(SegmentationPointsTable())
         if not tables:
             return []
         merged: dict[type[ResultTable], ResultTable] = {FramesTable: FramesTable()}
@@ -335,6 +343,7 @@ class MetricEvalMixin:
                 if self.requires_streaming or any(suite.requires_streaming for suite in suites)
                 else None
             ),
+            point_table_scenes=self.evaluation_config.point_table_scenes,
         )
 
     def on_validation_epoch_start(self) -> None:

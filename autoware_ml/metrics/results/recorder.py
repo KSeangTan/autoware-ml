@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterable, Mapping, Sequence
+from itertools import zip_longest
 from pathlib import Path
 
 from autoware_ml.metrics.base import EvalStage, MetricSuite
@@ -33,6 +34,9 @@ from autoware_ml.metrics.results.reader import ResultReader
 from autoware_ml.metrics.results.schemas import ResultTable
 from autoware_ml.metrics.results.suite import StoredResultSuite
 from autoware_ml.metrics.results.writer import ResultWriter
+from autoware_ml.metrics.segmentation3d.point_table import PointTableWriter
+from autoware_ml.metrics.segmentation3d.schemas import SegmentationPointsTable
+from autoware_ml.metrics.segmentation3d.stored_suite import StoredSegmentationSuite
 from autoware_ml.models.detection3d.task_modules.streaming import StreamContinuity
 
 logger = logging.getLogger(__name__)
@@ -53,6 +57,7 @@ class ResultRecorder:
         tables: Sequence[ResultTable],
         exchange: RankExchange,
         stream_continuity: StreamContinuity | None,
+        point_table_scenes: Sequence[str] = (),
     ) -> None:
         """Open the files of this rank.
 
@@ -64,6 +69,7 @@ class ResultRecorder:
             exchange: Steps the ranks take together.
             stream_continuity: Rule by which the model keeps its memory from one frame to the
                 next, ``None`` unless every batch position streams scene after scene.
+            point_table_scenes: Scenes whose points are written, when the tables hold points.
         """
         self.directory = directory
         self._stage = stage
@@ -82,6 +88,11 @@ class ResultRecorder:
             None,
         )
         self._box_writer = BoxTableWriter(self._writer, box_class_names)
+        point_class_names = next(
+            (suite.class_names for suite in suites if isinstance(suite, StoredSegmentationSuite)),
+            None,
+        )
+        self._point_writer = PointTableWriter(self._writer, point_class_names, point_table_scenes)
 
     @staticmethod
     def stored_suites(suites: Iterable[MetricSuite]) -> Sequence[StoredResultSuite]:
@@ -96,23 +107,46 @@ class ResultRecorder:
         return [s for s in suites if isinstance(s, StoredResultSuite) and s.stores_results]
 
     def update(self, eval_output: EvalOutput) -> None:
-        """Note the frames of a batch and write their boxes when asked to.
+        """Note the frames of a batch and write their boxes and points when asked to.
 
         Args:
             eval_output: The eval output of the batch.
 
         Raises:
-            ValueError: If the batch carries no detection frames.
+            ValueError: If the batch carries neither detection nor segmentation frames, or not as
+                many of one as of the other.
         """
-        if eval_output.detection3d is None:
-            raise ValueError("The result files need the detection3d frames of the eval output.")
-        added = [
-            (record, frame)
-            for lane, frame in enumerate(eval_output.detection3d.frames)
-            if (record := self._frames.add(lane, frame)) is not None
-        ]
+        detection, segmentation = eval_output.detection3d, eval_output.segmentation3d
+        if detection is None and segmentation is None:
+            raise ValueError(
+                "The result files need the detection3d or the segmentation3d frames of the eval "
+                "output, it carries neither."
+            )
+        if detection is not None and segmentation is not None:
+            num_frames = (len(detection.frames), len(segmentation.frames))
+            if num_frames[0] != num_frames[1]:
+                raise ValueError(
+                    f"The eval output carries {num_frames[0]} detection and {num_frames[1]} "
+                    "segmentation frames, the tasks have to evaluate the same frames."
+                )
+        boxes, points = [], []
+        for lane, (box_frame, point_frame) in enumerate(
+            zip_longest(
+                () if detection is None else detection.frames,
+                () if segmentation is None else segmentation.frames,
+            )
+        ):
+            record = self._frames.add(lane, box_frame, point_frame)
+            if record is None:
+                continue
+            if box_frame is not None:
+                boxes.append((record, box_frame))
+            if point_frame is not None:
+                points.append((record, point_frame))
         if BoxPredictionsTable in self._writer.tables:
-            self._box_writer.append(added)
+            self._box_writer.append(boxes)
+        if SegmentationPointsTable in self._writer.tables:
+            self._point_writer.append(points)
 
     def reports(
         self, epoch: int, global_step: int, num_expected_frames: int | None

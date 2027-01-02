@@ -147,6 +147,8 @@ class Segmentation3DEvalFrame(BaseModel):
       frame_meta: Pose, scene and lanelet map of the frame, when the dataset attaches them.
       gt_boxes: Detection ground truth boxes of the frame, for the cross-task metrics.
       gt_box_labels: Class index of every detection ground truth box.
+      frame_id: Index of the frame in the evaluated split, when a dataset serves it. The result
+        files tell the frames apart by it.
     """
 
     model_config = ConfigDict(frozen=True, strict=True, arbitrary_types_allowed=True)
@@ -160,6 +162,7 @@ class Segmentation3DEvalFrame(BaseModel):
     frame_meta: InstanceOf[FrameMetaSample] | None = None
     gt_boxes: Float32[torch.Tensor, "num_gt_boxes num_box_params"] | None = None
     gt_box_labels: Int64[torch.Tensor, " num_gt_boxes"] | None = None
+    frame_id: int | None = None
 
     @property
     def scored(self) -> bool:

@@ -14,3 +14,6 @@ evaluation:
   # Stages that also write every predicted and ground truth box and every match of a tracking suite,
   # for analysis only.
   box_table_stages: [test]
+  # Scenes of which every segmented point is written at the same stages, by their scene identifier.
+  # The points of a whole split would take far more space than every other table.
+  point_table_scenes: []

@@ -12,10 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for the point-cache segmentation suite and its components.
+"""Unit tests for the point cloud segmentation suite and its components.
 
 The suite and every point-level metric are exercised on hand-built frames, so the
-spatial math (boundary detection, clustering) and the suite's cache plumbing are
+spatial math (boundary detection, clustering) and the plumbing of the suite are
 pinned without a model or GPU.
 """
 
@@ -39,12 +39,11 @@ from autoware_ml.metrics.segmentation3d.frame_count import FrameCount
 from autoware_ml.metrics.segmentation3d.partial_detection3d import PartialDetection3DScore
 from autoware_ml.metrics.segmentation3d.tolerant_error import NeighbourhoodTolerantErrorRate
 from autoware_ml.metrics.segmentation3d.point_cloud import (
-    FramePoints,
-    PointCloudSeg3DState,
     Segmentation3DPointCloudMetricSuite,
     confidence,
     normalized_entropy,
 )
+from autoware_ml.metrics.segmentation3d.points import FramePoints
 from autoware_ml.metrics.segmentation3d.spatial import (
     _prefilter_cells,
     cluster_counts,
@@ -56,6 +55,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
     segmentation_frame,
 )
+from autoware_ml.metrics.tests.point_metric_fixtures import evaluate_points
 
 CLASS_NAMES = ("road", "obstacle")
 # The partial detection score joins the taxonomies by a shared prefix: one
@@ -87,18 +87,12 @@ def _frame(xs, target, pred, num_classes: int = 2, scores=None) -> FramePoints:
     )
 
 
-def _state(frames, class_names=CLASS_NAMES) -> PointCloudSeg3DState:
-    return PointCloudSeg3DState(
-        frames, num_classes=2, ignore_index=-1, class_names=class_names, num_frames=len(frames)
-    )
-
-
 def test_error_clusters_merges_nearby_errors_into_one() -> None:
     # Ten points, the first three misclassified and adjacent -> one error cluster.
     target = [0] * 10
     pred = [1, 1, 1] + [0] * 7
-    out = ErrorClusters(cluster_radius=1.5).evaluate(
-        _state([_frame(range(10), target, pred)]), EvalStage.TEST
+    out = evaluate_points(
+        ErrorClusters(cluster_radius=1.5), [_frame(range(10), target, pred)], CLASS_NAMES
     )
     assert out.metric_value(MetricKey(name="error_rate")) == pytest.approx(3.0 / 10.0)
     assert out.metric_value(MetricKey(name="error_cluster_count")) == pytest.approx(1.0)
@@ -109,20 +103,20 @@ def test_error_clusters_counts_singleton_error() -> None:
     # the same penalty as a dense blob, both cause one emergency stop.
     target = [0] * 10
     pred = [1] + [0] * 9  # points are 1 m apart, radius 0.5 keeps it isolated
-    out = ErrorClusters(cluster_radius=0.5).evaluate(
-        _state([_frame(range(10), target, pred)]), EvalStage.TEST
+    out = evaluate_points(
+        ErrorClusters(cluster_radius=0.5), [_frame(range(10), target, pred)], CLASS_NAMES
     )
     assert out.metric_value(MetricKey(name="error_cluster_count")) == pytest.approx(1.0)
 
 
 def test_error_clusters_clean_prediction() -> None:
     target = [0] * 10
-    out = ErrorClusters().evaluate(_state([_frame(range(10), target, target)]), EvalStage.TEST)
+    out = evaluate_points(ErrorClusters(), [_frame(range(10), target, target)], CLASS_NAMES)
     assert out.metric_value(MetricKey(name="error_rate")) == pytest.approx(0.0)
     assert out.metric_value(MetricKey(name="error_cluster_count")) == pytest.approx(0.0)
 
 
-def test_suite_caches_frames_and_runs_components() -> None:
+def test_suite_counts_frames_and_runs_components() -> None:
     target = [0] * 5 + [1] * 5
     suite = Segmentation3DPointCloudMetricSuite(
         components=[
@@ -150,7 +144,7 @@ def test_suite_caches_frames_and_runs_components() -> None:
     assert report.metric_value(MetricKey(name="error_rate")) == pytest.approx(0.0)
 
 
-def test_suite_frame_count_reads_the_cache_length() -> None:
+def test_suite_frame_count_counts_every_frame() -> None:
     suite = Segmentation3DPointCloudMetricSuite(
         components=[FrameCount(stages=["test"])],
         num_classes=2,
@@ -210,8 +204,10 @@ def test_calibration_error_zero_when_confidence_matches_accuracy() -> None:
     # All correct at 100% confidence -> perfectly calibrated -> ECE 0.
     target = [0, 0, 1, 1]
     scores = _scores_for(target, confidence=1.0)
-    out = CalibrationError(num_bins=10).evaluate(
-        _state([_frame([0, 1, 2, 3], target, target, scores=scores)]), EvalStage.TEST
+    out = evaluate_points(
+        CalibrationError(num_bins=10),
+        [_frame([0, 1, 2, 3], target, target, scores=scores)],
+        CLASS_NAMES,
     )
     assert out.metric_value(MetricKey(name="ece")) == pytest.approx(0.0)
 
@@ -221,8 +217,10 @@ def test_calibration_error_penalizes_overconfident_mistakes() -> None:
     target = [0, 0, 1, 1]
     pred = [0, 0, 0, 0]
     scores = _scores_for(pred, confidence=0.95)
-    out = CalibrationError(num_bins=10).evaluate(
-        _state([_frame([0, 1, 2, 3], target, pred, scores=scores)]), EvalStage.TEST
+    out = evaluate_points(
+        CalibrationError(num_bins=10),
+        [_frame([0, 1, 2, 3], target, pred, scores=scores)],
+        CLASS_NAMES,
     )
     assert out.metric_value(MetricKey(name="ece")) > 0.4
 
@@ -232,8 +230,8 @@ def test_entropy_auroc_perfect_separation() -> None:
     target = [0, 0, 1, 1]
     pred = [0, 0, 0, 0]  # last two wrong
     scores = np.array([[0.99, 0.01], [0.99, 0.01], [0.5, 0.5], [0.5, 0.5]], dtype=np.float64)
-    out = UncertaintyUsefulness().evaluate(
-        _state([_frame([0, 1, 2, 3], target, pred, scores=scores)]), EvalStage.TEST
+    out = evaluate_points(
+        UncertaintyUsefulness(), [_frame([0, 1, 2, 3], target, pred, scores=scores)], CLASS_NAMES
     )
     assert out.metric_value(MetricKey(name="entropy_auroc")) == pytest.approx(1.0)
 
@@ -243,8 +241,10 @@ def test_confident_error_rate_flags_confident_mistakes() -> None:
     target = [0, 0, 0, 0]
     pred = [1, 1, 0, 0]
     scores = _scores_for(pred, confidence=0.99)
-    out = ConfidentErrorRate(entropy_threshold=0.3).evaluate(
-        _state([_frame([0, 1, 2, 3], target, pred, scores=scores)]), EvalStage.TEST
+    out = evaluate_points(
+        ConfidentErrorRate(entropy_threshold=0.3),
+        [_frame([0, 1, 2, 3], target, pred, scores=scores)],
+        CLASS_NAMES,
     )
     assert out.metric_value(MetricKey(name="confident_error_rate")) == pytest.approx(1.0)
     assert out.metric_value(MetricKey(name="confident_error_count")) == pytest.approx(2.0)
@@ -253,20 +253,19 @@ def test_confident_error_rate_flags_confident_mistakes() -> None:
 def test_tolerant_error_forgives_correct_neighbour() -> None:
     # Point 0 (x=0) is wrong (pred 1, GT 0), point 1 (x=1) predicts 0 = point 0's true class.
     frame = _frame([0, 1], target=[0, 0], pred=[1, 0])
-    state = _state([frame])
     # radius reaches the correct-class neighbour -> the wrong point is tolerated
-    seen = NeighbourhoodTolerantErrorRate(radius=1.5).evaluate(state, EvalStage.TEST)
+    seen = evaluate_points(NeighbourhoodTolerantErrorRate(radius=1.5), [frame], CLASS_NAMES)
     assert seen.metric_value(MetricKey(name="tolerant_error_rate")) == pytest.approx(0.0)
     assert seen.metric_value(MetricKey(name="tolerant_error_count")) == pytest.approx(0.0)
     # radius too small to see it -> the wrong point survives as an error
-    unseen = NeighbourhoodTolerantErrorRate(radius=0.5).evaluate(state, EvalStage.TEST)
+    unseen = evaluate_points(NeighbourhoodTolerantErrorRate(radius=0.5), [frame], CLASS_NAMES)
     assert unseen.metric_value(MetricKey(name="tolerant_error_rate")) == pytest.approx(0.5)
     assert unseen.metric_value(MetricKey(name="tolerant_error_count")) == pytest.approx(1.0)
 
 
 def test_tolerant_error_radius_zero_is_strict_error_rate() -> None:
     frame = _frame([0, 1], target=[0, 0], pred=[1, 0])
-    out = NeighbourhoodTolerantErrorRate(radius=0.0).evaluate(_state([frame]), EvalStage.TEST)
+    out = evaluate_points(NeighbourhoodTolerantErrorRate(radius=0.0), [frame], CLASS_NAMES)
     assert out.metric_value(MetricKey(name="tolerant_error_rate")) == pytest.approx(
         0.5
     )  # one wrong of two, no tolerance
@@ -276,7 +275,7 @@ def test_tolerant_error_emits_global_and_per_class() -> None:
     # Points far apart (no neighbour rescue): road (class 0) has 1 wrong of 2,
     # obstacle (class 1) 0 of 2. Both global and every class are logged.
     frame = _frame([0, 10, 20, 30], target=[0, 0, 1, 1], pred=[1, 0, 1, 1])
-    out = NeighbourhoodTolerantErrorRate(radius=0.5).evaluate(_state([frame]), EvalStage.TEST)
+    out = evaluate_points(NeighbourhoodTolerantErrorRate(radius=0.5), [frame], CLASS_NAMES)
     assert out.metric_value(MetricKey(name="tolerant_error_rate")) == pytest.approx(0.25)
     assert out.metric_value(MetricKey(name="tolerant_error_rate_road")) == pytest.approx(0.5)
     assert out.metric_value(MetricKey(name="tolerant_error_rate_obstacle")) == pytest.approx(0.0)
@@ -285,7 +284,7 @@ def test_tolerant_error_emits_global_and_per_class() -> None:
 def test_error_clusters_emits_global_and_per_class() -> None:
     # Road: 2 adjacent wrong points -> one cluster, obstacle points all correct.
     frame = _frame([0, 1, 20, 30], target=[0, 0, 1, 1], pred=[1, 1, 1, 1])
-    out = ErrorClusters(cluster_radius=1.5).evaluate(_state([frame]), EvalStage.TEST)
+    out = evaluate_points(ErrorClusters(cluster_radius=1.5), [frame], CLASS_NAMES)
     assert out.metric_value(MetricKey(name="error_rate")) == pytest.approx(0.5)
     assert out.metric_value(MetricKey(name="error_rate_road")) == pytest.approx(1.0)
     assert out.metric_value(MetricKey(name="error_cluster_count_road")) == pytest.approx(1.0)
@@ -306,11 +305,15 @@ def test_partial_detection3d_credit_landmarks() -> None:
         gt_boxes=np.array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0.0]], dtype=np.float64),
         gt_box_labels=np.array([0], dtype=np.int64),
     )
-    out = PartialDetection3DScore(
-        det3d_class_names=DET3D_CLASS_NAMES,
-        seg3d_class_names=SEG3D_CLASS_NAMES,
-        class_names=("ped",),
-    ).evaluate(_state([frame], SEG3D_CLASS_NAMES), EvalStage.TEST)
+    out = evaluate_points(
+        PartialDetection3DScore(
+            det3d_class_names=DET3D_CLASS_NAMES,
+            seg3d_class_names=SEG3D_CLASS_NAMES,
+            class_names=("ped",),
+        ),
+        [frame],
+        SEG3D_CLASS_NAMES,
+    )
     # s(1)/s(4) with h=1 -> (1/2)/(4/5) = 0.625
     assert out.metric_value(MetricKey(name="pd_score_ped")) == pytest.approx(0.625)
     assert out.metric_value(MetricKey(name="pd_skipped_low_point_boxes")) == pytest.approx(0.0)
@@ -332,11 +335,15 @@ def test_partial_detection3d_ignores_points_outside_the_box_height() -> None:
         gt_boxes=np.array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0.0]], dtype=np.float64),
         gt_box_labels=np.array([0], dtype=np.int64),
     )
-    out = PartialDetection3DScore(
-        det3d_class_names=DET3D_CLASS_NAMES,
-        seg3d_class_names=SEG3D_CLASS_NAMES,
-        class_names=("ped",),
-    ).evaluate(_state([frame], SEG3D_CLASS_NAMES), EvalStage.TEST)
+    out = evaluate_points(
+        PartialDetection3DScore(
+            det3d_class_names=DET3D_CLASS_NAMES,
+            seg3d_class_names=SEG3D_CLASS_NAMES,
+            class_names=("ped",),
+        ),
+        [frame],
+        SEG3D_CLASS_NAMES,
+    )
     assert out.metric_value(MetricKey(name="pd_score_ped")) == pytest.approx(0.625)
 
 
@@ -364,11 +371,15 @@ def test_partial_detection3d_scores_only_the_objects_own_points() -> None:
         gt_boxes=np.array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0.0]], dtype=np.float64),
         gt_box_labels=np.array([0], dtype=np.int64),
     )
-    out = PartialDetection3DScore(
-        det3d_class_names=DET3D_CLASS_NAMES,
-        seg3d_class_names=SEG3D_CLASS_NAMES,
-        class_names=("ped",),
-    ).evaluate(_state([frame], SEG3D_CLASS_NAMES), EvalStage.TEST)
+    out = evaluate_points(
+        PartialDetection3DScore(
+            det3d_class_names=DET3D_CLASS_NAMES,
+            seg3d_class_names=SEG3D_CLASS_NAMES,
+            class_names=("ped",),
+        ),
+        [frame],
+        SEG3D_CLASS_NAMES,
+    )
     assert out.metric_value(MetricKey(name="pd_score_ped")) == pytest.approx(1.0)
 
 
@@ -393,11 +404,15 @@ def test_partial_detection3d_does_not_credit_ground_predicted_as_the_object() ->
         gt_boxes=np.array([[0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 0.0]], dtype=np.float64),
         gt_box_labels=np.array([0], dtype=np.int64),
     )
-    out = PartialDetection3DScore(
-        det3d_class_names=DET3D_CLASS_NAMES,
-        seg3d_class_names=SEG3D_CLASS_NAMES,
-        class_names=("ped",),
-    ).evaluate(_state([frame], SEG3D_CLASS_NAMES), EvalStage.TEST)
+    out = evaluate_points(
+        PartialDetection3DScore(
+            det3d_class_names=DET3D_CLASS_NAMES,
+            seg3d_class_names=SEG3D_CLASS_NAMES,
+            class_names=("ped",),
+        ),
+        [frame],
+        SEG3D_CLASS_NAMES,
+    )
     assert out.metric_value(MetricKey(name="pd_score_ped")) == pytest.approx(0.0)
 
 
@@ -422,7 +437,7 @@ def test_partial_detection3d_rejects_mismatched_class_space() -> None:
         class_names=("ped",),
     )
     with pytest.raises(ValueError, match="index space"):
-        metric.evaluate(_state([frame]), EvalStage.TEST)
+        evaluate_points(metric, [frame], CLASS_NAMES)
 
 
 def test_partial_detection3d_requires_the_shared_taxonomy_prefix() -> None:
@@ -508,23 +523,22 @@ class TestPartialDetection3DScoreOnManyBoxes(unittest.TestCase):
             gt_box_labels=rng.integers(0, 3, num_boxes),
         )
 
-    def _state(self, frames: list[FramePoints]) -> PointCloudSeg3DState:
-        return PointCloudSeg3DState(
-            frames, num_classes=4, ignore_index=-1, class_names=self.SEG3D_NAMES, num_frames=1
-        )
-
     def test_scores_equal_testing_every_box_against_every_point(self) -> None:
         """Test that the scores equal those of testing each box against the whole frame."""
         for seed in range(3):
             for min_points in (1, 4):
                 with self.subTest(seed=seed, min_points=min_points):
                     frame = self._random_frame(seed)
-                    out = PartialDetection3DScore(
-                        det3d_class_names=self.DET3D_NAMES,
-                        seg3d_class_names=self.SEG3D_NAMES,
-                        class_names=("ped", "cone"),
-                        min_points=min_points,
-                    ).evaluate(self._state([frame]), EvalStage.TEST)
+                    out = evaluate_points(
+                        PartialDetection3DScore(
+                            det3d_class_names=self.DET3D_NAMES,
+                            seg3d_class_names=self.SEG3D_NAMES,
+                            class_names=("ped", "cone"),
+                            min_points=min_points,
+                        ),
+                        [frame],
+                        self.SEG3D_NAMES,
+                    )
 
                     valid = frame.target >= 0
                     credits: dict[int, list[float]] = {0: [], 1: []}
@@ -565,11 +579,15 @@ class TestPartialDetection3DScoreOnManyBoxes(unittest.TestCase):
             gt_boxes=frame.gt_boxes,
             gt_box_labels=frame.gt_box_labels,
         )
-        out = PartialDetection3DScore(
-            det3d_class_names=self.DET3D_NAMES,
-            seg3d_class_names=self.SEG3D_NAMES,
-            class_names=("ped", "cone"),
-        ).evaluate(self._state([ignored]), EvalStage.TEST)
+        out = evaluate_points(
+            PartialDetection3DScore(
+                det3d_class_names=self.DET3D_NAMES,
+                seg3d_class_names=self.SEG3D_NAMES,
+                class_names=("ped", "cone"),
+            ),
+            [ignored],
+            self.SEG3D_NAMES,
+        )
         self.assertEqual(
             out.metric_value(MetricKey(name="pd_skipped_low_point_boxes")),
             float(np.sum(frame.gt_box_labels < 2)),

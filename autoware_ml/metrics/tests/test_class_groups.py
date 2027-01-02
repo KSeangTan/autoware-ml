@@ -41,6 +41,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
     segmentation_frame,
 )
+from autoware_ml.metrics.tests.point_metric_fixtures import RecordPoints
 
 NAMES = ("car", "truck", "road", "sidewalk")
 TABLE = Segmentation3DClassTable.from_catalog(
@@ -158,9 +159,10 @@ def test_point_suite_requires_grouped_components_with_class_table() -> None:
 
 
 def test_point_suite_grouped_confidence_is_the_predicted_groups_mass() -> None:
+    trained, grouped = RecordPoints(), RecordPoints()
     suite = Segmentation3DPointCloudMetricSuite(
-        components=[ErrorClusters(stages=["test"])],
-        grouped_components=[ErrorClusters(stages=["test"])],
+        components=[trained],
+        grouped_components=[grouped],
         num_classes=4,
         class_names=NAMES,
         ranges=(),
@@ -181,10 +183,6 @@ def test_point_suite_grouped_confidence_is_the_predicted_groups_mass() -> None:
             ]
         )
     )
-    trained = suite.state_for(None)
-    # The grouped frame view is only reduced to scalars by compute(), so the per-point grouped
-    # confidence is read from the state builder directly.
-    grouped = suite._grouped_state_for(None)
     assert trained.frames[0].confidence[0] == pytest.approx(0.4)
     assert grouped.frames[0].pred[0] == 0  # grouped_vehicle
     assert grouped.frames[0].confidence[0] == pytest.approx(0.4)
@@ -194,14 +192,13 @@ def test_point_suite_grouped_confidence_is_the_predicted_groups_mass() -> None:
 class TestPointSuiteValidatesAtUpdate(unittest.TestCase):
     """Unit tests for the one validation of a frame the point cloud suite runs at update."""
 
-    def test_frame_is_validated_at_update_before_caching(self) -> None:
+    def test_frame_is_validated_at_update_before_counting(self) -> None:
         """
         Input: a frame whose coordinates carry two columns, built unchecked because the typed
         eval output already rejects it.
-        Expected: update validates the frame once and raises before anything is cached, every
-        bucket then slices that cache unchecked.
-        Check: ValueError naming coord, and no cached array, no counted frame and no frame
-        afterwards.
+        Expected: update validates the frame once and raises before anything is counted, every
+        bucket then slices the frame unchecked.
+        Check: ValueError naming coord, and no counted frame afterwards.
         """
         suite = Segmentation3DPointCloudMetricSuite(
             components=[ErrorClusters(stages=["test"])],
@@ -227,19 +224,16 @@ class TestPointSuiteValidatesAtUpdate(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "coord needs x, y and z"):
             suite.update(eval_output)
 
-        self.assertEqual(len(suite.coord), 0)
-        self.assertEqual(len(suite.gt_boxes), 0)
         self.assertEqual(suite.frame_count(IDENTITY), 0)
-        self.assertEqual(len(suite.state_for(None).frames), 0)
+        self.assertEqual(suite.state_for(None).num_frames, 0)
 
-    def test_grouped_view_is_validated_at_update_before_caching(self) -> None:
+    def test_grouped_view_is_validated_at_update_before_counting(self) -> None:
         """
         Input: a grouped suite and one valid frame of two points, with the score reduction
         patched to return the grouped confidence and entropy of one point only.
         Expected: update validates the grouped view next to the per-class one, so the frame
-        raises before either view is cached.
-        Check: ValueError naming confidence, and no cached array of either view and no counted
-        frame afterwards.
+        raises before either view is counted.
+        Check: ValueError naming confidence, and no counted frame afterwards.
         """
         suite = Segmentation3DPointCloudMetricSuite(
             components=[ErrorClusters(stages=["test"])],
@@ -269,10 +263,8 @@ class TestPointSuiteValidatesAtUpdate(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "confidence carries 1 rows for 2 points"):
                 suite.update(segmentation_eval_output([frame]))
 
-        self.assertEqual(len(suite.coord), 0)
-        self.assertEqual(len(suite.confidence), 0)
-        self.assertEqual(len(suite.grouped_confidence), 0)
         self.assertEqual(suite.frame_count(IDENTITY), 0)
+        self.assertEqual(suite.state_for(None).num_frames, 0)
 
 
 class TestConfusionSuiteGroupedFlag(unittest.TestCase):

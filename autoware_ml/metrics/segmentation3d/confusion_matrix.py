@@ -31,6 +31,8 @@ from autoware_ml.metrics.segmentation3d.confusion import ConfusionState
 class ConfusionMatrix(Metric[ConfusionState]):
     """Point true vs. predicted class counts, read straight from the suite's matrix."""
 
+    reads_stored_results = True
+
     def evaluate(self, state: ConfusionState, stage: EvalStage) -> MetricReport:
         """Emit the accumulated confusion matrix as flat count keys.
 

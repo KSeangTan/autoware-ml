@@ -19,8 +19,9 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Sequence
+from typing import Any
 
-from autoware_ml.metrics.base import MetricSuite, StateT
+from autoware_ml.metrics.base import IDENTITY, Metric, MetricFilter, MetricSuite, StateT
 from autoware_ml.metrics.report import MetricReport
 from autoware_ml.metrics.results.frame_log import FrameLog
 from autoware_ml.metrics.results.reader import ResultReader
@@ -35,11 +36,121 @@ class StoredResultSuite(MetricSuite[StateT]):
     :meth:`finalize` from the files of all ranks.
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        """Start without a covered frame.
+
+        Args:
+            *args: Forwarded to :class:`MetricSuite`.
+            **kwargs: Forwarded to :class:`MetricSuite`.
+        """
+        super().__init__(*args, **kwargs)
+        # Frames of this rank that every filter covers, by the cache key of the filter. They only
+        # go to the result files, so they are no synced state.
+        self._covered_frames: dict[str, list[int]] = {}
+
+    def reset(self) -> None:
+        """Clear the accumulated frames."""
+        super().reset()
+        self._covered_frames = {}
+
+    def _reported_components(self) -> list[Metric[StateT]]:
+        """Components of every view of the suite that report at its stage."""
+        return [c for c in self._filterable_components() if self._stage in c.stages]
+
     @property
     def stores_results(self) -> bool:
         """Whether every metric of the stage reads only what the result files hold."""
-        components = self.active_components()
+        components = self._reported_components()
         return bool(components) and all(c.reads_stored_results for c in components)
+
+    def _register_component_filters(self) -> None:
+        """Collect the distinct filters, see :meth:`MetricSuite._register_component_filters`.
+
+        Raises:
+            ValueError: If two different filters share a name, by which the result files tell the
+                slices apart.
+        """
+        super()._register_component_filters()
+        names = [metric_filter.name for metric_filter in self._component_filters]
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        if duplicates:
+            raise ValueError(
+                f"{type(self).__name__} has different filters named {duplicates}, give each a "
+                "name of its own."
+            )
+
+    def _slice_name(self, metric_filter: MetricFilter) -> str:
+        """Name of the slice of a filter in the result files, empty for the whole scene.
+
+        Equal filters share a slice, whatever name they report under.
+
+        Args:
+            metric_filter: The filter.
+
+        Returns:
+            The name.
+        """
+        index = self._filter_index(metric_filter)
+        return IDENTITY.name if index is None else self._component_filters[index].name
+
+    def _cover_frame(self, metric_filter: MetricFilter, frame_id: int | None) -> None:
+        """Note that a filter covers a frame.
+
+        Args:
+            metric_filter: The filter.
+            frame_id: Index of the frame in its split, ``None`` when no dataset serves it.
+        """
+        if frame_id is not None:
+            self._covered_frames.setdefault(metric_filter.cache_key, []).append(frame_id)
+
+    def _write_coverage(self, frames: FrameLog) -> None:
+        """Note the frames of this rank that every filtered slice covers.
+
+        Args:
+            frames: Frames this rank evaluated.
+        """
+        for metric_filter, _ in self._filter_groups(self._reported_components()):
+            key = self._stored_slice_key(metric_filter)
+            if key is not None:
+                frames.cover(key, self._covered_frames.get(metric_filter.cache_key, []))
+
+    def _stored_slice_key(self, metric_filter: MetricFilter) -> str | None:
+        """Name of the slice of a filter in the ``frames`` table, ``None`` for the whole scene.
+
+        Args:
+            metric_filter: The filter.
+
+        Returns:
+            The name.
+        """
+        name = self._slice_name(metric_filter)
+        return self.covered_slice_key(name) if name else None
+
+    def _num_stored_frames(self, reader: ResultReader, metric_filter: MetricFilter) -> int:
+        """Frames the slice of a filter holds over every rank.
+
+        Args:
+            reader: Reader of the result files.
+            metric_filter: The filter.
+
+        Returns:
+            The number of frames.
+        """
+        return reader.num_scored_frames(self._stored_slice_key(metric_filter))
+
+    def _log_stored_coverage(self, reader: ResultReader) -> None:
+        """Log how many frames every filter covers.
+
+        Args:
+            reader: Reader of the result files.
+        """
+        for metric_filter, _ in self._filter_groups(self._reported_components()):
+            if metric_filter.name:
+                self._log_filter_coverage(
+                    metric_filter,
+                    self._num_stored_frames(reader, metric_filter),
+                    reader.num_scored_frames(),
+                )
 
     @abstractmethod
     def result_tables(self, writes_boxes: bool) -> Sequence[ResultTable]:

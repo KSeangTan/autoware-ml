@@ -30,6 +30,10 @@ from jaxtyping import Bool
 from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.schemas import DetectionMatchesTable
 from autoware_ml.metrics.results.schemas import FORMAT_VERSION, FramesTable, RankMarker, ResultTable
+from autoware_ml.metrics.segmentation3d.schemas import (
+    SegmentationCountsTable,
+    SegmentationStatsTable,
+)
 from autoware_ml.metrics.tracking3d.schemas import TrackingCountsTable
 
 logger = logging.getLogger(__name__)
@@ -83,6 +87,8 @@ class ResultReader:
         self.stage = stage
         self.world_size = world_size
         self._markers = [self._read_marker(rank) for rank in range(world_size)]
+        # Last scored frame of every rank, in the order the rank evaluated them
+        self._last_scored: list[int | None] = []
         self._frames, self._repeated = self._read_frames(num_expected_frames)
         self._match_files: list[pq.ParquetFile] = []
         self._row_groups: dict[_GroupKey, list[tuple[int, int]]] = {}
@@ -128,6 +134,8 @@ class ResultReader:
             frame_ids = table["frame_id"].to_numpy()
             if len(np.unique(frame_ids)) != len(frame_ids):
                 raise ValueError(f"Rank {rank} evaluated a frame twice, see {self.directory}.")
+            scored = frame_ids[table["scored"].to_numpy().astype(bool)]
+            self._last_scored.append(int(scored[-1]) if len(scored) else None)
             is_repeated = np.isin(frame_ids, seen)
             repeated.append(pa.array(frame_ids[is_repeated]))
             kept.append(table.filter(pa.array(~is_repeated)))
@@ -223,12 +231,15 @@ class ResultReader:
         tables = [self._match_files[0].schema_arrow.empty_table().select(names)]
         for rank, indices in groups.items():
             table = self._match_files[rank].read_row_groups(indices, columns=names)
-            if len(self._repeated[rank]):
-                table = table.filter(
-                    pc.invert(pc.is_in(table["frame_id"], value_set=self._repeated[rank]))
-                )
-            tables.append(table.select(names))
+            tables.append(self._without_repeated(rank, table).select(names))
         return pa.concat_tables(tables)
+
+    def _without_repeated(self, rank: int, table: pa.Table) -> pa.Table:
+        """Drop the rows of frames an earlier rank holds already. A row without a frame stays."""
+        repeated = self._repeated[rank]
+        if not len(repeated):
+            return table
+        return table.filter(pc.invert(pc.is_in(table["frame_id"], value_set=repeated)))
 
     def read_tracking_counts(self, suite: str) -> pa.Table:
         """Read the counts of every stream of a tracking suite.
@@ -255,6 +266,72 @@ class ResultReader:
             with self._open(TrackingCountsTable, rank) as file:
                 table = file.read()
             tables.append(table.filter(pc.equal(table["suite"], suite)))
+        return pa.concat_tables(tables)
+
+    def read_segmentation_counts(self, suite: str) -> pa.Table:
+        """Add up the confusion matrices of every frame of a segmentation suite.
+
+        Args:
+            suite: Log prefix of the suite.
+
+        Returns:
+            The points per ``slice``, ``window``, ``gt_label`` and ``pred_label``. A cell can have
+            several rows, which add up.
+        """
+        keys = ["slice", "window", "gt_label", "pred_label"]
+        table_schema = SegmentationCountsTable().schema()
+        suite_column = table_schema.get_field_index("suite")
+        schema = pa.schema([table_schema.field(name) for name in (*keys, "num_points")])
+        sums = [schema.empty_table()]
+        for rank in range(self.world_size):
+            with self._open(SegmentationCountsTable, rank) as file:
+                for index in range(file.metadata.num_row_groups):
+                    group = file.metadata.row_group(index)
+                    if self._only_value(group.column(suite_column)) != suite:
+                        continue
+                    table = file.read_row_group(index, columns=["frame_id", *keys, "num_points"])
+                    summed = (
+                        self._without_repeated(rank, table)
+                        .group_by(keys)
+                        .aggregate([("num_points", "sum")])
+                    )
+                    sums.append(
+                        summed.rename_columns(
+                            [name.removesuffix("_sum") for name in summed.column_names]
+                        )
+                        .select(schema.names)
+                        .cast(schema)
+                    )
+        return pa.concat_tables(sums)
+
+    def read_segmentation_stats(self, suite: str) -> pa.Table:
+        """Read the sums of the point metrics of a segmentation suite.
+
+        Args:
+            suite: Log prefix of the suite.
+
+        Returns:
+            The rows of every rank, which add up, without the rows of repeated frames.
+
+        Raises:
+            ValueError: If a repeated frame is not the last one of its rank. The sums of a rank
+                only tell its last frame apart.
+        """
+        scored = pc.filter(self._frames["frame_id"], self._frames["scored"])
+        tables = []
+        for rank in range(self.world_size):
+            repeated = self._repeated[rank]
+            counted = repeated.filter(pc.is_in(repeated, value_set=scored)).to_pylist()
+            if any(frame_id != self._last_scored[rank] for frame_id in counted):
+                raise ValueError(
+                    f"Rank {rank} evaluated the frames {counted} of another rank before its last "
+                    "frame, which counts them twice in the point metrics. A distributed sampler "
+                    "repeats a frame at the end of a rank only."
+                )
+            with self._open(SegmentationStatsTable, rank) as file:
+                table = file.read()
+            table = table.filter(pc.equal(table["suite"], suite))
+            tables.append(self._without_repeated(rank, table))
         return pa.concat_tables(tables)
 
     def close(self) -> None:

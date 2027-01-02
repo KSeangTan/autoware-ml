@@ -27,11 +27,8 @@ from autoware_ml.metrics.detection3d.structures import Detection3DSample, MatchC
 from autoware_ml.metrics.detection3d.suite import Detection3DMetricSuite
 from autoware_ml.metrics.filters import CorridorFilter
 from autoware_ml.metrics.segmentation3d.confusion import ConfusionState
-from autoware_ml.metrics.segmentation3d.error_clusters import ErrorClusters
-from autoware_ml.metrics.segmentation3d.point_cloud import (
-    FramePoints,
-    Segmentation3DPointCloudMetricSuite,
-)
+from autoware_ml.metrics.segmentation3d.point_cloud import Segmentation3DPointCloudMetricSuite
+from autoware_ml.metrics.segmentation3d.points import FramePoints
 from autoware_ml.metrics.tests.eval_output_fixtures import (
     detection_eval_output,
     detection_frame,
@@ -39,6 +36,7 @@ from autoware_ml.metrics.tests.eval_output_fixtures import (
     segmentation_eval_output,
     segmentation_frame,
 )
+from autoware_ml.metrics.tests.point_metric_fixtures import RecordPoints
 
 
 class TestDetection3DSample(unittest.TestCase):
@@ -485,12 +483,14 @@ class TestUncheckedStatesStayValid(unittest.TestCase):
         skipped, and keeps only its own points and boxes.
         Check: the frame validates, and each bucket holds 3, 2, 2 and 1 points and boxes.
         """
+        metrics = {
+            (view, metric_filter): RecordPoints(filter=metric_filter)
+            for view in ("per_class", "grouped")
+            for metric_filter in (None, self.corridor)
+        }
         suite = Segmentation3DPointCloudMetricSuite(
-            components=[
-                ErrorClusters(stages=["test"]),
-                ErrorClusters(stages=["test"], filter=self.corridor),
-            ],
-            grouped_components=[ErrorClusters(stages=["test"])],
+            components=[metrics["per_class", None], metrics["per_class", self.corridor]],
+            grouped_components=[metrics["grouped", None], metrics["grouped", self.corridor]],
             num_classes=4,
             class_names=("car", "truck", "road", "sidewalk"),
             ranges=(self.near,),
@@ -522,32 +522,30 @@ class TestUncheckedStatesStayValid(unittest.TestCase):
             )
         )
         expected_points = {"whole": 3, "range": 2, "filter": 2, "range_and_filter": 1}
-        views = {"per_class": suite.state_for, "grouped": suite._grouped_state_for}
-        for view, state_for in views.items():
-            for name, (metric_range, metric_filter) in self.buckets.items():
+        for (view, metric_filter), metric in metrics.items():
+            for name, (metric_range, bucket_filter) in self.buckets.items():
+                if bucket_filter is not metric_filter:
+                    continue
                 with self.subTest(view=view, bucket=name):
-                    state = (
-                        state_for(metric_range)
-                        if metric_filter is None
-                        else state_for(metric_range, metric_filter)
-                    )
-                    frame = FramePoints.model_validate(dict(state.frames[0]))
+                    # The unclipped window comes first
+                    self.assertEqual(len(metric.frames), 2)
+                    handed_out = metric.frames[0 if metric_range is None else 1]
+                    frame = FramePoints.model_validate(dict(handed_out))
                     self.assertEqual(frame.coord.shape[0], expected_points[name])
                     self.assertEqual(frame.confidence.shape[0], expected_points[name])
                     self.assertEqual(frame.gt_boxes.shape[0], expected_points[name])
 
-    def test_whole_scene_frame_shares_the_cache_read_only(self) -> None:
+    def test_metrics_share_the_points_read_only(self) -> None:
         """
-        Input: a point cloud suite without ranges after one frame of three points and one
-        ground truth box, read through the whole scene.
-        Expected: no point is sliced away, so the frame shares the cached per-point arrays
-        instead of copying them, and hands every array out read only so a metric cannot
-        corrupt the cache.
-        Check: every per-point array shares memory with its cached tensor, and every array of
-        the frame rejects a write.
+        Input: a point cloud suite without ranges, with two whole-scene metrics, after one frame of
+        three points and one ground truth box.
+        Expected: both metrics are handed the same arrays, read only, so none can change what the
+        next one counts.
+        Check: every array is the same object for both and rejects a write.
         """
+        first, second = RecordPoints(), RecordPoints()
         suite = Segmentation3DPointCloudMetricSuite(
-            components=[ErrorClusters(stages=["test"])],
+            components=[first, second],
             num_classes=4,
             class_names=("car", "truck", "road", "sidewalk"),
             ranges=(),
@@ -566,18 +564,8 @@ class TestUncheckedStatesStayValid(unittest.TestCase):
                 ]
             )
         )
-        frame = suite.state_for(None).frames[0]
-        per_point = {
-            "coord": suite.coord,
-            "pred": suite.pred,
-            "target": suite.target,
-            "confidence": suite.confidence,
-            "entropy": suite.entropy,
-        }
-        for name, tensors in per_point.items():
-            with self.subTest(shared=name):
-                self.assertTrue(np.shares_memory(getattr(frame, name), tensors[0].numpy()))
-        for name, array in dict(frame).items():
-            with self.subTest(read_only=name):
+        for name, array in dict(first.frames[0]).items():
+            with self.subTest(array=name):
+                self.assertIs(getattr(second.frames[0], name), array)
                 with self.assertRaises(ValueError):
                     array.fill(0)

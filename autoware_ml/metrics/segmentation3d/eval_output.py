@@ -148,6 +148,7 @@ def segmentation3d_frames_eval_output(
     # leave it out.
     padding = gt_batch.padding_mask.tolist()
     key_frames = gt_batch.key_frame_mask().tolist()
+    sample_indices = gt_batch.sample_indices
     return Segmentation3DEvalOutput(
         frames=tuple(
             Segmentation3DEvalFrame(
@@ -160,6 +161,7 @@ def segmentation3d_frames_eval_output(
                 frame_meta=None if frame_meta_batch is None else frame_meta_batch.sample(index),
                 gt_boxes=None if gt_boxes is None else gt_boxes[index],
                 gt_box_labels=None if gt_box_labels is None else gt_box_labels[index],
+                frame_id=None if sample_indices is None else sample_indices[index],
             )
             for index in range(num_frames)
         )
