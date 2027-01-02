@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for how a model hands its metric suites to the eval mixin."""
+"""Unit tests for the metric suites and the validation folders of the eval mixin."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 from autoware_ml.metrics.base import EvalStage
 from autoware_ml.metrics.detection3d.mean_ap import MeanAP
@@ -88,6 +90,31 @@ class TestMetricSuitesArgument(unittest.TestCase):
 
         for stage in (EvalStage.VAL, EvalStage.TEST):
             self.assertEqual(len(host._stage_suites(stage)), 0)
+
+
+class TestValidationFolderRetention(unittest.TestCase):
+    """Which validation folders are deleted."""
+
+    def test_best_and_latest_validations_are_kept(self) -> None:
+        """
+        Input: validations at steps 10 to 40 of which step 20 was the best, a sanity check, a test
+            folder and a file of the user.
+        Expected: steps 20 and 40, the test folder and the file stay.
+        """
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        host = _Host()
+        for name in ("sanity_step_0", "test_step_0", "notes_step_1"):
+            (root / name).mkdir()
+        for step in (10, 20, 30, 40):
+            folder = root / f"val_step_{step}"
+            folder.mkdir()
+            host._prune_validation_folders(folder, ["val/mAP"] if step == 20 else [])
+        self.assertEqual(
+            sorted(path.name for path in root.iterdir()),
+            ["best.json", "notes_step_1", "test_step_0", "val_step_20", "val_step_40"],
+        )
 
 
 if __name__ == "__main__":
